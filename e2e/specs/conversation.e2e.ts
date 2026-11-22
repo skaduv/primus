@@ -30,9 +30,12 @@ const xq = (text: string) => `"${text}"`;
 const buttonByText = (text: string, scope = "") =>
   $(`${scope}//button[normalize-space(.)=${xq(text)}]`);
 const DIALOG = '//*[@role="dialog"]';
-/** 对话框中按标签文字找输入控件 */
+/**
+ * 对话框中按标签文字找输入控件：按 label 的 for 找同 id 的控件。控件不一定紧跟在 label 后面
+ * （协议下拉框外面包了一层带箭头图标的容器），不能用 following-sibling
+ */
 const dialogField = (label: string, tag = "input") =>
-  $(`${DIALOG}//label[normalize-space(.)=${xq(label)}]/following-sibling::${tag}`);
+  $(`${DIALOG}//${tag}[@id=${DIALOG}//label[normalize-space(.)=${xq(label)}]/@for]`);
 
 /** 当前 Windows 用户的 SID（薄壳按它分 data\users\<SID>，第 4.3 节） */
 function currentSid(): string {
