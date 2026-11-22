@@ -63,6 +63,8 @@ export const MAX_ENTRIES = 5000;
 export const MAX_FILE_BYTES = 32 * 1024 * 1024;
 /** 图标最大字节数 */
 export const MAX_ICON_BYTES = 256 * 1024;
+/** 与薄壳 `market.rs` 的 `INDEX_MAX_BYTES` 一致：超过它的索引客户端拒收，市场就再也刷新不了 */
+export const MAX_INDEX_BYTES = 4 * 1024 * 1024;
 const ICON_EXTS = ["svg", "png"];
 /** 技能 market.yaml 的已知键 */
 const SKILL_YAML_KEYS = new Set([
@@ -261,6 +263,9 @@ function readSkill(root, name, errors) {
         if (data.length > MAX_ICON_BYTES) fail(`图标超过 ${MAX_ICON_BYTES / 1024} KiB`);
         if (ext === "svg" && /<script|\son[a-z]+\s*=|javascript:/i.test(data.toString("utf8")))
           fail("SVG 图标不能包含脚本或事件属性");
+        // 图标不进安装包，单独作为公开附件发布，同样要扫描密钥（SVG 注释里也可能夹带）
+        for (const hit of scanSecrets(data))
+          fail(`图标 ${meta.icon} 疑似包含${hit}，仓库里不得出现真实密钥`);
         icon = { name: `icon-${name}.${ext}`, data };
         iconFile = meta.icon;
       } catch {
@@ -443,6 +448,10 @@ export function buildMarket({ root, previous, commit, generatedAt }) {
   const check = parseMarketIndex(index, { strict: true });
   if (!check.ok) throw new MarketError(check.errors.map((e) => `生成的索引不合格：${e}`));
   const indexData = Buffer.from(`${JSON.stringify(index, null, 2)}\n`, "utf8");
+  if (indexData.length > MAX_INDEX_BYTES)
+    throw new MarketError([
+      `index.json 有 ${indexData.length} 字节，超过客户端上限 ${MAX_INDEX_BYTES / 1024 / 1024} MiB`,
+    ]);
   files.push({ name: "index.json", data: indexData });
   const keep = new Set(files.map((f) => f.name));
   for (const e of entries) for (const v of e.versions) keep.add(v.package.file);

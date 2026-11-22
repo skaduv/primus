@@ -38,6 +38,8 @@ env:
 jobs:
   publish:
     name: 构建并发布能力市场
+    # 手动触发可以选任意分支：只有 main 才发布，功能分支上的条目必须经 PR 合入后才上架
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -77,9 +79,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p market-old
-          if ! gh release view "$MARKET_TAG" --json id >/dev/null 2>&1; then
-            echo "Release ${MARKET_TAG} 还不存在：首次发布"
-            exit 0
+          # 只有明确“Release 不存在”才按首次发布处理；网络等其他错误一律停止，
+          # 否则会在没有旧索引的情况下覆盖已发布的市场、删掉旧版本附件
+          if ! gh release view "$MARKET_TAG" --json id >/dev/null 2>market-old/view.err; then
+            if grep -qi "release not found" market-old/view.err; then
+              echo "Release ${MARKET_TAG} 还不存在：首次发布"
+              exit 0
+            fi
+            cat market-old/view.err >&2
+            echo "::error::查询 Release ${MARKET_TAG} 失败，停止发布"
+            exit 1
           fi
           # 先单独查询附件列表：查询失败就停止发布，不能当成“没有旧索引”而丢掉已发布的版本记录
           gh release view "$MARKET_TAG" --json assets --jq '.assets[].name' > market-old/assets.txt

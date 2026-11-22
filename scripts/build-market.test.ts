@@ -212,6 +212,26 @@ describe("build-market：生成索引与安装包（ADR 0024 第 6 节）", () =
     expect(errors.join("\n")).not.toContain("a".repeat(32));
   });
 
+  it("图标同样扫描密钥，错误里不回显匹配到的内容", () => {
+    const token = `ghp_${"B".repeat(36)}`;
+    const root = repo(
+      skill("iconleak", {
+        yaml: yaml("icon: icon.svg\n"),
+        files: { "icon.svg": `<svg xmlns="http://www.w3.org/2000/svg"><!-- ${token} --></svg>` },
+      }),
+    );
+    const errors = errorsOf(() => buildMarket({ root, generatedAt: 1 }));
+    expect(errors.some((e) => e.includes("icon.svg") && e.includes("GitHub 令牌"))).toBe(true);
+    expect(errors.join("\n")).not.toContain(token);
+  });
+
+  it("index.json 超过客户端 4 MiB 上限时构建失败", () => {
+    const long = "长".repeat(1.5 * 1024 * 1024);
+    const root = repo(skill("huge", { yaml: yaml().replace("title: 测试", `title: ${long}`) }));
+    const errors = errorsOf(() => buildMarket({ root, generatedAt: 1 }));
+    expect(errors.some((e) => e.includes("index.json") && e.includes("4 MiB"))).toBe(true);
+  });
+
   it("拒绝链接", () => {
     const root = repo(skill("alpha"));
     symlinkSync("/etc/hostname", join(root, "skills/alpha/link.md"));
