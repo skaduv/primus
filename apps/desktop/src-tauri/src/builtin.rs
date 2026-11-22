@@ -10,6 +10,7 @@
 //!   保险库里的旧内置密钥同步为当前常量；用户自己换过的密钥不覆盖。
 //! - 内置图片生成服务（ADR 0018）的地址与密钥也只在本文件各一处：[`IMAGE_BASE_URL`]、[`BUILTIN_IMAGE_API_KEY`]。
 //! - 内置联网搜索服务（ADR 0020）同样只在本文件：[`SEARCH_BASE_URL`]、[`BUILTIN_SEARCH_API_KEYS`]（两把，轮流使用）。
+//! - 能力市场（ADR 0024）的官方源地址也只在本文件：[`MARKET_BASE_URL`]（索引为其下的 [`MARKET_INDEX_FILE`]）。
 
 use crate::providers::{Api, Provider};
 
@@ -96,6 +97,15 @@ pub(crate) const BUILTIN_SEARCH_API_KEYS: [&str; 2] = [
 pub(crate) fn search_api_keys() -> Vec<String> {
     BUILTIN_SEARCH_API_KEYS.iter().map(|k| decode(k)).collect()
 }
+
+/// 能力市场（ADR 0024）的官方源：公开发布仓的固定 Release `market`，由 `.github/workflows/market.yml` 发布。
+/// 与自动更新清单（`updater.rs` 的 `FEED_BASE`，Release `update-feed`）同一模式：源码仓私有时仍可匿名读取。
+/// 索引是其中的 [`MARKET_INDEX_FILE`]，索引里的安装包、图标与 README 都是这个 Release 的平铺附件。更换官方源时只改这一处。
+pub(crate) const MARKET_BASE_URL: &str =
+    "https://github.com/skaduv/primus-releases/releases/download/market";
+
+/// 能力市场索引的附件名：完整地址为 `<MARKET_BASE_URL>/index.json`。
+pub(crate) const MARKET_INDEX_FILE: &str = "index.json";
 
 /// 旧版内置模型配置在保险库中的令牌 ID：启动时删除（迁移）。
 pub(crate) const LEGACY_TOKEN_ID: &str = "model-token";

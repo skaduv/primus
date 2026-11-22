@@ -1,4 +1,4 @@
-import type { CoreBatch, RpcCommand, WebSettings } from "@primus/protocol";
+import type { CoreBatch, MarketKind, RpcCommand, WebSettings } from "@primus/protocol";
 
 // 平台接口（附录 B 薄壳命令）。前端只依赖这里的类型，不直接依赖 Tauri。
 // 返回值中细节尚未定稿的字段先用宽松类型，随对应模块落地再收紧。
@@ -478,6 +478,22 @@ export interface Platform {
   mcpLogin(name: string): Promise<CliOutput>;
   /** 删除已保存的 OAuth 凭据 */
   mcpLogout(name: string): Promise<CliOutput>;
+  /**
+   * 能力市场（ADR 0024）：拉取官方索引原文（由 `@primus/protocol` 的 `parseMarketIndex` 校验）。`force` 为假时
+   * 新鲜期内直接用缓存；联网失败时退回缓存并在 `error` 中说明，没有缓存才以 code `network` 拒绝
+   */
+  marketIndexFetch(force: boolean): Promise<MarketIndexFetch>;
+  /** 读取市场附件（索引里的 `icon` / `readme`）：图标返回 `data:` URL，README 返回 Markdown 原文 */
+  marketAsset(path: string): Promise<string>;
+  /**
+   * 安装条目的指定版本到 `<用户根>` 下对应目录（当前只支持技能），新会话生效。安装包大小或 SHA-256 与索引不符时以
+   * code `integrity` 拒绝；同名目录不是市场安装的以 code `exists` 拒绝；尚不支持的类别以 code `unsupported` 拒绝
+   */
+  marketInstall(kind: MarketKind, name: string, version: string): Promise<MarketInstalled>;
+  /** 卸载市场安装的条目 */
+  marketUninstall(kind: MarketKind, name: string): Promise<void>;
+  /** 市场安装的条目 */
+  marketInstalledList(): Promise<MarketInstalled[]>;
   storageUsage(): Promise<Record<string, number>>;
   storageClean(category: string): Promise<void>;
   diagnosticsExport(options?: Record<string, unknown>): Promise<string>;
@@ -497,8 +513,8 @@ export interface Platform {
   logWrite(level: LogLevel, message: string): Promise<void>;
 }
 
-/** 能力中心·技能：来源目录（ADR 0017） */
-export type SkillScope = "user" | "agents";
+/** 能力中心·技能：来源目录（ADR 0017）；`market` 为能力市场安装的技能（ADR 0024，只能启停） */
+export type SkillScope = "user" | "agents" | "market";
 
 /** 已安装的技能（`skillsList`） */
 export interface SkillInfo {
@@ -576,6 +592,41 @@ export interface CliOutput {
   stderr: string;
   timedOut: boolean;
 }
+
+/** `marketIndexFetch` 的结果 */
+export interface MarketIndexFetch {
+  /** 索引原文（JSON） */
+  text: string;
+  /** 本次没有向服务器确认（新鲜期内或联网失败），用的是缓存 */
+  fromCache: boolean;
+  /** 上次从服务器取得或确认的时间（Unix 秒） */
+  fetchedAt: number;
+  /** 联网失败、退回缓存时的原因 */
+  error: string | null;
+}
+
+/** 市场安装的条目（`marketInstalledList` / `marketInstall`） */
+export interface MarketInstalled {
+  kind: MarketKind;
+  name: string;
+  version: string;
+  sha256: string;
+  /** 安装时间（Unix 秒） */
+  installedAt: number;
+  source: string;
+  dir: string;
+  /** 目录里缺了技能文件（被手动改动过） */
+  broken: boolean;
+}
+
+/** 市场命令错误码：安装包大小或 SHA-256 与索引不符 */
+export const MARKET_INTEGRITY = "integrity";
+/** 市场命令错误码：网络不可达且没有缓存 */
+export const MARKET_NETWORK = "network";
+/** 市场命令错误码：同名目录已存在且不是市场安装的 */
+export const MARKET_EXISTS = "exists";
+/** 市场命令错误码：当前版本还不支持这一类 */
+export const MARKET_UNSUPPORTED = "unsupported";
 
 /** 技能命令错误码：已有同名技能，用户确认后带 overwrite 重试 */
 export const SKILL_EXISTS = "exists";
@@ -717,6 +768,11 @@ export const COMMANDS = {
   mcpList: "mcp_list",
   mcpLogin: "mcp_login",
   mcpLogout: "mcp_logout",
+  marketIndexFetch: "market_index_fetch",
+  marketAsset: "market_asset",
+  marketInstall: "market_install",
+  marketUninstall: "market_uninstall",
+  marketInstalledList: "market_installed_list",
   storageUsage: "storage_usage",
   storageClean: "storage_clean",
   diagnosticsExport: "diagnostics_export",

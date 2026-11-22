@@ -14,6 +14,7 @@
 | `src/model.ts` | 模型对象（`api` 只允许两协议，C1） | rpc-commands.md「Model object」 |
 | `src/file-tag.ts` | 附件的 `<file name="路径">` 引用（Core 命令行 `@file` 的原生格式）：写入 `appendFileTags`、解析 `splitFileTags`、内联上限；前端与 `primus-attach` 共用 | coding-agent/src/cli/file-processor.ts（`file-tag.test.ts` 核对写法与上限） |
 | `src/primus-data.ts` | 扩展 → 前端的 `primus:*` 数据：`primus:context-stats`；`primus:preview` 与预览工具 `preview` 的结果（`PreviewStatus`、`PreviewKind`、`PreviewToolDetails`、按扩展名分类 `previewKindOf`、与薄壳一致的预览上限）；前端与第一方扩展共用 | 技术方案第 6.6 节、附录 A（`primus-data.test.ts` 核对分类与上限） |
+| `src/market.ts` | 能力市场索引 `primus-market` format 1（ADR 0024 第 5 节）：类型、`parseMarketIndex`（已知字段严格、未知字段忽略，单个条目不合格时跳过并警告，`strict` 供生成器使用）、SemVer 比较与兼容范围、推荐版本；生成器 `scripts/build-market.mjs` 与前端 `features/market` 共用（只用可擦除的 TS 语法，Node 可直接导入） | ADR 0024（`market.test.ts`） |
 | `src/index.ts` | `CoreRecord`、`StdinRecord`、薄壳批次 `CoreBatch`、`PrimusData` | 技术方案第 7.3 节、第 6.6 节 |
 
 ## 对照方式

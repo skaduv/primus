@@ -15,6 +15,7 @@
     "contract:core": "node scripts/contract-core-rpc.mjs",
     "contract:core:dist": "node scripts/contract-core-rpc.mjs --dist",
     "build:extensions": "pnpm --filter @primus/extensions build",
+    "build:market": "node scripts/build-market.mjs",
     "build:sbom": "node scripts/generate-sbom.mjs",
     "build:msi": "node scripts/build-msi.mjs",
     "build": "pnpm build:core && pnpm build:extensions && pnpm --filter @primus/desktop tauri build --no-bundle",
@@ -38,6 +39,7 @@
     "@biomejs/biome": "2.6.2",
     "esbuild": "0.28.2",
     "typescript": "7.0.2",
-    "vitest": "5.0.5"
+    "vitest": "5.0.5",
+    "yaml": "2.9.0"
   }
 }

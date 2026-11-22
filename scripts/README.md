@@ -14,6 +14,8 @@
 | `import-graph.mjs` | 导入图解析（exports / imports 条件解析、别名、TS 源码 `.js`→`.ts`、跟随 pnpm/npm 工作区符号链接；跳过仅类型导入），单测 `import-graph.test.ts` |
 | `generate-sbom.mjs` | `pnpm build:sbom`：用包管理器自带命令按锁文件生成 CycloneDX SBOM——`pnpm sbom`（工作区）→ `dist/sbom/primus-workspace.cdx.json`，`npm sbom`（agent-core）→ `dist/sbom/agent-core.cdx.json`；CI 上传为制品 `sbom-cyclonedx` |
 | `forbidden-sdk.json` | 被禁包名规则、`enforceCore`、导入图入口与 SBOM 配置 |
+| `build-market.mjs` | `pnpm build:market`：能力市场生成器（ADR 0024 第 6 节）。校验仓库根的 `skills/`、`mcp/`、`plugins/`（M1 只支持技能，另两类出现条目即失败；`market.yaml` 规范见 `skills/README.md`），打确定性 zip（stored、固定时间戳、按路径排序，同样的内容同样的 SHA-256），生成 `primus-market` format 1 的 `index.json` 与平铺附件 `icon-<名>.*`、`readme-<名>.md` 到 `dist/market/`。`--previous <index.json>` 给出已发布的索引：保留旧版本，同名同版本内容变了或版本号降低时失败；`--keep-list` 写出发布后 Release 应有的全部附件名；`--commit`、`--generated-at` 写进索引（`.github/workflows/market.yml` 用提交时间，结果可复现）。分类与标签在脚本的 `MARKET_META` 中声明（单测 `build-market.test.ts`） |
+| `market-skill.mjs` | 生成器用的技能规则（frontmatter 提取与校验），与前端 `skill-frontmatter.ts` 逐条一致，一致性由 `apps/desktop/src/features/market/skill-parity.test.ts` 核对 |
 | `check-tauri-imports.mjs` | 只允许 `src/lib/platform/tauri/` import `@tauri-apps/*` |
 | `check-icons.mjs` | 图标规范（技术方案第 16.1.1 节“图标”）：前端不得 import `lucide-react` 等图标库；`apps/desktop/src/components/icons/` 里的颜色只能是 `currentColor` / `none`；`<Icon>` 上不写透明度、任意颜色与数值 `size` / `strokeWidth` / `fill`（单测 `check-icons.test.ts`） |
 | `vendor-reicon.mjs` | 把 Reicon（MIT）的 Outline 图标收进 `apps/desktop/src/components/icons/icons.generated.ts`：读取手动下载解压的 `reicon-react` tarball（不引入依赖），按脚本内 `ICONS` 映射生成并校验颜色与线宽，之后用 Biome 格式化；来源与署名见该目录 `NOTICE.md` |

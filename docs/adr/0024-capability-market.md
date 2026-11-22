@@ -1,0 +1,269 @@
+# ADR 0024：能力市场——技能、MCP 与插件的浏览与一键安装
+
+- 状态：提议（2026-11-22，第 2 版：按用户决定改为“源码仓三目录 + 用户根目录三目录”、只校验 SHA-256、密钥明文本地、连接器并入插件）；
+  **M1（技能市场）已实现**（2026-11-22，见第 13 节）；同日用户补充决定：能力中心不做任何工作区与信任相关的操作（第 2 节第 6 条）
+- 基于：`dev` 分支 5af0638（设置中心八分组之后）
+- 修订（采纳后）：技术方案第 4.2 节（数据目录）、第 13 章、第 16 章、第 17 章、第 18 章、第 22.3 节（发布）、附录 A、附录 B；
+  ADR 0017“不做市场”一条作废；AGENTS.md 第 2.5 节增加“市场条目的环境变量明文保存”的例外说明
+
+## 1. 背景与目标
+
+- 能力中心（ADR 0017）能从 GitHub 链接 / zip / 本地文件夹装技能、手工编辑 `mcp.json`，前提是用户自己找到链接或配置，大多数用户过不了这一步。
+- 设置·能力中心已有“插件”“连接器”两个占位页签。
+- 目标：用户打开“能力中心 → 市场”，**浏览、搜索、点安装**即可，不需要链接、Git、npm，也不手写 JSON；Agent 在对话中缺能力时可以推荐，由用户点确认安装。
+
+## 2. 用户决定（2026-11-22）
+
+1. **三类、三个目录**：市场只有 **技能（skills）**、**MCP（mcp）**、**插件（plugins）** 三类；原“连接器”并入插件，统一叫插件。
+2. **源码仓根目录**放三个目录，内容是官方市场的全部条目（官方源清单）；**用户根目录**放三个同名目录，内容是用户全局已安装的条目。
+3. **官方源**为源码仓 `https://github.com/skaduv/primus`，构建产物**同步发布**到 `https://github.com/skaduv/primus-releases`（客户端只读公开仓，与自动更新同一模式，ADR 0009）。
+4. 官方源下载的包**不做签名等二次校验**，只校验下载包的 **SHA-256**。
+5. 用户填写的密钥、环境变量**不加密，直接明文保存在本地**。
+6. （2026-11-22 补充）**能力中心（市场、技能、MCP、插件全部页签）不做任何工作区或信任相关的操作**：没有工作区选择、
+   项目级安装，没有“信任此工作区 / 来源”的开关或提示，安装也不以“信任确认”的形式出现。能力中心装的一切都是全局的，
+   进 `<用户根>`（技能另有 Core 用户目录）。工作区信任只在打开工作区时由对话页单独确认（技术方案第 17.2 节），与能力中心无关。
+
+## 3. 参考方案（摘要）
+
+| 方案 | 借鉴 | 不照搬 |
+|---|---|---|
+| DeepSeek Harness 插件索引 | 单个静态 JSON 索引（`format: 1`）、多语言文本、分类 / 标签 / 排序键由索引声明、版本 + 兼容范围与“推荐版本”规则、索引由宿主进程拉取（限制重定向、限大小）、只读的市场搜索工具 | 默认不带任何源；按 npm / git 安装；安装前的来源 / 信任确认框（第 2 节第 6 条） |
+| DSH Plugin Hub（社区） | 可解释的单一排序信号（新上架、最近更新、星标），不用黑箱综合分；对话内搜索 | 只复制安装命令 |
+| Claude Code 插件市场 | 市场清单与条目自身清单分离、`<条目>@<市场>` 作为安装 ID、`archive` 来源 | Git 克隆分发 |
+| 官方 MCP Registry | 作为维护者挑选上架 MCP 的参考来源 | 客户端直接读取 |
+
+## 4. 目录约定
+
+### 4.1 源码仓根目录（官方源清单）
+
+```
+primus/                      （skaduv/primus，私有）
+├─ skills/
+│  └─ <名>/                  一个技能：SKILL.md 及其引用的文件（与 Core 技能目录格式完全相同）
+│     └─ market.yaml         市场元数据：标题、简介、分类、标签、图标、版本、兼容范围
+├─ mcp/
+│  └─ <名>/
+│     ├─ market.yaml         元数据 + 服务器模板（传输方式、入口、需要用户填写的环境变量 / 请求头）
+│     └─ server/             stdio 服务器源码或锁定的依赖清单（package.json + lock / requirements.txt）；远程服务器没有此目录
+├─ plugins/
+│  └─ <名>/
+│     ├─ market.yaml         元数据；可声明 `mcp`（原“连接器”：一个托管 MCP + 认证方式）
+│     ├─ extensions/  skills/  prompts/  themes/   Core 包的约定目录（都可选）
+│     └─ mcp/                可选：插件自带的 MCP 服务器，结构同上
+└─ scripts/build-market.mjs  生成索引与安装包（第 6 节）
+```
+
+- 三个目录在仓库根，与 `apps/`、`packages/` 并列，不进 pnpm 工作区；`check:naming`、`pnpm lint` 覆盖这些目录。
+- 目录名 `<名>` 即条目名，字母、数字、`-`、`_`（与 Core 的 MCP 服务器名规则一致），三类之间也不重名（安装 ID 唯一）。
+- 上架 = 往对应目录加一个文件夹并提交到 `dev`，按 AGENTS.md 第 9 节走 PR；下架 = 删掉文件夹。仓库就是官方源的唯一事实来源。
+
+### 4.2 用户根目录（全局已安装）
+
+```
+<安装目录>\data\users\<SID>\       用户根目录（下称 <用户根>）
+├─ skills\<名>\                    已安装技能 + install.json（版本、SHA-256、安装时间）
+├─ mcp\<名>\                       已安装 MCP：运行文件 + install.json（版本、SHA-256、写入 mcp.json 的服务器名）
+├─ plugins\<名>\                   已安装插件：Core 包内容 + install.json；自带 MCP 时运行文件在其 mcp\ 下
+└─ app\market\                     市场缓存（index.json 与 ETag、assets\ 下的图标与 README）与 env.json（第 7.2 节）
+```
+
+为什么是 `data\users\<SID>\` 而不是 `<安装目录>` 本身：安装目录在 Program Files、按机器安装，普通用户没有写权限（MSI 设置的 ACL），
+且 AGENTS.md 约束 C2 要求 App 数据只写 `<安装目录>\data`；`users\<SID>` 又按 Windows 用户隔离（第 4.3 节），两个用户装的东西互不可见。
+“全局”指相对项目级（`.primus/`、`.agents/`）而言，对当前 Windows 用户的所有工作区生效。开发模式下 `<用户根>` 为 `.dev-data/users/<SID>/`。
+
+### 4.3 Core 如何加载用户根目录（不改 `agent-core/`）
+
+| 目录 | 加载方式 |
+|---|---|
+| `skills\` | 薄壳生成 Core `settings.json` 时在 `skills` 数组里加入 `<用户根>\skills` 目录（Core 设置原生支持技能目录路径）；启停仍写 `-<技能文件路径>` 精确排除（ADR 0017） |
+| `mcp\` | Core 只读 `mcp.json`：安装时把服务器条目写进用户级 `<agentDir>\mcp.json`（复用 `mcp_config_write`），`command` / `args` 指向 `<用户根>\mcp\<名>\` 里的运行文件 |
+| `plugins\` | 每个已启用插件以本地路径加入 Core `settings.json` 的 `packages`；Core 按约定目录发现扩展、技能、提示模板、主题；插件自带的 MCP 同上写进 `mcp.json` |
+
+原有 `<agentDir>\skills` 与 `~/.agents/skills` 继续有效，技能页签照常列出；市场安装的条目一律进 `<用户根>` 下的三个目录，便于识别与卸载。
+
+## 5. 索引格式（`primus-market` format 1）
+
+由 `scripts/build-market.mjs` 从三个目录生成，用户不直接编辑。字段在 DSH `format 1` 的骨架上增加 `kind`、安装包与 MCP 模板。
+
+```json
+{
+  "format": 1,
+  "id": "official",
+  "title": { "zh": "乾元官方市场", "en": "Primus Official" },
+  "commit": "5af0638…",
+  "generatedAt": 1795680000,
+  "metadata": {
+    "categories": { "office": { "title": { "zh": "办公" } }, "dev": { "title": { "zh": "开发" } } },
+    "labels": { "featured": { "title": { "zh": "精选" } } }
+  },
+  "entries": [
+    {
+      "name": "amap",
+      "kind": "mcp",
+      "title": { "zh": "高德地图" },
+      "description": { "zh": "地点搜索、路线规划与天气" },
+      "icon": "icon-amap.svg",
+      "readme": "readme-amap.md",
+      "metadata": { "category": "office", "labels": ["featured"] },
+      "versions": [
+        {
+          "version": "1.2.0",
+          "publishTimestamp": 1795600000,
+          "engines": { "primus": ">=0.9.0" },
+          "package": { "file": "mcp-amap-1.2.0.zip", "size": 812345, "sha256": "…64 hex…" },
+          "mcp": {
+            "transport": "stdio",
+            "runtime": "node",
+            "entry": "server.js",
+            "env": { "AMAP_KEY": { "required": true, "label": { "zh": "高德 Web 服务 Key" }, "helpUrl": "https://…" } },
+            "exposure": "codemode"
+          }
+        }
+      ]
+    },
+    {
+      "name": "github",
+      "kind": "plugin",
+      "title": { "zh": "GitHub" },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "publishTimestamp": 1795600000,
+          "package": { "file": "plugin-github-1.0.0.zip", "size": 20480, "sha256": "…" },
+          "mcp": { "transport": "http", "url": "https://…/mcp", "auth": "oauth" }
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `kind` ∈ `skill` / `mcp` / `plugin`。插件带 `mcp` 字段即原“连接器”：界面显示“连接 / 断开”。
+- `package.file`、`icon`、`readme` 都是索引所在 Release 的**平铺附件名**（GitHub Release 的附件没有目录），相对索引解析；**每个版本都有安装包**（远程插件也有，至少含 `market.yaml` 与配套技能）。
+- 推荐版本 = 兼容当前 Primus 的最高非预发布版本（同 DSH）。
+- `mcp.env` / `mcp.headers` 里需要用户填写的值只声明名字、标签与获取指引，不带值。
+- 未知字段忽略、已知字段严格校验；校验库放 `packages/protocol`，生成器与前端共用。
+
+## 6. 构建与发布：`skaduv/primus` → `skaduv/primus-releases`
+
+- 新工作流 `.github/workflows/market.yml`：`main` 上 `skills/**`、`mcp/**`、`plugins/**` 有变化时运行（也可手动触发）。
+  1. 校验：`market.yaml` 格式、名字唯一、版本只增不减；技能按 Core 规则解析 frontmatter（复用 `skill-frontmatter.ts` 的规则，Core 不加载的拒绝）；
+     插件检查约定目录；密钥扫描（仓库里不得出现真实 Key）；单包 ≤ 256 MiB。
+  2. 打包：技能、插件按目录打 zip；stdio MCP 在 Windows x64 / ARM64 运行器上用**与发布版相同的**内置 Node / Python 预装依赖
+     （Node：esbuild 打成单文件或连同 `node_modules`；Python：`pip install --target`），打成按架构区分的 zip（`mcp-<名>-<版本>-<arch>.zip`）。
+     内置 `node.exe` 没有 npm、也没有 `npx` / `uvx`，所以依赖必须在 CI 预装好。
+  3. 冒烟：用 Core 命令行 `mcp list --json` 实测每个 MCP 能启动并列出工具；插件扩展能被 Core 加载。
+  4. 生成 `index.json`（含每个包的 SHA-256）、平铺的图标附件 `icon-<名>.<svg|png>` 与 README 附件 `readme-<名>.md`。
+     安装包是确定性 zip（stored、固定时间戳、按路径排序），同样的内容永远得到同样的 SHA-256，与 zlib 版本无关。
+  5. 发布：与安装包同样用 `PRIMUS_RELEASES_TOKEN`，上传到 `skaduv/primus-releases` 的固定 Release **`market`**（prerelease、不设 Latest），
+     同名附件覆盖、不在清单中的旧附件删除。客户端索引地址固定为
+     `https://github.com/skaduv/primus-releases/releases/download/market/index.json`（写在 `builtin.rs`，与 `FEED_BASE` 同处管理）。
+- 已发布的版本号不复用：同名同版本的包内容变了，构建失败（避免已安装用户的 SHA-256 对不上）。旧版本的包保留，供“安装旧版本”与回退。
+- 国内访问 GitHub 慢或不通时没有镜像兜底，这是已知风险（第 11 节）。
+
+## 7. 安装、校验与密钥
+
+### 7.1 校验：只校验 SHA-256
+
+- 索引通过 HTTPS 从 `primus-releases` 读取，不做签名验证。
+- 安装包下载后核对 `size` 与 `sha256`，不一致即删除并报“安装包校验失败”，不安装。这是唯一的完整性检查。
+- 解压沿用 `skill_archive.rs` 的安全规则（拒绝绝对路径、`..`、盘符、设备名、符号链接，校验 CRC），这是防路径穿越的必要检查，不属于“二次校验”。
+  技能包 64 MiB，插件 / MCP 包 256 MiB、20,000 个条目。先解到 `tmp\market-stage\<编号>`，再整体改名到 `<用户根>\<类>\<名>`（同卷原子），失败清理。
+
+### 7.2 密钥与环境变量：明文本地
+
+- 用户在安装时的环境变量表单或“连接”时填写的 Key、Token、环境变量，**明文**写入：
+  - 写进 `mcp.json` 对应服务器的 `env` / `headers`（与 Core 自己的 `mcp add`、ADR 0017 的现有做法一致）；
+  - 同时记在 `<用户根>\app\market\env.json`（按条目名分组），升级、修复、重装时自动回填，用户不必再输一次。
+- 文件只在 `users\<SID>\` 下，目录 ACL 仅当前用户与 SYSTEM 可读（第 4.3 节），这是唯一的保护。界面在填写处注明“保存在本机，未加密”。
+- 不再需要第 1 版的 `--mcp-run` 启动器，也不需要改 Core 的 `!命令` 解析；`--secret` 的名字白名单不变。
+- AGENTS.md 第 2.5 节“密钥绝不明文落盘”只约束模型渠道密钥与内置密钥；采纳后在该节加一句：市场条目（MCP / 插件）的环境变量与请求头按用户决定明文保存在 `users\<SID>\`。
+- OAuth 型插件仍由 Core 的 `mcp login` 完成，令牌由 Core 写入 `mcp-auth.json`，界面不接触。
+
+### 7.3 安装流程
+
+| 类 | 步骤 |
+|---|---|
+| 技能 | 下载 → 校验 → 解压到 `<用户根>\skills\<名>` → 新会话生效 |
+| MCP | 下载本架构的包 → 校验 → 解压到 `<用户根>\mcp\<名>` → 填写环境变量 → 前端生成服务器条目（`command` 为内置 `node.exe` / `python.exe` 的绝对路径，`args` 指向入口文件，`env` 为用户填写的值）→ `mcp_config_write`（版本冲突时重读后重试一次，仍失败则删除目录回滚）→ 自动 `mcp_list` 测试连接，结果显示在卡片上 |
+| 插件 | 下载 → 校验 → 解压到 `<用户根>\plugins\<名>` → 加入 Core `packages` → 有 `mcp` 时写 `mcp.json` 并显示“连接”（OAuth 调 `mcp_login`，API Key 弹表单写入 `env` / `headers`）。只上架源码仓里经过 PR 审查的插件（第 11 节），能力中心不另弹信任或风险确认 |
+
+- 更新：装新版本到暂存目录 → 校验 → 替换目录 → 改写 `mcp.json` 路径（用户手动改过的条目只换运行文件，配置改动先询问）→ 回填 `env.json`。失败停在旧版本。
+- 卸载：删目录、删 `mcp.json` 条目、从 `packages` 移除、OAuth 的调 `mcp_logout`；`env.json` 中该条目的值询问是否一并删除。
+- 启动对账（薄壳，只做文件层面）：`mcp.json` 中市场条目的 `node.exe` 路径与当前安装目录不一致时改写；目录被手动删掉的条目标“已损坏”，提供“修复 / 移除”。
+- 永不写 `~/.agents/`（ADR 0022）；`mcp.json` 已有同名手写服务器时安装前提示改名或替换。
+
+## 8. 客户端分工
+
+| 层 | 负责 |
+|---|---|
+| 薄壳 `market.rs`（新，目标 ≤ 700 行） | 拉取索引 / README / 图标（系统代理、15 s 超时、只允许 GitHub 发布下载的重定向、大小上限、ETag 缓存）、下载并校验 SHA-256、安全解压与原子放置 / 删除、维护 Core `settings.json` 的 `skills` 目录与 `packages`、读写 `env.json`、启动对账 |
+| 前端 `features/market/` | 索引校验（`packages/protocol`）、搜索 / 筛选 / 排序（中文按双字切分的模糊匹配，在内存中完成）、兼容性判断、环境变量表单、合成 `mcp.json` 条目（复用 `mcp-config.ts` 的校验与合并）；点“安装”直接安装，不弹确认框 |
+| 第一方扩展 `primus-market`（新） | 只读工具 `market_search`（读本地缓存的索引，不联网）与 `market_suggest`（推 `primus:market-suggest`，时间线显示带“安装”按钮的卡片，用户点击才安装） |
+| Core | 不改 |
+
+新增薄壳命令（附录 B，均补 `mock/` 实现）：`market_index_fetch(force)`、`market_asset(path)`（图标转 `data:` URL）、`market_install(kind, name, version)`、
+`market_uninstall(kind, name)`、`market_installed_list`、`market_plugin_set_enabled(name, enabled)`、`market_env_get(name)` / `market_env_set(name, values)`。
+
+## 9. 界面
+
+- 设置·能力中心页签：**市场** | 技能 | MCP | 插件（原“连接器”页签取消，内容并入插件）。地址 `/settings/?group=capabilities&tab=market`，不新增路由。
+  能力中心里没有工作区选择、项目级安装与信任开关（第 2 节第 6 条）：原来各页签下方的“工作区 / 信任此工作区 / 工作区声明的能力”区域已移除。
+  左栏“能力中心”默认打开市场；输入框“+”菜单加“从市场添加能力…”。
+- 市场页：搜索框；类别筛选（全部 / 技能 / MCP / 插件）；分类按钮；排序（推荐 = 索引顺序、最新上架、最近更新）；首屏“精选”。
+- 卡片：图标、标题、类别、一句简介、状态按钮（安装 / 已安装 / 有更新 / 不兼容 / 已损坏）；点“安装”直接安装（全局生效），不弹确认框；
+  详情抽屉显示 README（markdown-it，禁用 HTML）、需要填写的环境变量、版本列表、更新日志。
+- 技能 / MCP / 插件页签：市场装的行标“来自市场 · v1.2.0”，带更新 / 卸载；插件中带 MCP 的行显示连接状态与“连接 / 断开”。
+- 文案进 `strings.ts`；图标只用 `<Icon>`（新增 `store`、`plug` 的 Reicon 映射）；字号只用令牌；长列表虚拟滚动、不套玻璃。
+
+## 10. 分期
+
+| 里程碑 | 周期（估） | 内容 | 验收 |
+|---|---|---|---|
+| M1 技能市场 | 2 周 | 仓库根三目录与 `market.yaml` 规范、`build-market.mjs`、`market.yml` 发布到 `primus-releases`；`market.rs` 拉取 / 校验 / 安装技能；`<用户根>\skills` 接入 Core；市场页；首批 15–20 个技能 | 干净 Windows 11 上不填链接装上一个技能并在新会话用到；改动包内容后 SHA-256 不符被拒；断网时显示缓存 |
+| M2 MCP | 2 周 | Node / Python 预打包流水线、按架构出包、环境变量表单、写 `mcp.json`、连接测试、对账 | 装上一个需要 Key 的 MCP，工具可调用；卸载后 `mcp.json` 与目录无残留 |
+| M3 插件与对话推荐 | 2 周 | 插件包（`packages`）、OAuth / API Key 连接、更新检查与角标、`primus-market` 扩展与建议卡片 | 插件扩展被 Core 加载；GitHub 插件 OAuth 连接成功；对话中推荐并一键安装 |
+
+## 11. 风险与取舍
+
+- **不做签名**：索引与安装包的可信度完全依赖 GitHub 账号与 `PRIMUS_RELEASES_TOKEN` 的安全；令牌泄露即可替换索引和包（SHA-256 写在同一个索引里，挡不住）。
+  缓解：令牌只授权公开仓 Contents 写，开启仓库的标签 / Release 保护；日后需要时再加 minisign，格式里已留出位置。
+- **明文密钥**：同一 Windows 用户下运行的任何程序、以及被 Agent 读取 `mcp.json` 都能拿到 Key（primus-guard 在询问 / 自动编辑模式下读取 App 数据目录要确认，完全访问模式直接放行）。界面已提示。
+- **GitHub 可达性**：国内网络下 `github.com` 发布下载可能很慢或失败；失败时提示“市场暂时无法访问”，保留缓存可浏览、已装条目不受影响。
+- **插件即代码**：插件扩展与 Core 同权限运行；只上架源码仓里经过 PR 审查的插件。
+
+## 12. 需要同步修改
+
+- 技术方案：第 4.2 节（`<用户根>` 下 `skills\` `mcp\` `plugins\` 与 `app\market\`）、第 13 章（新增 13.6 能力市场）、第 16、18 章（页签与 `tab` 参数）、第 17 章（信任模型、明文环境变量）、第 22.3 节（`market.yml` 与 `market` Release）、附录 A（`primus-market`、`primus:market-suggest`）、附录 B（第 8 节命令）。
+- AGENTS.md：仓库地图加 `skills/`、`mcp/`、`plugins/`；第 2.5 节加明文例外。
+- `packages/protocol`：索引类型与 `primus:market-suggest`。
+- 测试：索引校验与搜索（Vitest，含中文匹配）、`market.rs` 的 SHA-256 校验 / 解压 / 回滚 / 对账（cargo nextest）、端到端“安装技能 → 新会话可见”（e2e，Faux 模型）。
+
+## 13. M1 实现记录（2026-11-22）
+
+已实现（`dev` 分支）：
+
+- 仓库根 `skills/`（首批 4 个第一方中文技能：周报撰写、会议纪要、中文校对与润色、提交信息）、`mcp/`、`plugins/`（只有 README，
+  M2 / M3 之前出现条目即构建失败）；`market.yaml` 规范写在 `skills/README.md`：已知键严格、**未知键报错**（防拼写错误），
+  分类与标签只能引用 `scripts/build-market.mjs` 中 `MARKET_META` 声明的键。
+- `packages/protocol/src/market.ts`：索引类型、`parseMarketIndex`、SemVer 与兼容范围（`>=` `>` `<=` `<` `=`、空格为“且”、`||` 为“或”、`*`；
+  预发布版本只匹配同修订号上带预发布的比较项）、推荐版本。
+- `scripts/build-market.mjs`：第 6 节第 1、2（仅技能）、4 步；技能 `name` 必须与目录名相同，Core 只告警的名称 / 长度问题也拒绝；
+  第 3 步冒烟留给 M2 / M3。
+- `.github/workflows/market.yml`：下载现有 `index.json` → 生成 → 安装包先传、索引最后传 → 删除不在保留清单中的旧附件 → 核对。
+- 薄壳 `market.rs`（约 680 行，单测在 `market/tests.rs`）与 5 个命令：`market_index_fetch`、`market_asset`、`market_install`、
+  `market_uninstall`、`market_installed_list`；`market_plugin_set_enabled`、`market_env_get` / `market_env_set` 与启动对账随 M2 / M3 加入。
+  索引地址常量 `MARKET_BASE_URL` 写在 `builtin.rs`（`updater.rs` 的 `FEED_BASE` 同一模式）；Core `settings.json` 的 `skills`
+  目录由 `core_config.rs` 在启动与每次安装前维护（与其他设置写入共用一把锁）。
+- 前端 `features/market/`（市场页、搜索 / 筛选 / 排序 / 兼容逻辑与单测）、能力中心页签 市场 | Skills | MCP | 插件，技能页签标出
+  “来自市场”的技能（只能启停）。
+
+与本 ADR 正文的差异：
+
+- 附件平铺：图标与 README 用 `icon-<名>.*`、`readme-<名>.md`，不放子目录（Release 附件没有目录）。
+- 安装包用 stored（不压缩）zip，保证确定性；技能都是小文本，体积影响可以忽略，M2 的大包再评估。
+- 新图标 `store`、`plug` 的 Reicon 映射没有加：需要手动下载 Reicon 包重新生成（AGENTS.md 第 4 节），本次用已有的
+  `bulb` / `server` / `puzzle` / `download` 代替。
+- 市场列表是两列卡片网格而非虚拟滚动：首批条目很少，条目上百时再改虚拟滚动。
+- AGENTS.md 第 2.5 节的明文环境变量例外与 `primus:market-suggest` 类型分别随 M2、M3 加入（M1 不保存任何环境变量）。
+

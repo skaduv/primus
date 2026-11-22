@@ -1,0 +1,183 @@
+# 能力市场发布（ADR 0024 第 6 节）：main 上 skills/、mcp/、plugins/ 有变化时（或手动触发），用 scripts/build-market.mjs
+# 校验三个目录、打安装包、生成 index.json 与图标 / README 附件，发布到公开仓 skaduv/primus-releases 的固定 Release `market`
+# （prerelease、不设 Latest；与自动更新清单 update-feed 同一模式，ADR 0009）。客户端只读
+# https://github.com/skaduv/primus-releases/releases/download/market/index.json（写在薄壳 builtin.rs）。
+# - 写公开仓使用只授权该公开仓 Contents 写权限的 PRIMUS_RELEASES_TOKEN（与 release.yml 相同）。
+# - 先下载 Release 上现有的 index.json 交给生成器：已发布的旧版本保留在索引里（供安装旧版本与回退），同名同版本内容
+#   变了、或版本号降低时构建失败（避免已安装用户的 SHA-256 对不上）。
+# - 上传：同名附件 --clobber 覆盖（index.json 最后上传，先让它引用的安装包就位）；上传失败时用旧 index.json 恢复。
+#   全部成功后删除不在保留清单中的旧附件（下架的条目、不再引用的图标与 README）。
+# - M1 只发布技能；MCP 的按架构预打包与 Core 冒烟、插件的加载检查在 M2 / M3 加入本工作流。
+name: Market
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "skills/**"
+      - "mcp/**"
+      - "plugins/**"
+      - "scripts/build-market.mjs"
+      - "scripts/market-skill.mjs"
+      - "packages/protocol/src/market.ts"
+      - ".github/workflows/market.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一时刻只发布一次：两次运行交错“读旧索引 → 上传”会丢版本记录
+concurrency:
+  group: market-publish
+  cancel-in-progress: false
+
+env:
+  MARKET_REPO: skaduv/primus-releases
+  MARKET_TAG: market
+
+jobs:
+  publish:
+    name: 构建并发布能力市场
+    # 手动触发可以选任意分支：只有 main 才发布，功能分支上的条目必须经 PR 合入后才上架
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v6.1.0 # 版本取自 package.json 的 packageManager
+
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # 生成器与索引校验的单测先过，再碰公开仓
+      - run: pnpm exec vitest run --project node scripts/build-market.test.ts packages/protocol/src/market.test.ts
+
+      - name: 检查公开发布仓凭证
+        env:
+          GH_TOKEN: ${{ secrets.PRIMUS_RELEASES_TOKEN }}
+        run: |
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::error::缺少 PRIMUS_RELEASES_TOKEN；请配置只授权公开仓 Contents 写权限的 Fine-grained Token"
+            exit 1
+          fi
+          if ! gh repo view "$MARKET_REPO" --json nameWithOwner --jq .nameWithOwner >/dev/null; then
+            echo "::error::PRIMUS_RELEASES_TOKEN 无法访问 ${MARKET_REPO}"
+            exit 1
+          fi
+
+      - name: 读取已发布的索引
+        env:
+          GH_TOKEN: ${{ secrets.PRIMUS_RELEASES_TOKEN }}
+          GH_REPO: ${{ env.MARKET_REPO }}
+        run: |
+          set -euo pipefail
+          mkdir -p market-old
+          # 只有明确“Release 不存在”才按首次发布处理；网络等其他错误一律停止，
+          # 否则会在没有旧索引的情况下覆盖已发布的市场、删掉旧版本附件
+          if ! gh release view "$MARKET_TAG" --json id >/dev/null 2>market-old/view.err; then
+            if grep -qi "release not found" market-old/view.err; then
+              echo "Release ${MARKET_TAG} 还不存在：首次发布"
+              exit 0
+            fi
+            cat market-old/view.err >&2
+            echo "::error::查询 Release ${MARKET_TAG} 失败，停止发布"
+            exit 1
+          fi
+          # 先单独查询附件列表：查询失败就停止发布，不能当成“没有旧索引”而丢掉已发布的版本记录
+          gh release view "$MARKET_TAG" --json assets --jq '.assets[].name' > market-old/assets.txt
+          if grep -Fxq index.json market-old/assets.txt; then
+            gh release download "$MARKET_TAG" --pattern index.json --dir market-old
+          fi
+
+      - name: 生成索引与安装包
+        run: |
+          set -euo pipefail
+          args=(--out dist/market --commit "$GITHUB_SHA" --keep-list market-keep.txt
+                --generated-at "$(git log -1 --format=%ct "$GITHUB_SHA")")
+          if [[ -f market-old/index.json ]]; then args+=(--previous market-old/index.json); fi
+          node scripts/build-market.mjs "${args[@]}"
+          # 保留清单里引用、但本次没有输出的附件（旧版本安装包）必须已在 Release 上
+          while IFS= read -r name; do
+            [[ -z "$name" || -f "dist/market/$name" ]] && continue
+            if ! grep -Fxq -- "$name" market-old/assets.txt 2>/dev/null; then
+              echo "::error::索引引用的旧附件 ${name} 不在 Release 上"
+              exit 1
+            fi
+          done < market-keep.txt
+
+      - name: 发布到 ${{ env.MARKET_REPO }} 的 Release ${{ env.MARKET_TAG }}
+        env:
+          GH_TOKEN: ${{ secrets.PRIMUS_RELEASES_TOKEN }}
+          GH_REPO: ${{ env.MARKET_REPO }}
+        run: |
+          set -euo pipefail
+          retry() {
+            local i
+            for i in 1 2 3; do
+              "$@" && return 0
+              echo "::warning::第 ${i} 次失败：$*" >&2
+              sleep $((i * 10))
+            done
+            return 1
+          }
+          if gh release view "$MARKET_TAG" --json id >/dev/null 2>&1; then
+            retry gh release edit "$MARKET_TAG" --prerelease --latest=false
+          else
+            gh release create "$MARKET_TAG" \
+              --target main \
+              --title "乾元 Primus 能力市场" \
+              --notes "能力市场的索引（index.json）、安装包、图标与说明，由 market 工作流自动维护，请勿手动修改或删除。" \
+              --prerelease --latest=false
+          fi
+          # 安装包、图标与 README 先上传，index.json 最后：客户端读到新索引时，它引用的附件都已就位
+          mapfile -t assets < <(find dist/market -maxdepth 1 -type f ! -name index.json -printf '%p\n' | LC_ALL=C sort)
+          if [[ ${#assets[@]} -gt 0 ]]; then
+            retry gh release upload "$MARKET_TAG" "${assets[@]}" --clobber \
+              || { echo "::error::上传安装包失败，索引未更新"; exit 1; }
+          fi
+          if ! gh release upload "$MARKET_TAG" dist/market/index.json --clobber; then
+            # --clobber 会先删旧附件：上传失败时放回旧索引，客户端继续读到一致的旧版本
+            echo "::error::上传 index.json 失败，尝试恢复旧索引"
+            if [[ -f market-old/index.json ]]; then
+              gh release upload "$MARKET_TAG" market-old/index.json --clobber || echo "::error::恢复旧索引也失败了，请手动检查 Release ${MARKET_TAG}"
+            fi
+            exit 1
+          fi
+          # 新索引就位后删除不在保留清单中的旧附件（下架的条目、不再引用的图标与 README）
+          gh release view "$MARKET_TAG" --json assets --jq '.assets[].name' | while IFS= read -r old; do
+            [[ -z "$old" ]] && continue
+            if ! grep -Fxq -- "$old" market-keep.txt; then
+              echo "删除不在清单中的旧附件：$old"
+              retry gh release delete-asset "$MARKET_TAG" "$old" --yes \
+                || { echo "::error::删除旧附件 $old 失败"; exit 1; }
+            fi
+          done
+
+      - name: 核对发布结果
+        env:
+          GH_TOKEN: ${{ secrets.PRIMUS_RELEASES_TOKEN }}
+          GH_REPO: ${{ env.MARKET_REPO }}
+        run: |
+          set -euo pipefail
+          state="$(gh release view "$MARKET_TAG" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')"
+          [[ "$state" == "false true" ]] || { echo "::error::Release ${MARKET_TAG} 状态不符（draft prerelease = ${state}）"; exit 1; }
+          actual="$(gh release view "$MARKET_TAG" --json assets --jq '.assets[].name' | LC_ALL=C sort)"
+          expected="$(LC_ALL=C sort market-keep.txt | sed '/^$/d')"
+          [[ "$actual" == "$expected" ]] || { echo "::error::Release 附件与保留清单不符："; echo "$actual"; exit 1; }
+          mkdir -p market-check
+          gh release download "$MARKET_TAG" --pattern index.json --dir market-check --clobber
+          cmp market-check/index.json dist/market/index.json || { echo "::error::Release 上的 index.json 与本次生成的不一致"; exit 1; }
+          # 逐个核对本次上传的安装包 SHA-256
+          jq -r '.entries[].versions[].package | "\(.sha256)  \(.file)"' dist/market/index.json > market-sums.txt
+          while read -r sum file; do
+            [[ -f "dist/market/$file" ]] || continue
+            echo "$sum  dist/market/$file" | sha256sum --check --strict --quiet
+          done < market-sums.txt
+          echo "✓ ${MARKET_REPO} ${MARKET_TAG}：$(jq '.entries | length' dist/market/index.json) 个条目"
