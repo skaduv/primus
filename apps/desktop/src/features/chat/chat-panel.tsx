@@ -290,6 +290,8 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
   const [preview, setPreview] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const mirrorRef = useRef<HTMLDivElement>(null);
+  /** 镜像层里语音插入点（临时文本末尾）的标记：录音中让输入框滚到这里 */
+  const voiceCaretRef = useRef<HTMLSpanElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [composerRef, composerHeight] = useElementHeight<HTMLDivElement>();
   const reducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
@@ -424,14 +426,40 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
   useLayoutEffect(() => {
     const el = inputRef.current;
     if (!el) return;
+    // 高度先置 0 才能量出内容高度，但这会把滚动位置清零：量完恢复，否则内容一变（打字、语音插入）
+    // 超出 6 行的输入框就跳回顶部，看不到正在输入的位置
     const prev = el.style.height;
+    const scrollTop = el.scrollTop;
     el.style.height = "0px";
     const content = el.scrollHeight;
     el.style.height = prev;
+    el.scrollTop = scrollTop;
     const max = expanded ? Math.round(window.innerHeight * 0.5) : INPUT_LINE_PX * INPUT_MAX_LINES;
     setOverflowing(content > INPUT_LINE_PX * INPUT_MAX_LINES);
     setInputHeight(Math.min(Math.max(content, INPUT_LINE_PX * INPUT_MIN_LINES), max));
   }, [shownDraft, expanded]);
+
+  // 录音中：插入点停在开始录音时的光标处。受控值每次更新都会把选区移到末尾，镜像层也不会跟着输入框滚动，
+  // 所以每次更新后把选区放回插入点，并把输入框与镜像层一起滚到插入点所在行（在可见范围内就不动）
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 内容、高度变化时重新定位
+  useLayoutEffect(() => {
+    if (!voice.recording) return;
+    const el = inputRef.current;
+    const mirror = mirrorRef.current;
+    const mark = voiceCaretRef.current;
+    const ctx = voiceCtx.current;
+    if (!el || !mirror || !mark || !ctx) return;
+    const caret = ctx.before.length + voice.interim.length;
+    if (el.selectionStart !== caret || el.selectionEnd !== caret)
+      el.setSelectionRange(caret, caret);
+    const top = mark.offsetTop;
+    const bottom = top + INPUT_LINE_PX;
+    let next = el.scrollTop;
+    if (top < next) next = top;
+    else if (bottom > next + el.clientHeight) next = bottom - el.clientHeight;
+    el.scrollTop = next;
+    mirror.scrollTop = el.scrollTop;
+  }, [shownDraft, inputHeight, voice.recording, voice.interim]);
 
   // 附件只取本地路径（不复制文件），去重后追加
   const [pickError, setPickError] = useState<string | null>(null);
@@ -1234,6 +1262,7 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
                         voiceText.before
                       )}
                       <span className="text-muted transition-colors">{voice.interim}</span>
+                      <span ref={voiceCaretRef} />
                       {voiceText.after}
                     </div>
                   )}

@@ -3,6 +3,7 @@ import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import { CleanCopy } from "@/components/clean-copy";
 import { KeepAliveShell } from "@/components/layout/keep-alive-shell";
+import { PointerFocus } from "@/components/pointer-focus";
 import { AppearanceController } from "@/components/theme/appearance-controller";
 import { UpdatePrompt } from "@/features/update/update-prompt";
 import { strings } from "@/lib/strings";
@@ -22,6 +23,8 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         <AppearanceController />
         {/* 选中复制：只复制纯文本，不带格式、不加任何内容（lib/clean-copy.ts） */}
         <CleanCopy />
+        {/* 鼠标点过的按钮在菜单 / 对话框关闭后不保持“悬停”样式（lib/pointer-focus.ts） */}
+        <PointerFocus />
         {/* 主界面常驻在布局里，切换页面时不卸载（见 KeepAliveShell）；主页本身不再渲染内容 */}
         <KeepAliveShell />
         {children}
