@@ -1,0 +1,9 @@
+# 市场元数据（规范见 skills/README.md）
+title: 中文校对与润色
+description: 按国家标准检查错别字、标点、数字与病句，分“只纠错”“纠错并润色”两档修改并逐条说明。
+category: writing
+labels: [featured]
+version: 1.0.0
+engines:
+  primus: ">=0.1.6"
+changelog: 首次上架。

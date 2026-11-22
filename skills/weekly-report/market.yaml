@@ -1,0 +1,9 @@
+# 市场元数据（规范见 skills/README.md）
+title: 周报撰写
+description: 把一周的零散记录、提交与会议笔记整理成结构清晰的中文周报。
+category: office
+labels: [featured]
+version: 1.0.0
+engines:
+  primus: ">=0.1.6"
+changelog: 首次上架。
