@@ -92,6 +92,8 @@ pub(crate) enum SkillScope {
     User,
     /// `~/.agents/skills`：其他工具共用的目录，只能启停
     Agents,
+    /// `<用户根>/skills`：能力市场安装的技能（ADR 0024），只能启停，更新与卸载在市场里进行
+    Market,
 }
 
 /// 列表中的一个技能。
@@ -263,7 +265,7 @@ pub(crate) fn user_skills_dir(core_dir: &Path) -> PathBuf {
     core_dir.join("skills")
 }
 
-fn is_link(path: &Path) -> bool {
+pub(crate) fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| {
         m.file_type().is_symlink() || {
             #[cfg(windows)]
@@ -314,6 +316,17 @@ pub(crate) fn list(
     home: Option<&Path>,
     settings: &Map<String, Value>,
 ) -> Vec<SkillInfo> {
+    list_with_market(core_dir, home, None, settings)
+}
+
+/// 同 [`list`]，另外列出能力市场的技能目录 `market`（写在 Core 设置 `skills` 里的目录，按 Core 用户目录的规则发现，
+/// baseDir 为 Core 用户目录），排在用户级目录之后。
+pub(crate) fn list_with_market(
+    core_dir: &Path,
+    home: Option<&Path>,
+    market: Option<&Path>,
+    settings: &Map<String, Value>,
+) -> Vec<SkillInfo> {
     let user_root = user_skills_dir(core_dir);
     let mut roots = vec![(
         user_root.clone(),
@@ -321,6 +334,14 @@ pub(crate) fn list(
         SkillScope::User,
         core_dir.to_path_buf(),
     )];
+    if let Some(market) = market {
+        roots.push((
+            market.to_path_buf(),
+            Mode::Core,
+            SkillScope::Market,
+            core_dir.to_path_buf(),
+        ));
+    }
     if let Some(home) = home {
         let agents = home.join(".agents");
         roots.push((
@@ -383,7 +404,17 @@ pub(crate) fn locate(
     home: Option<&Path>,
     file: &str,
 ) -> Result<(PathBuf, PathBuf, PathBuf, SkillScope), SkillError> {
-    let skills = list(core_dir, home, &Map::new());
+    locate_with_market(core_dir, home, None, file)
+}
+
+/// 同 [`locate`]，也在能力市场的技能目录里找（启停用）。
+pub(crate) fn locate_with_market(
+    core_dir: &Path,
+    home: Option<&Path>,
+    market: Option<&Path>,
+    file: &str,
+) -> Result<(PathBuf, PathBuf, PathBuf, SkillScope), SkillError> {
+    let skills = list_with_market(core_dir, home, market, &Map::new());
     let found = skills
         .into_iter()
         // 按路径比较而不是按字符串：Windows 上 `/` 与 `\` 同为分隔符，界面或调用方拼出的路径分隔符可能与列表不同
@@ -391,7 +422,7 @@ pub(crate) fn locate(
         .ok_or_else(|| invalid("找不到这个技能，可能已被删除"))?;
     let path = PathBuf::from(&found.file);
     let base = match found.scope {
-        SkillScope::User => core_dir.to_path_buf(),
+        SkillScope::User | SkillScope::Market => core_dir.to_path_buf(),
         SkillScope::Agents => home.map(|h| h.join(".agents")).unwrap_or_default(),
     };
     let target = skill_target(&path);
@@ -1228,6 +1259,38 @@ mod tests {
             ]
         );
         assert_eq!(list[1].content.as_deref(), Some(SKILL));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lists_market_skills_as_enable_only() {
+        let root = temp("market-list");
+        let core = root.join("core");
+        let market = root.join("skills");
+        write(&core.join("skills/review/SKILL.md"), SKILL);
+        write(&market.join("weekly-report/SKILL.md"), SKILL);
+        write(&market.join("weekly-report/install.json"), "{}");
+        write(&market.join(".old.replaced-1/SKILL.md"), SKILL);
+        let file = market.join("weekly-report/SKILL.md");
+        let mut settings = Map::new();
+        settings.insert("skills".into(), serde_json::json!([disable_pattern(&file)]));
+        let list = list_with_market(&core, None, Some(&market), &settings);
+        let rows: Vec<_> = list
+            .iter()
+            .map(|s| (s.dir_name.as_str(), s.scope, s.enabled, s.deletable))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("review", SkillScope::User, true, true),
+                ("weekly-report", SkillScope::Market, false, false),
+            ]
+        );
+        let (_, base, _, scope) =
+            locate_with_market(&core, None, Some(&market), &file.to_string_lossy()).unwrap();
+        assert_eq!((base, scope), (core.clone(), SkillScope::Market));
+        assert!(locate(&core, None, &file.to_string_lossy()).is_err());
+        assert!(delete(&core, None, &file.to_string_lossy()).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -274,6 +274,15 @@ impl DataPaths {
     pub(crate) fn images_dir(&self) -> PathBuf {
         self.user_dir().join("images")
     }
+    /// `users/<SID>/skills`：能力市场安装的技能（ADR 0024 第 4.2 节的 `<用户根>/skills`），由 market 按需创建，
+    /// 目录本身写进 Core `settings.json` 的 `skills`
+    pub(crate) fn market_skills_dir(&self) -> PathBuf {
+        self.user_dir().join("skills")
+    }
+    /// `users/<SID>/app/market`：能力市场的缓存（索引、图标、README，ADR 0024 第 4.2 节）
+    pub(crate) fn market_cache_dir(&self) -> PathBuf {
+        self.app_dir().join("market")
+    }
     /// `users/<SID>/updates`：自动更新的待装包与 pending.json（ADR 0007）
     pub(crate) fn updates_dir(&self) -> PathBuf {
         self.user_dir().join("updates")

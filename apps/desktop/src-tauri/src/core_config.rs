@@ -275,6 +275,41 @@ pub(crate) fn set_shell_tools(core_dir: &Path, powershell: bool) -> io::Result<b
     write_settings(core_dir, &settings)
 }
 
+/// 路径比较用的形式：分隔符统一为 `/`，去掉末尾的 `/`；Windows 上不区分大小写。
+fn path_key(p: &str) -> String {
+    let s = p.replace('\\', "/");
+    let s = s.trim_end_matches('/');
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s.to_owned()
+    }
+}
+
+/// 确保 Core `settings.json` 的 `skills` 里有 `dir`（ADR 0024 第 4.3 节）：没有时追加，返回是否有改动。
+/// `skills` 不是数组时不改，返回错误。
+pub(crate) fn apply_skills_dir(
+    settings: &mut Map<String, Value>,
+    dir: &Path,
+) -> Result<bool, String> {
+    let entry = dir.to_string_lossy().into_owned();
+    let key = path_key(&entry);
+    let list = settings
+        .entry("skills")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Value::Array(list) = list else {
+        return Err("settings.json 的 skills 不是数组，未加入市场技能目录".into());
+    };
+    if list
+        .iter()
+        .any(|v| v.as_str().is_some_and(|s| path_key(s) == key))
+    {
+        return Ok(false);
+    }
+    list.push(Value::String(entry));
+    Ok(true)
+}
+
 /// 应用渠道配置：写 `models.json`，默认模型失效时改为第一个可用模型（没有时清除）。返回可用模型。
 pub(crate) fn apply(
     store: &ProviderStore,
@@ -568,6 +603,18 @@ impl ModelConfigState {
         if let Err(e) = set_shell_tools(&self.core_dir, powershell) {
             eprintln!("[core_config] 跳过命令工具设置（未写入 settings.json）：{e}");
         }
+    }
+
+    /// 确保 Core `settings.json` 的 `skills` 含能力市场的技能目录（ADR 0024 第 4.3 节），并创建该目录。与其他写入共用一把锁。
+    /// `settings.json` 无法解析或 `skills` 不是数组时不改写，返回错误。
+    pub(crate) fn ensure_skills_dir(&self, dir: &Path) -> Result<(), String> {
+        let _inner = self.lock();
+        fs::create_dir_all(dir).map_err(|e| format!("无法创建市场技能目录：{e}"))?;
+        let mut settings = read_settings_strict(&self.core_dir).map_err(|e| e.to_string())?;
+        if apply_skills_dir(&mut settings, dir)? {
+            write_settings(&self.core_dir, &settings).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub(crate) fn info(&self) -> ModelsInfo {

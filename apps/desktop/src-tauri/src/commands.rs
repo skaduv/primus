@@ -1268,6 +1268,15 @@ impl From<crate::mcp_config::McpConfigError> for CapabilityError {
     }
 }
 
+impl From<crate::market::MarketError> for CapabilityError {
+    fn from(e: crate::market::MarketError) -> Self {
+        Self {
+            code: e.code(),
+            message: e.to_string(),
+        }
+    }
+}
+
 impl From<String> for CapabilityError {
     fn from(message: String) -> Self {
         Self {
@@ -1337,9 +1346,10 @@ async fn download_github_zip(url: &str) -> Result<Vec<u8>, String> {
 #[tauri::command(async)]
 pub(crate) fn skills_list(paths: State<'_, DataPaths>) -> Vec<crate::skills::SkillInfo> {
     let settings = crate::core_config::read_settings(&paths.core_dir());
-    crate::skills::list(
+    crate::skills::list_with_market(
         &paths.core_dir(),
         crate::skills::home_dir().as_deref(),
+        Some(&paths.market_skills_dir()),
         &settings,
     )
 }
@@ -1427,14 +1437,82 @@ pub(crate) fn skill_set_enabled(
     enabled: bool,
 ) -> Result<(), CapabilityError> {
     let core = paths.core_dir();
-    let (path, base, _, _) =
-        crate::skills::locate(&core, crate::skills::home_dir().as_deref(), &file)?;
+    let (path, base, _, _) = crate::skills::locate_with_market(
+        &core,
+        crate::skills::home_dir().as_deref(),
+        Some(&paths.market_skills_dir()),
+        &file,
+    )?;
     let mut settings =
         crate::core_config::read_settings_strict(&core).map_err(|e| e.to_string())?;
     if crate::skills::apply_enabled(&mut settings, &path, &base, enabled)? {
         crate::core_config::write_settings(&core, &settings).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// 拉取能力市场索引（ADR 0024）：返回索引原文（由前端校验）；`force` 为假时新鲜期内直接用缓存，
+/// 联网失败时退回缓存并带上原因，没有缓存才报错（code `network`）。
+#[tauri::command]
+pub(crate) async fn market_index_fetch(
+    paths: State<'_, DataPaths>,
+    force: bool,
+) -> Result<crate::market::Cached, CapabilityError> {
+    let dirs = crate::market::MarketDirs::new(&paths);
+    Ok(crate::market::fetch_index(&dirs, force).await?)
+}
+
+/// 读取市场附件（图标转 `data:` URL，README 返回 Markdown 文本），按 ETag 缓存。
+#[tauri::command]
+pub(crate) async fn market_asset(
+    paths: State<'_, DataPaths>,
+    path: String,
+) -> Result<String, CapabilityError> {
+    let dirs = crate::market::MarketDirs::new(&paths);
+    Ok(crate::market::fetch_asset(&dirs, &path).await?)
+}
+
+/// 从市场安装条目的指定版本（M1 只支持技能）：按缓存的索引下载安装包，核对大小与 SHA-256，解压到
+/// `<用户根>/skills/<name>`，并确保该目录在 Core 设置 `skills` 中（新会话生效）。不一致时以 code `integrity` 拒绝。
+#[tauri::command]
+pub(crate) async fn market_install(
+    paths: State<'_, DataPaths>,
+    model_config: State<'_, ModelConfigState>,
+    kind: String,
+    name: String,
+    version: String,
+) -> Result<crate::market::InstalledEntry, CapabilityError> {
+    crate::market::check_kind(&kind, &name)?;
+    let dirs = crate::market::MarketDirs::new(&paths);
+    let pkg =
+        crate::market::find_package(&crate::market::cached_index(&dirs)?, &kind, &name, &version)?;
+    let data = crate::market::download(&pkg).await?;
+    model_config.ensure_skills_dir(&dirs.skills)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::market::install_skill(&dirs, &name, &version, &pkg, &data)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(Into::into)
+}
+
+/// 卸载市场安装的条目（只删带匹配 `install.json` 的目录）。
+#[tauri::command(async)]
+pub(crate) fn market_uninstall(
+    paths: State<'_, DataPaths>,
+    kind: String,
+    name: String,
+) -> Result<(), CapabilityError> {
+    let dirs = crate::market::MarketDirs::new(&paths);
+    Ok(crate::market::uninstall(&dirs, &kind, &name)?)
+}
+
+/// 市场安装的条目（`<用户根>/skills` 下带 `install.json` 的目录）。
+#[tauri::command(async)]
+pub(crate) fn market_installed_list(
+    paths: State<'_, DataPaths>,
+) -> Vec<crate::market::InstalledEntry> {
+    crate::market::installed(&crate::market::MarketDirs::new(&paths))
 }
 
 /// 读取用户级 `mcp.json`（原文与版本），并附带只读的 `~/.agents/mcp.json`（ADR 0022）。
