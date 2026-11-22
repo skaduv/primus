@@ -311,6 +311,8 @@ fn placement(root: &Path, target: &Path) -> Option<(PathBuf, bool)> {
 }
 
 /// 列出技能：用户级目录在前，`~/.agents/skills` 在后（与 Core 加载顺序一致）。
+/// 生产代码都走 [`list_with_market`]，这个不带市场目录的入口只留给单测。
+#[cfg(test)]
 pub(crate) fn list(
     core_dir: &Path,
     home: Option<&Path>,
