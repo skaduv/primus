@@ -58,6 +58,23 @@ describe("pointer-focus", () => {
     expect(calls).toEqual([undefined, { focusVisible: true }]);
   });
 
+  it("可编辑区域不处理：plaintext-only 与继承的可编辑状态", () => {
+    window.dispatchEvent(new Event("pointerdown"));
+    const plain = document.createElement("div");
+    plain.setAttribute("contenteditable", "plaintext-only");
+    plain.tabIndex = 0;
+    document.body.append(plain);
+    plain.focus();
+    // 继承父元素可编辑状态的子元素：按 isContentEditable 判断（jsdom 不实现，这里模拟浏览器的值）
+    const child = document.createElement("span");
+    child.tabIndex = 0;
+    Object.defineProperty(child, "isContentEditable", { value: true });
+    plain.append(child);
+    child.focus();
+    button().focus();
+    expect(calls).toEqual([undefined, undefined, { focusVisible: false }]);
+  });
+
   it("卸载后还原 focus", () => {
     uninstall();
     window.dispatchEvent(new Event("pointerdown"));

@@ -422,7 +422,8 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
   const [expanded, setExpanded] = useState(false);
   const [overflowing, setOverflowing] = useState(false);
   const [inputHeight, setInputHeight] = useState(INPUT_LINE_PX * INPUT_MIN_LINES);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: 内容变化时重新测量
+  // 超出 6 行后加 pr-8 给展开按钮让位，换行会变：overflowing 变化后再量一次
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 内容、内边距变化时重新测量
   useLayoutEffect(() => {
     const el = inputRef.current;
     if (!el) return;
@@ -437,11 +438,13 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
     const max = expanded ? Math.round(window.innerHeight * 0.5) : INPUT_LINE_PX * INPUT_MAX_LINES;
     setOverflowing(content > INPUT_LINE_PX * INPUT_MAX_LINES);
     setInputHeight(Math.min(Math.max(content, INPUT_LINE_PX * INPUT_MIN_LINES), max));
-  }, [shownDraft, expanded]);
+  }, [shownDraft, expanded, overflowing]);
 
   // 录音中：插入点停在开始录音时的光标处。受控值每次更新都会把选区移到末尾，镜像层也不会跟着输入框滚动，
-  // 所以每次更新后把选区放回插入点，并把输入框与镜像层一起滚到插入点所在行（在可见范围内就不动）
-  // biome-ignore lint/correctness/useExhaustiveDependencies: 内容、高度变化时重新定位
+  // 所以每次更新后把选区放回插入点，并把输入框与镜像层一起滚到插入点所在行（在可见范围内就不动）。
+  // 内容刚超出 6 行时高度不变，但随后加上的 pr-8 会让前面的长行重新换行、把插入点往下推，所以 overflowing、
+  // expanded 变化后也要重新定位
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 内容、高度、内边距变化时重新定位
   useLayoutEffect(() => {
     if (!voice.recording) return;
     const el = inputRef.current;
@@ -459,7 +462,7 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
     else if (bottom > next + el.clientHeight) next = bottom - el.clientHeight;
     el.scrollTop = next;
     mirror.scrollTop = el.scrollTop;
-  }, [shownDraft, inputHeight, voice.recording, voice.interim]);
+  }, [shownDraft, inputHeight, overflowing, expanded, voice.recording, voice.interim]);
 
   // 附件只取本地路径（不复制文件），去重后追加
   const [pickError, setPickError] = useState<string | null>(null);

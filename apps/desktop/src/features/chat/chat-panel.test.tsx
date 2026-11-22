@@ -16,6 +16,7 @@ import {
   CORE_NOT_RUNNING,
   type ModelsInfo,
   PlatformError,
+  type SpeechEvent,
   setPlatformForTesting,
 } from "@/lib/platform";
 import { createMockPlatform } from "@/lib/platform/mock";
@@ -777,6 +778,86 @@ describe("对话区（mock 事件流）", () => {
     expect((screen.getByRole("button", { name: t.send }) as HTMLButtonElement).disabled).toBe(
       false,
     );
+  });
+
+  it("语音输入：内容刚超出 6 行、加上内边距后长行重新换行，仍滚到插入点", async () => {
+    // jsdom 没有排版：按“每行宽 20 字，加 pr-8 后 18 字”模拟折行、行高 22px
+    const LINE = 22;
+    const wrapped = (text: string, width: number) =>
+      text.split("\n").reduce((n, l) => n + Math.max(1, Math.ceil(l.length / width)), 0);
+    const width = (el: Element) => (el.classList.contains("pr-8") ? 18 : 20);
+    let emit: ((e: SpeechEvent) => void) | null = null;
+    const base = createMockPlatform({ intervalMs: 1, batchSize: 50 });
+    setPlatformForTesting({
+      ...base,
+      speechStart: async (onEvent) => {
+        emit = onEvent;
+        return 1;
+      },
+      speechStop: async () => {},
+    });
+    const descriptors = {
+      scrollHeight: Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight"),
+      clientHeight: Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight"),
+      offsetTop: Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetTop"),
+    };
+    let input!: HTMLTextAreaElement;
+    let caretText = "";
+    Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this === input ? wrapped(input.value, width(input)) * LINE : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this === input ? Number.parseFloat(input.style.height) || 0 : 0;
+      },
+    });
+    // 插入点标记（镜像层里的空 span）：按它前面的文字折行算出所在行
+    Object.defineProperty(HTMLElement.prototype, "offsetTop", {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (this.tagName !== "SPAN" || this.childNodes.length || !this.parentElement) return 0;
+        const mirror = this.parentElement;
+        caretText = "";
+        for (const node of mirror.childNodes) {
+          if (node === this) break;
+          caretText += node.textContent ?? "";
+        }
+        return (wrapped(caretText, width(mirror)) - 1) * LINE;
+      },
+    });
+    try {
+      render(<ChatPanel />);
+      input = screen.getByRole("textbox", { name: t.inputLabel }) as HTMLTextAreaElement;
+      let scroll = 0;
+      Object.defineProperty(input, "scrollTop", {
+        configurable: true,
+        get: () => scroll,
+        set: (v: number) => {
+          scroll = v;
+        },
+      });
+      // 第 1 行 19 字（加 pr-8 后折成两行），共 6 行，光标在末尾
+      const draft = ["x".repeat(19), "b", "c", "d", "e", "x".repeat(17)].join("\n");
+      fireEvent.change(input, { target: { value: draft } });
+      input.setSelectionRange(draft.length, draft.length);
+      fireEvent.click(await screen.findByRole("button", { name: t.voice.start }));
+      await waitFor(() => expect(emit).not.toBeNull());
+      // 一次临时结果让第 6 行折行：内容超出 6 行，高度仍是 6 行
+      act(() => emit?.({ type: "interim", text: "yyyy" }));
+      expect(input.className).toContain("pr-8");
+      expect(caretText.endsWith("yyyy")).toBe(true);
+      // 加上 pr-8 后第 1 行也折行，插入点在第 8 行：要滚 2 行才看得到
+      expect(input.scrollTop).toBe(2 * LINE);
+    } finally {
+      for (const [key, d] of Object.entries(descriptors)) {
+        if (d) Object.defineProperty(HTMLElement.prototype, key, d);
+        else Reflect.deleteProperty(HTMLElement.prototype, key);
+      }
+    }
   });
 
   it("语音输入不可用时不显示麦克风按钮", async () => {

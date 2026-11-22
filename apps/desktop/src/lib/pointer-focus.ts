@@ -11,9 +11,9 @@
 /** 只按下修饰键不算键盘操作（Ctrl+点击之类仍算鼠标操作） */
 const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock"]);
 
-/** 文字输入控件：保持浏览器默认的聚焦表现 */
+/** 文字输入控件：保持浏览器默认的聚焦表现（可编辑区域另按 isContentEditable 判断，含继承的可编辑状态） */
 const TEXT_ENTRY =
-  "textarea, select, [contenteditable=''], [contenteditable='true'], input:not([type=button], [type=submit], [type=reset], [type=checkbox], [type=radio], [type=range], [type=color], [type=file], [type=image])";
+  "textarea, select, [contenteditable=''], [contenteditable='true'], [contenteditable='plaintext-only'], input:not([type=button], [type=submit], [type=reset], [type=checkbox], [type=radio], [type=range], [type=color], [type=file], [type=image])";
 
 let installs = 0;
 let lastPointer = false;
@@ -44,7 +44,12 @@ export function installPointerFocus(): () => void {
       options?: FocusOptions,
     ) {
       // 调用方明确指定了 focusVisible 就照办
-      if (lastPointer && options?.focusVisible === undefined && !this.matches(TEXT_ENTRY)) {
+      if (
+        lastPointer &&
+        options?.focusVisible === undefined &&
+        !this.isContentEditable &&
+        !this.matches(TEXT_ENTRY)
+      ) {
         return focus.call(this, { ...options, focusVisible: false });
       }
       return focus.call(this, options);
