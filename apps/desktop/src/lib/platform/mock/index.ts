@@ -43,6 +43,7 @@ import {
   type WorkspaceInfo,
 } from "../types";
 import { createMockCapabilities } from "./capabilities";
+import { createMockMarket } from "./market";
 import {
   continueScenario,
   errorScenario,
@@ -1587,6 +1588,7 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
       return { entries, total: entries.length, truncated: false };
     },
     ...createMockCapabilities(),
+    ...createMockMarket(),
     storageUsage: async () => ({ sessions: 0, logs: 0, cache: 0 }),
     storageClean: async () => {},
     diagnosticsExport: () => notAvailable("导出诊断包"),

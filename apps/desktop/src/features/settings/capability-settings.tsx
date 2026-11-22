@@ -1,206 +1,77 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Icon } from "@/components/icons";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/glass-tabs";
-import { Switch } from "@/components/ui/switch";
-import { getPlatform, type TrustDetails, type WorkspaceInfo } from "@/lib/platform";
 import { strings } from "@/lib/strings";
-import { useAppStore } from "@/stores/app-store";
 import { McpSettings } from "../capabilities/mcp-settings";
 import { SkillsSettings } from "../capabilities/skills-settings";
-import { Row, Section, SettingsSelect, settingsButtonClass } from "./settings-section";
+import { MarketView } from "../market/market-view";
+import { Section } from "./settings-section";
+
+// 设置·能力中心（ADR 0017、ADR 0024 第 9 节）：市场 | 技能 | MCP | 插件，默认打开市场；原“连接器”并入插件。
+// 能力中心里的安装一律是全局的（`<用户根>` 与 Core 用户目录），这里不提供工作区选择、项目级安装或信任开关
+// （工作区信任只在打开工作区时单独确认）。地址 `/settings/?group=capabilities&tab=<页签>` 直接打开某个页签。
 
 const t = strings.settings.capabilityExtras;
-const categories = ["skills", "mcp", "plugins", "connectors"] as const;
+export const CAPABILITY_TABS = ["market", "skills", "mcp", "plugins"] as const;
+export type CapabilityTab = (typeof CAPABILITY_TABS)[number];
+
+/** 地址中的 `?tab=<页签>`；旧的 `connectors` 打开插件；无效值返回 null */
+export function tabFromSearch(search: string): CapabilityTab | null {
+  const v = new URLSearchParams(search).get("tab");
+  if (v === "connectors") return "plugins";
+  return v && (CAPABILITY_TABS as readonly string[]).includes(v) ? (v as CapabilityTab) : null;
+}
 
 export function CapabilitySettings() {
-  const [tab, setTab] = useState("skills");
-  const [visited, setVisited] = useState(() => new Set(["skills"]));
-  const currentWorkspace = useAppStore((state) => state.workspace);
-  const setGlobalWorkspace = useAppStore((state) => state.setWorkspace);
-  const [workspaces, setWorkspaces] = useState<WorkspaceInfo[] | null>(null);
-  const [selectedPath, setSelectedPath] = useState<string>("");
-  const [failed, setFailed] = useState(false);
-  const [inspection, setInspection] = useState<{ path: string; details: TrustDetails | null }>();
-  const choices =
-    currentWorkspace && !workspaces?.some((workspace) => workspace.path === currentWorkspace.path)
-      ? [currentWorkspace, ...(workspaces ?? [])]
-      : (workspaces ?? []);
-  const path = selectedPath || currentWorkspace?.path || choices[0]?.path || "";
-  const trusted = choices.some((workspace) => workspace.path === path && workspace.trusted);
-  const inspected = inspection?.path === path ? inspection : undefined;
-
-  useEffect(() => {
-    let active = true;
-    getPlatform()
-      .then((platform) => platform.workspaceList())
-      .then((items) => {
-        if (active) setWorkspaces(items);
-      })
-      .catch(() => {
-        if (active) setFailed(true);
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!path) return;
-    let active = true;
-    getPlatform()
-      .then((platform) => platform.workspaceInspect(path))
-      .then((details) => {
-        if (active) setInspection({ path, details });
-      })
-      .catch(() => {
-        if (active) setInspection({ path, details: null });
-      });
-    return () => {
-      active = false;
-    };
-  }, [path]);
-
-  async function pickWorkspaceFolder() {
-    try {
-      const platform = await getPlatform();
-      const folder = await platform.dialogPickFolder?.();
-      if (!folder) return;
-      const opened = await platform.workspaceOpen?.(folder);
-      if (!opened) return;
-      setWorkspaces((prev) => [opened, ...(prev ?? []).filter((w) => w.path !== opened.path)]);
-      setSelectedPath(opened.path);
-      setGlobalWorkspace(opened);
-    } catch {
-      // 取消或读取失败时保持当前选择
-    }
-  }
-
-  async function toggleTrust(nextTrusted: boolean) {
-    if (!path) return;
-    try {
-      const platform = await getPlatform();
-      await platform.workspaceTrust?.(path, nextTrusted);
-      setWorkspaces((prev) =>
-        (prev ?? []).map((w) =>
-          w.path === path ? { ...w, trusted: nextTrusted, needsTrust: false } : w,
-        ),
-      );
-      // 请求期间用户可能已切换项目：读取最新全局工作区，只在仍是同一路径时更新
-      const latest = useAppStore.getState().workspace;
-      if (latest?.path === path) {
-        setGlobalWorkspace({ ...latest, trusted: nextTrusted, needsTrust: false });
-      }
-    } catch {
-      // 忽略写入失败
-    }
-  }
-
-  const items = {
-    // 项目技能来自 `.primus/skills`（skills）与 `.agents/skills`（agentsSkills，保留目录前缀）
-    skills: inspected?.details
-      ? [...inspected.details.skills, ...inspected.details.agentsSkills]
-      : undefined,
-    mcp: inspected?.details?.mcpServers,
-    plugins: inspected?.details?.extensions,
-    connectors: undefined,
+  const [tab, setTab] = useState<CapabilityTab>("market");
+  // 访问过的页签保持挂载（只是隐藏）：切走再回来，技能的暂存确认进度与 MCP 的编辑状态都还在
+  const [visited, setVisited] = useState<ReadonlySet<CapabilityTab>>(() => new Set(["market"]));
+  const select = (next: CapabilityTab) => {
+    setTab(next);
+    setVisited((prev) => (prev.has(next) ? prev : new Set([...prev, next])));
   };
+
+  // 静态导出没有服务端：在客户端读查询参数选中页签
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 只在挂载时读取一次
+  useEffect(() => {
+    const initial = tabFromSearch(window.location.search);
+    if (initial) select(initial);
+  }, []);
 
   return (
     <Tabs
       className="w-full min-w-0 gap-6"
       value={tab}
-      onValueChange={(value) => {
-        setTab(value);
-        setVisited((previous) => (previous.has(value) ? previous : new Set([...previous, value])));
-      }}
+      onValueChange={(value) => select(value as CapabilityTab)}
     >
       <TabsList aria-label={strings.settings.groups.capabilities} className="self-start">
-        {categories.map((category) => (
-          <TabsTrigger key={category} value={category}>
-            {t.tabs[category]}
+        {CAPABILITY_TABS.map((key) => (
+          <TabsTrigger key={key} value={key}>
+            {t.tabs[key]}
           </TabsTrigger>
         ))}
       </TabsList>
-      {categories.map((category) => {
-        if (!visited.has(category)) return null;
-        const entries = items[category];
-        let status: string = t.empty;
-        if (category === "connectors") status = t.unavailable;
-        else if (inspected?.details === null || (!path && failed)) status = t.loadFailed;
-        else if (!workspaces && !failed && !path) status = t.loading;
-        else if (!path) status = t.selectWorkspace;
-        else if (!inspected) status = t.loading;
-        return (
-          <TabsContent
-            key={category}
-            value={category}
-            forceMount
-            hidden={tab !== category}
-            className="settings-pane-in min-w-0 w-full space-y-6"
-          >
-            {category === "skills" && <SkillsSettings />}
-            {category === "mcp" && <McpSettings />}
-            <Section title={t.tabs[category]} description={t.descriptions[category]}>
-              {
-                <Row icon="folder" label={t.workspace} hint={path || t.selectWorkspace}>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {choices.length > 0 && (
-                      <SettingsSelect
-                        aria-label={t.workspace}
-                        value={path}
-                        onChange={(e) => setSelectedPath(e.currentTarget.value)}
-                      >
-                        {choices.map((ws) => (
-                          <option key={ws.path} value={ws.path}>
-                            {ws.name}
-                          </option>
-                        ))}
-                      </SettingsSelect>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => void pickWorkspaceFolder()}
-                      className={settingsButtonClass}
-                    >
-                      <Icon name="folder-open" size="xs" />
-                      {t.addWorkspace}
-                    </button>
-                  </div>
-                </Row>
-              }
-              {path && (
-                <Row icon="shield-check" label={t.trustedSwitch} hint={t.trustedHint}>
-                  <Switch
-                    ariaLabel={t.trustedSwitch}
-                    checked={trusted}
-                    onCheckedChange={(checked) => void toggleTrust(checked)}
-                  />
-                </Row>
-              )}
-              {entries?.length ? (
-                Array.from(new Set(entries)).map((name) => (
-                  <Row key={name} label={name} hint={trusted ? t.declared : t.untrusted}>
-                    <button
-                      type="button"
-                      disabled
-                      aria-label={t.unavailable}
-                      className={settingsButtonClass}
-                    >
-                      {t.unavailable}
-                    </button>
-                  </Row>
-                ))
-              ) : (
-                <p role="status" className="px-4 py-4 text-xs text-muted">
-                  {status}
-                </p>
-              )}
+      {CAPABILITY_TABS.filter((key) => visited.has(key)).map((key) => (
+        <TabsContent
+          key={key}
+          value={key}
+          forceMount
+          hidden={tab !== key}
+          className="settings-pane-in min-w-0 w-full space-y-6"
+        >
+          {key === "market" && <MarketView />}
+          {key === "skills" && <SkillsSettings />}
+          {key === "mcp" && <McpSettings />}
+          {key === "plugins" && (
+            <Section title={t.pluginsTitle}>
+              <p role="status" className="px-4 py-4 text-xs text-muted">
+                {t.pluginsEmpty}
+              </p>
             </Section>
-          </TabsContent>
-        );
-      })}
+          )}
+        </TabsContent>
+      ))}
     </Tabs>
   );
 }

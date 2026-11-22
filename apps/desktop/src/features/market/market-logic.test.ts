@@ -1,0 +1,126 @@
+import { type MarketIndex, parseMarketIndex } from "@primus/protocol";
+import { describe, expect, it } from "vitest";
+import type { MarketInstalled } from "@/lib/platform";
+import { MOCK_MARKET_INDEX } from "@/lib/platform/mock/market";
+import {
+  entryState,
+  featuredEntries,
+  filterEntries,
+  type MarketFilter,
+  matchScore,
+  tokenize,
+  usedCategories,
+} from "./market-logic";
+
+function index(): MarketIndex {
+  const r = parseMarketIndex(structuredClone(MOCK_MARKET_INDEX), { strict: true });
+  if (!r.ok) throw new Error(r.errors.join("\n"));
+  return r.index;
+}
+
+const all: MarketFilter = { query: "", kind: "all", category: null, sort: "recommended" };
+const names = (f: Partial<MarketFilter>) =>
+  filterEntries(index(), { ...all, ...f }).map((e) => e.name);
+
+describe("市场搜索（中文双字模糊匹配）", () => {
+  it("切分：中日韩按双字，其余按词，标点分段", () => {
+    expect(tokenize("周报")).toEqual({ words: [], grams: ["周报"] });
+    expect(tokenize("中文校对")).toEqual({ words: [], grams: ["中文", "文校", "校对"] });
+    expect(tokenize("会")).toEqual({ words: [], grams: ["会"] });
+    expect(tokenize("Git提交，commit-msg")).toEqual({
+      words: ["git", "commit", "msg"],
+      grams: ["提交"],
+    });
+    expect(tokenize("ＧＩＴ")).toEqual({ words: ["git"], grams: [] });
+    expect(tokenize("  ")).toEqual({ words: [], grams: [] });
+  });
+
+  it("中文：子串、错一字与词序变化都能找到；不相干的不匹配", () => {
+    expect(names({ query: "周报" })).toEqual(["weekly-report"]);
+    expect(names({ query: "会议记要" })[0]).toBe("meeting-minutes"); // 错字：“纪”写成“记”
+    expect(names({ query: "周抱" })).toEqual([]); // 两个字的查询只有一个双字，错了就不匹配
+    expect(names({ query: "纪要会议" })).toContain("meeting-minutes");
+    expect(names({ query: "校对" })).toEqual(["zh-proofread"]);
+    expect(names({ query: "天气地图" })).toEqual(["amap"]);
+    expect(names({ query: "火箭发射" })).toEqual([]);
+  });
+
+  it("英文词须全部命中；名字与分类、标签显示名也参与搜索", () => {
+    expect(names({ query: "commit" })).toEqual(["commit-message"]);
+    expect(names({ query: "commit nope" })).toEqual([]);
+    expect(names({ query: "精选" })).toEqual(["weekly-report", "meeting-minutes", "zh-proofread"]);
+    expect(names({ query: "写作" })).toContain("zh-proofread");
+  });
+
+  it("标题整句命中的排在前面", () => {
+    const idx = index();
+    const proof = idx.entries.find((e) => e.name === "zh-proofread");
+    const weekly = idx.entries.find((e) => e.name === "weekly-report");
+    if (!proof || !weekly) throw new Error("缺少样例");
+    expect(matchScore(proof, "中文校对", idx)).toBeGreaterThan(matchScore(weekly, "中文校对", idx));
+    expect(matchScore(weekly, "", idx)).toBe(1);
+  });
+});
+
+describe("筛选与排序", () => {
+  it("类别与分类", () => {
+    expect(names({ kind: "mcp" })).toEqual(["amap"]);
+    expect(names({ kind: "plugin" })).toEqual([]);
+    expect(names({ category: "writing" })).toEqual(["zh-proofread"]);
+    expect(usedCategories(index(), "skill")).toEqual(["office", "writing", "dev"]);
+    expect(usedCategories(index(), "mcp")).toEqual(["office"]);
+  });
+
+  it("推荐 = 索引顺序；最新上架按首个版本；最近更新按最新版本", () => {
+    expect(names({}).slice(0, 3)).toEqual(["weekly-report", "meeting-minutes", "zh-proofread"]);
+    expect(names({ sort: "newest" })[0]).toBe("meeting-minutes");
+    expect(names({ sort: "updated" })[0]).toBe("weekly-report");
+    expect(featuredEntries(index()).map((e) => e.name)).toEqual([
+      "weekly-report",
+      "meeting-minutes",
+      "zh-proofread",
+    ]);
+  });
+});
+
+describe("条目状态与兼容性", () => {
+  const installed = (name: string, version: string, broken = false): MarketInstalled => ({
+    kind: "skill",
+    name,
+    version,
+    sha256: "0".repeat(64),
+    installedAt: 1,
+    source: "official",
+    dir: `C:\\x\\${name}`,
+    broken,
+  });
+  const find = (name: string) => {
+    const e = index().entries.find((x) => x.name === name);
+    if (!e) throw new Error(name);
+    return e;
+  };
+
+  it("安装 / 已安装 / 有更新 / 已损坏 / 不兼容 / 即将支持", () => {
+    const none = new Map<string, MarketInstalled>();
+    expect(entryState(find("weekly-report"), none, "0.1.6")).toMatchObject({
+      status: "install",
+      target: { version: "1.1.0" },
+    });
+    // 1.1.0 要求 >=0.1.6：更低的 App 只能装 1.0.0
+    expect(entryState(find("weekly-report"), none, "0.1.5").target?.version).toBe("1.0.0");
+    const old = new Map([["weekly-report", installed("weekly-report", "1.0.0")]]);
+    expect(entryState(find("weekly-report"), old, "0.1.6").status).toBe("update");
+    expect(entryState(find("weekly-report"), old, "0.1.5").status).toBe("installed");
+    const broken = new Map([["weekly-report", installed("weekly-report", "1.1.0", true)]]);
+    expect(entryState(find("weekly-report"), broken, "0.1.6").status).toBe("broken");
+    expect(entryState(find("future-skill"), none, "0.1.6")).toEqual({
+      status: "incompatible",
+      target: null,
+      installed: null,
+    });
+    expect(entryState(find("amap"), none, "0.1.6").status).toBe("unsupported");
+    // 同名但类别不同的已安装记录不算
+    const other = new Map([["amap", installed("amap", "1.2.0")]]);
+    expect(entryState(find("amap"), other, "0.1.6").status).toBe("unsupported");
+  });
+});

@@ -33,9 +33,9 @@ import {
 } from "./ui";
 
 // 能力中心·技能（ADR 0017）：安装（GitHub 链接 / zip / 本地文件夹 → 暂存，按 Core 的规则列出其中的全部技能 →
-// 整个来源装进 `skills/<目录名>`，同名时确认替换）、列出 Core 用户目录 `skills/` 与 `~/.agents/skills` 中的技能、
-// 启停（写 Core 设置）与删除（只限用户目录）。frontmatter 的解析与校验与 Core 一致：缺 description 的技能 Core
-// 不加载，标出来；名称问题只提示。
+// 整个来源装进 `skills/<目录名>`，同名时确认替换）、列出 Core 用户目录 `skills/`、能力市场安装的技能
+// （`<用户根>/skills`，ADR 0024）与 `~/.agents/skills` 中的技能、启停（写 Core 设置）与删除（只限用户目录）。
+// frontmatter 的解析与校验与 Core 一致：缺 description 的技能 Core 不加载，标出来；名称问题只提示。
 
 const t = strings.settings.capabilities;
 const ts = t.skills;
@@ -297,6 +297,12 @@ function SkillRow({
             <Tooltip content={ts.scopeAgentsHint}>
               <span>
                 <Badge>{ts.scopeAgents}</Badge>
+              </span>
+            </Tooltip>
+          ) : skill.scope === "market" ? (
+            <Tooltip content={ts.scopeMarketHint}>
+              <span>
+                <Badge>{ts.scopeMarket}</Badge>
               </span>
             </Tooltip>
           ) : (
