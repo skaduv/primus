@@ -567,6 +567,11 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
       ["server/lib.js", "server/Lib.js"],
     ]);
     expect(caseCollisions(["a/b.js", "a/c.js"])).toEqual([]);
+    // 文件与另一路径的上级目录只差大小写：Windows 上建不出同名的文件与目录
+    expect(caseCollisions(["server/data", "server/DATA/config.json"])).toEqual([
+      ["server/DATA/config.json", "server/data"],
+    ]);
+    expect(caseCollisions(["server/data/a.json", "server/data/b.json"])).toEqual([]);
   });
 
   it("安装包路径按薄壳的解压规则检查；条目根目录的链接拒绝", () => {

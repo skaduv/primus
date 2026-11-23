@@ -1084,6 +1084,8 @@ export const strings = {
           "读取已保存的值失败：{message}。读取成功前不能安装、更新或保存，以免覆盖已保存的值。",
         envRetry: "重新读取",
         changed: "这个 MCP 已被卸载或更新，请刷新后重试",
+        restoreFailed:
+          "卸载未完成，mcp.json 里的条目也没能放回：请到市场页重新安装（修复）或再次卸载",
         envForTarget: "以下是 v{version} 需要的值，更新时一并保存；更新后可在这里修改。",
         plaintext:
           "填写的值以明文保存在本机（未加密），并写入 mcp.json；同一 Windows 账户下运行的其他程序可以读取。",
@@ -1118,6 +1120,8 @@ export const strings = {
         uninstall: "卸载",
         uninstallLabel: "卸载 {name}",
         uninstallConfirm: "卸载“{name}”？会删除 mcp.json 中的条目、安装目录与保存的环境变量。",
+        originChanged:
+          "“{name}”是从市场安装的，删除会卸载它（含安装目录与保存的环境变量），请再次点击删除并确认",
       },
     },
     ssh: {

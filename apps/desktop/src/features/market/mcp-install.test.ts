@@ -215,6 +215,25 @@ describe("安装根目录变了（App 换了安装位置）", () => {
       ),
     ).toBe(false);
     expect(isMarketServer({ args: [`${OLD}\\src\\main.py`] }, owner)).toBe(true);
+    // 带 url 或别的传输方式的服务器不认领（即使 args 还指向安装目录）
+    expect(isMarketServer({ url: "https://x", args: [`${DIR}\\index.mjs`] }, owner)).toBe(false);
+    expect(isMarketServer({ type: "http", args: [`${DIR}\\index.mjs`] }, owner)).toBe(false);
+    expect(isMarketServer({ type: "stdio", args: [`${DIR}\\index.mjs`] }, owner)).toBe(true);
+  });
+
+  it("迁移后直接更新：按更新前记录的 installedDir 认领旧条目，写成新目录的启动字段", async () => {
+    const fake = fakePlatform(doc(oldEntry()));
+    fake.env.set("amap", { AMAP_KEY: "k" });
+    // 薄壳换包后返回的新记录只记当前目录
+    fake.platform.marketInstall.mockResolvedValueOnce(inst({ installedDir: DIR }));
+    await installMarketMcp(fake.platform as unknown as Platform, entry, version, null, moved());
+    expect(servers(fake.text()).amap).toEqual({
+      command: NODE,
+      args: [`${DIR}\\index.mjs`],
+      cwd: DIR,
+      env: { AMAP_KEY: "k" },
+      enabled: false,
+    });
   });
 
   it("对账把 command 与指向旧目录的 args、cwd、env 改到当前安装目录，其余字段不动；更新、卸载、缺失判断都认得它", () => {
@@ -468,6 +487,40 @@ describe("市场 MCP 的安装与卸载流程", () => {
       ),
     ).rejects.toThrow("磁盘已满");
     expect(fake.env.get("amap")).toEqual({ AMAP_KEY: "old" });
+  });
+
+  it("修复丢失的目录时写 mcp.json 失败：回滚卸载后放回原来保存的值", async () => {
+    const fake = fakePlatform(null);
+    fake.env.set("amap", { AMAP_KEY: "old" });
+    fake.platform.mcpConfigWrite.mockRejectedValue(new Error("磁盘已满"));
+    await expect(
+      installMarketMcp(
+        fake.platform as unknown as Platform,
+        entry,
+        version,
+        { AMAP_KEY: "new" },
+        inst({ missing: true, broken: true }),
+      ),
+    ).rejects.toThrow("磁盘已满");
+    expect(fake.platform.marketUninstall).toHaveBeenCalled();
+    expect(fake.env.get("amap")).toEqual({ AMAP_KEY: "old" });
+  });
+
+  it("卸载失败且条目没能放回：错误里说明，并指向市场页修复", async () => {
+    const own = applyMarketServer(null, inst(), template, { AMAP_KEY: "k" });
+    const fake = fakePlatform(own);
+    fake.installed.push(inst());
+    fake.platform.marketUninstall.mockRejectedValueOnce(new Error("文件正被使用"));
+    // 第一次写入（删条目）成功，放回时写入失败
+    const real = fake.platform.mcpConfigWrite.getMockImplementation();
+    let writes = 0;
+    fake.platform.mcpConfigWrite.mockImplementation(async (next: string, v: string) => {
+      if (++writes === 2) throw new Error("磁盘已满");
+      return (real as (n: string, v: string) => Promise<string>)(next, v);
+    });
+    await expect(uninstallMarketMcp(fake.platform as unknown as Platform, inst())).rejects.toThrow(
+      /文件正被使用.*市场页/,
+    );
   });
 
   it("排队期间已被卸载：保存值不重建条目", async () => {

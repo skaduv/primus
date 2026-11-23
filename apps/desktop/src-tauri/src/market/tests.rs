@@ -408,6 +408,9 @@ fn rejects_zip_slip_in_mcp_packages() {
     }
     assert!(!d.mcp.join("demo").exists());
     assert!(!root.join("evil.js").exists() && !d.mcp.join("evil.js").exists());
+    // `server/../../evil.js` 从解包根（暂存目录下的 root）解析到暂存根目录：那里也不能留下文件
+    assert!(!d.tmp.join("market-stage/evil.js").exists());
+    assert!(!d.tmp.join("evil.js").exists());
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -680,6 +683,29 @@ fn replacement_marks_the_old_version_before_deleting_it() {
     assert_eq!((done.restored, done.cleaned), (0, 1));
     assert!(leftovers(&d.mcp, ".demo.").is_empty());
     assert_eq!(read_record(&d.mcp.join("demo")).unwrap().version, "1.2.0");
+
+    // 标记都失败后用户卸载新版本：卸载先标记旧版本，标记不了就不卸载（什么也没动）；标记成了才卸载，
+    // 之后对账也不会把旧版本恢复成正式安装
+    failing(&[DISCARDED_MARK, DISCARDED_FILE], || {
+        install(&d, "mcp", "demo", "1.3.0", &mcp_located(&zip), &zip).unwrap()
+    });
+    assert_eq!(leftovers(&d.mcp, ".demo.replaced-").len(), 1);
+    let err = failing(&[DISCARDED_MARK, DISCARDED_FILE], || {
+        uninstall(&d, "mcp", "demo")
+    });
+    assert!(err.is_err());
+    assert_eq!(read_record(&d.mcp.join("demo")).unwrap().version, "1.3.0");
+    assert_eq!(leftovers(&d.mcp, ".demo.replaced-").len(), 1);
+    uninstall(&d, "mcp", "demo").unwrap();
+    assert_eq!(reconcile(&d).restored, 0);
+    assert!(!d.mcp.join("demo").exists());
+    assert!(leftovers(&d.mcp, ".demo.").is_empty());
+
+    // 替换中断后正式路径上出现了用户自己的目录（没有安装记录）：新版本未必就位，保留可恢复的旧版本
+    write_record(&d.mcp.join(".demo.replaced-8"), "mcp", "demo");
+    fs::create_dir_all(d.mcp.join("demo")).unwrap();
+    assert_eq!(reconcile(&d), super::mcp::Reconciled::default());
+    assert!(d.mcp.join(".demo.replaced-8").exists());
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -767,6 +793,13 @@ fn lists_mcp_json_servers_whose_install_dir_is_gone() {
     );
     let json = serde_json::to_value(&all[1]).unwrap();
     assert!(json.get("missing").is_none() && json["server"] == "demo");
+    // 目录在却没有安装记录（用户自己放的）：不算丢失的市场安装
+    fs::create_dir_all(d.mcp.join("mine2/server")).unwrap();
+    let own = serde_json::json!({ "mcpServers": {
+        "mine2": { "command": "node", "args": [arg("mine2")] } } });
+    fs::write(d.core.join("mcp.json"), own.to_string()).unwrap();
+    assert_eq!(servers_in_mcp_root(&own.to_string(), &d.mcp).len(), 1);
+    assert!(orphans(&d).is_empty());
     let _: InstallRecord = serde_json::from_value(serde_json::json!({
         "kind": "skill", "name": "a", "version": "1.0.0", "sha256": "", "installedAt": 1, "source": "official"
     }))

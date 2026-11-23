@@ -394,6 +394,30 @@ pub(super) fn mark_discarded(old: &Path, discarded: PathBuf) -> io::Result<PathB
     }
 }
 
+/// 正式目录是市场安装时，同名的 `.<名>.replaced-*`（带匹配的安装记录、还没标记的）都是已被取代的旧版本：
+/// 逐个持久标记后删除（删不完的留给对账，它已标记，只删不恢复）。任何一个标记不了就返回错误。
+fn discard_superseded(parent: &Path, kind: &str, name: &str) -> io::Result<()> {
+    let prefix = format!(".{name}{REPLACED_MARK}");
+    for item in fs::read_dir(parent)?.flatten() {
+        let file_name = item.file_name().to_string_lossy().into_owned();
+        let path = item.path();
+        if !file_name.starts_with(&prefix)
+            || !path.is_dir()
+            || crate::skills::is_link(&path)
+            || path.join(DISCARDED_FILE).exists()
+            || !read_record(&path).is_some_and(|r| r.kind == kind && r.name == name)
+        {
+            continue;
+        }
+        let discarded = parent.join(file_name.replacen(REPLACED_MARK, DISCARDED_MARK, 1));
+        let doomed = mark_discarded(&path, discarded)?;
+        if let Err(e) = remove_record_last(&doomed) {
+            eprintln!("[market] 删除旧版本失败（{}）：{e}", doomed.display());
+        }
+    }
+    Ok(())
+}
+
 /// `dir` 下的相对路径（`/` 分隔）。
 pub(super) fn join_relative(dir: &Path, relative: &str) -> PathBuf {
     let mut p = dir.to_path_buf();
@@ -469,13 +493,19 @@ pub(crate) fn uninstall(dirs: &MarketDirs, kind: &str, name: &str) -> Result<(),
     check_kind(kind, name)?;
     // 与安装互斥：同名条目的卸载（改名 → 清值）与重新安装不会交错，卸载不会清掉重装刚保存的值
     let _ops = OPS.lock().unwrap_or_else(|p| p.into_inner());
-    let target = kind_dir(dirs, kind).join(name);
-    if fs::symlink_metadata(&target).is_err() {
+    let parent = kind_dir(dirs, kind);
+    let target = parent.join(name);
+    match fs::symlink_metadata(&target) {
+        Ok(_) => {}
         // MCP 的目录已被手动删掉（对账标出的 missing）：前端删掉 mcp.json 条目后在这里清掉 env.json，视为成功
-        if kind == "mcp" {
-            return mcp::env_set(dirs, name, &Default::default());
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if kind == "mcp" {
+                return mcp::env_set(dirs, name, &Default::default());
+            }
+            return Err(invalid(format!("{name} 没有安装")));
         }
-        return Err(invalid(format!("{name} 没有安装")));
+        // 读不出目录信息（如没有权限）：不能当作目录已不在去清值
+        Err(e) => return Err(e.into()),
     }
     let owned = !crate::skills::is_link(&target)
         && read_record(&target).is_some_and(|r| r.kind == kind && r.name == name);
@@ -485,8 +515,11 @@ pub(crate) fn uninstall(dirs: &MarketDirs, kind: &str, name: &str) -> Result<(),
             if kind == "mcp" { " MCP " } else { "技能" }
         )));
     }
+    // 新版本在位时，早先替换留下、没能标记的旧版本（`.replaced-`）都已被取代：先标记为只删不恢复，
+    // 免得卸载后对账把它当作中断的替换恢复成正式安装；标记不了就不卸载（什么也没动）
+    discard_superseded(parent, kind, name).map_err(busy)?;
     // 先整体改名再删：删到一半被占用时不会留下半个目录（改名失败说明文件正被使用，什么也没动）
-    let trash = kind_dir(dirs, kind).join(format!(".{name}{REMOVED_MARK}{}", now_secs()));
+    let trash = parent.join(format!(".{name}{REMOVED_MARK}{}", now_secs()));
     rename(&target, &trash).map_err(busy)?;
     if kind == "mcp" {
         // 失败时改名后的目录（带安装记录）留着，启动对账会再清一次

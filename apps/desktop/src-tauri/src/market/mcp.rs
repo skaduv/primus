@@ -160,8 +160,8 @@ fn leftover(file_name: &str) -> Option<(&str, Leftover)> {
 ///
 /// 只处理带匹配 `install.json`（类别与名字都对）的临时目录：真实的替换与卸载残留都带着它（删除时它最后删），
 /// 恰好同名的用户目录原样保留。替换残留分三种：已标记为已取代（`.discarded-` 名字或 [`DISCARDED_FILE`] 标记）的
-/// 只删不恢复；正式目录不在的（新版本没就位）恢复成正式安装；正式目录在的（新版本已就位、旧版本没来得及标记）
-/// 先持久标记再删，标记不成就留着。再处理卸载残留：MCP 卸载中断（目录已改名、`env.json` 里的值还没清）时，
+/// 只删不恢复；正式目录不在的（新版本没就位）恢复成正式安装；正式目录是市场安装的（新版本已就位、旧版本没来得及标记）
+/// 先持久标记再删，标记不成就留着；正式目录在却确认不了归属的也留着。再处理卸载残留：MCP 卸载中断（目录已改名、`env.json` 里的值还没清）时，
 /// 正式目录是市场安装就只删残留（值归它）；没有同名安装、也没有待恢复的旧版本时先幂等地清掉保存的值，
 /// 成功后才删目录；其余情况（待恢复、归属不明、清不掉）留着残留，下次启动再试。
 pub(crate) fn reconcile(dirs: &MarketDirs) -> Reconciled {
@@ -201,6 +201,14 @@ pub(crate) fn reconcile(dirs: &MarketDirs) -> Reconciled {
                         Ok(()) => done.restored += 1,
                         Err(e) => eprintln!("[market] 恢复 {} 失败：{e}", path.display()),
                     }
+                    continue;
+                }
+                Leftover::Replaced if !owned(&target, name) => {
+                    // 正式目录在却不是（或确认不了是）市场安装：新版本未必就位，保留唯一可恢复的旧版本
+                    eprintln!(
+                        "[market] {name} 的正式目录无法确认归属，保留 {}",
+                        path.display()
+                    );
                     continue;
                 }
                 Leftover::Replaced => {
@@ -311,10 +319,10 @@ pub(super) fn orphans(dirs: &MarketDirs) -> Vec<InstalledEntry> {
     let mut seen = std::collections::BTreeSet::new();
     servers_in_mcp_root(&text, &dirs.mcp)
         .into_iter()
+        // 只有目录确实不在了才算丢失：目录在却没有安装记录的是用户自己的（按手写服务器处理，不标为市场安装）
         .filter(|(_, name)| {
-            let dir = dirs.mcp.join(name);
-            read_record(&dir).is_none_or(|r| r.kind != "mcp" || r.name != *name)
-                && !fs::symlink_metadata(&dir).is_ok_and(|_| crate::skills::is_link(&dir))
+            fs::symlink_metadata(dirs.mcp.join(name))
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
         })
         .filter(|(_, name)| seen.insert(name.to_lowercase()))
         .map(|(server, name)| InstalledEntry {

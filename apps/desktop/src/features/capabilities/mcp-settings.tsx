@@ -294,9 +294,9 @@ export function McpSettings() {
         : null;
       if (!entry || !target) throw new Error(strings.settings.market.statusHint.incompatible);
       const platform = await getPlatform();
-      // 读不出已保存的值时不当作空值更新（会覆盖它们）：报错，由用户重试
-      const values = await platform.marketEnvGet(inst.name);
-      await installMarketMcp(platform, entry, target, values, inst);
+      // 沿用已保存的值：进入同名操作锁之后再读（null），排队期间别处保存的新值不会被旧值写回；
+      // 读不出时报错（不当作空值覆盖），由用户重试
+      await installMarketMcp(platform, entry, target, null, inst);
       await Promise.all([reload(), loadMarket()]);
       setReport(null);
       setNotice(fill(tmk.updated, { name: localized(entry.title), version: target.version }));
@@ -331,11 +331,9 @@ export function McpSettings() {
           await platform.marketInstalledList(),
         ).get(s.name);
         if (found) {
-          await uninstallMarketMcp(platform, found);
-          await Promise.all([reload(), loadMarket()]);
-          setReport(null);
-          setNotice(fill(tmk.uninstalled, { name: found.name }));
-          return;
+          // 确认框按普通删除显示的说明：不扩大成卸载（会删安装目录与保存的值），读到来源后请用户按卸载的说明再确认
+          await loadMarket();
+          throw new Error(fill(tmk.originChanged, { name: found.name }));
         }
       }
       await save((text) => removeServer(text, s.name));

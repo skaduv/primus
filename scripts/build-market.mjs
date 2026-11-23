@@ -377,16 +377,25 @@ export function archivePathOk(path) {
 
 /**
  * 只差大小写的路径（Windows 的目录不区分大小写，解压后会互相覆盖）：返回 [后出现的路径, 先出现的路径]。
+ * 文件与别的路径的上级目录只差大小写也算（如 `data` 与 `DATA/x.json`）；共用同一写法的目录照常。
  * 纯函数，测试不依赖文件系统是否区分大小写
  */
 export function caseCollisions(paths) {
+  /** 小写写法 → [原文写法, 首次出现在哪个路径] */
   const seen = new Map();
   const out = [];
   for (const path of paths) {
-    const key = path.toLowerCase();
-    const other = seen.get(key);
-    if (other !== undefined) out.push([path, other]);
-    else seen.set(key, path);
+    const parts = path.split("/");
+    for (let i = 1; i <= parts.length; i++) {
+      const name = parts.slice(0, i).join("/");
+      const key = name.toLowerCase();
+      const other = seen.get(key);
+      if (!other) seen.set(key, [name, path]);
+      else if (other[0] !== name || (i === parts.length && other[1] !== path)) {
+        out.push([path, other[1]]);
+        break;
+      }
+    }
   }
   return out;
 }
@@ -651,7 +660,12 @@ function readMcp(root, name, errors, prebuilt, onlyArch) {
         if (!sourcePaths.has(f.path) && !f.path.startsWith(`${depDir}/`))
           fail(`预装的 ${arch}/${name}/${f.path} 不是源码，也不在 ${depDir}/ 下`);
       }
-      packages.push({ arch, files: packFiles(built, MCP_LIMITS, fail) });
+      // 合计大小不在这里查：源码没变时沿用已发布的包，本次重装出的包不发布；要发布新包时 buildMarket 再按 zip 大小
+      // （stored zip 不小于文件合计）检查上限
+      packages.push({
+        arch,
+        files: packFiles(built, { ...MCP_LIMITS, total: Number.POSITIVE_INFINITY }, fail),
+      });
     }
   }
   errors.push(...local);
