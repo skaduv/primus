@@ -207,8 +207,9 @@ describe("build-market：生成索引与安装包（ADR 0024 第 6 节）", () =
     expectHit("skills/nomd", "缺少 SKILL.md");
     expectHit("skills/bad name", "条目名");
     expectHit("skills/stray.txt", "目录根下");
-    expectHit("mcp/amap", "只支持技能");
+    expectHit("mcp/amap", "缺少 server/");
     expectHit("plugins/nodesc", "重名");
+    expectHit("plugins/nodesc", "只支持技能与 MCP");
     expect(errors.join("\n")).not.toContain("a".repeat(32));
   });
 
@@ -257,5 +258,219 @@ describe("build-market：生成索引与安装包（ADR 0024 第 6 节）", () =
       { path: "a/中文.md", data: Buffer.from("a") },
     ]);
     expect(readZip(zip).map(([p]) => p)).toEqual(["a/中文.md", "b.md"]);
+  });
+});
+
+const mcpYaml = (extra = "") =>
+  `title: 演示\ndescription: 一句话\nversion: 1.0.0\ncategory: life\nruntime: node\nentry: index.mjs\n${extra}`;
+
+function mcp(name: string, opts: { yaml?: string; files?: Record<string, string> } = {}) {
+  const out: Record<string, string> = {
+    [`mcp/${name}/market.yaml`]: opts.yaml ?? mcpYaml(),
+    [`mcp/${name}/server/index.mjs`]: "console.log('mcp');\n",
+  };
+  for (const [p, t] of Object.entries(opts.files ?? {})) out[`mcp/${name}/${p}`] = t;
+  return out;
+}
+
+const depPkg = JSON.stringify({ name: "demo", private: true, dependencies: { dep: "1.0.0" } });
+
+describe("build-market：MCP（ADR 0024 M2）", () => {
+  it("没有依赖的 MCP：按架构出包、源码即包根目录、模板与环境变量声明进索引", () => {
+    const root = repo(
+      mcp("demo", {
+        yaml: mcpYaml(
+          [
+            "args: [--stdio]",
+            "exposure: direct",
+            "icon: icon.svg",
+            "env:",
+            "  DEMO_KEY:",
+            "    label: 演示 Key",
+            "    description: 在控制台申请",
+            "    required: true",
+            "    secret: true",
+            "    helpUrl: https://example.com/key",
+            "  DEMO_REGION:",
+            "    label: 区域",
+            "",
+          ].join("\n"),
+        ),
+        files: {
+          "README.md": "# 演示\n",
+          "icon.svg": '<svg xmlns="http://www.w3.org/2000/svg"/>',
+          "server/lib/util.mjs": "export const x = 1;\n",
+        },
+      }),
+    );
+    const result = buildMarket({ root, generatedAt: 10 });
+    const parsed = parseMarketIndex(result.index, { strict: true });
+    expect(parsed.ok).toBe(true);
+    const [entry] = result.index.entries;
+    expect(entry).toMatchObject({ name: "demo", kind: "mcp", icon: "icon-demo.svg" });
+    const [v] = entry.versions;
+    expect(v.package).toBeUndefined();
+    expect(Object.keys(v.packages)).toEqual(["x64", "arm64"]);
+    expect(v.packages.x64.file).toBe("mcp-demo-1.0.0-x64.zip");
+    expect(v.sourceSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(v.mcp).toEqual({
+      transport: "stdio",
+      runtime: "node",
+      entry: "index.mjs",
+      args: ["--stdio"],
+      exposure: "direct",
+      env: {
+        DEMO_KEY: {
+          required: true,
+          secret: true,
+          label: { zh: "演示 Key" },
+          description: { zh: "在控制台申请" },
+          helpUrl: "https://example.com/key",
+        },
+        DEMO_REGION: { required: false, label: { zh: "区域" } },
+      },
+    });
+    const zip = result.files.find((f) => f.name === "mcp-demo-1.0.0-arm64.zip");
+    expect(readZip(zip?.data as Buffer).map(([p]) => p)).toEqual(["index.mjs", "lib/util.mjs"]);
+    expect(result.keep).toEqual(
+      expect.arrayContaining(["mcp-demo-1.0.0-x64.zip", "mcp-demo-1.0.0-arm64.zip"]),
+    );
+    // 只声明一个架构
+    const one = repo(mcp("one", { yaml: mcpYaml("arch: [arm64]\n") }));
+    expect(
+      Object.keys(buildMarket({ root: one, generatedAt: 1 }).index.entries[0].versions[0].packages),
+    ).toEqual(["arm64"]);
+  });
+
+  it("校验 MCP 的 market.yaml、环境变量声明与目录结构", () => {
+    const root = repo({
+      ...mcp("unknown", { yaml: mcpYaml("command: node\n") }),
+      ...mcp("runtime", { yaml: mcpYaml().replace("node", "ruby") }),
+      ...mcp("entry", { yaml: mcpYaml().replace("index.mjs", "../index.mjs") }),
+      ...mcp("noentry", { yaml: mcpYaml().replace("index.mjs", "main.mjs") }),
+      ...mcp("arch", { yaml: mcpYaml("arch: [x86]\n") }),
+      ...mcp("expo", { yaml: mcpYaml("exposure: loud\n") }),
+      ...mcp("args", { yaml: mcpYaml("args: --x\n") }),
+      ...mcp("reserved", { yaml: mcpYaml("env:\n  PRIMUS_X:\n    label: x\n") }),
+      ...mcp("path", { yaml: mcpYaml("env:\n  Path:\n    label: x\n") }),
+      ...mcp("nolabel", { yaml: mcpYaml("env:\n  K:\n    required: true\n") }),
+      ...mcp("envkey", { yaml: mcpYaml("env:\n  K:\n    label: x\n    value: v\n") }),
+      ...mcp("envurl", { yaml: mcpYaml("env:\n  K:\n    label: x\n    helpUrl: http://x\n") }),
+      ...mcp("envbool", { yaml: mcpYaml("env:\n  K:\n    label: x\n    secret: yes please\n") }),
+      ...mcp("stray", { files: { "notes.txt": "x" } }),
+      ...mcp("nodemods", { files: { "server/node_modules/x/index.js": "x" } }),
+      ...mcp("leak", {
+        files: { "server/config.mjs": `export const k = "AKIA${"A".repeat(16)}";` },
+      }),
+      ...mcp("nolock", { files: { "server/package.json": depPkg } }),
+      ...mcp("pyreq", {
+        yaml: mcpYaml().replace("node", "python").replace("index.mjs", "server.py"),
+        files: { "server/server.py": "print(1)\n", "server/requirements.txt": "mcp>=1.0\n" },
+      }),
+      ...mcp("mixed", { files: { "server/requirements.txt": "x==1\n" } }),
+      "mcp/noserver/market.yaml": mcpYaml(),
+    });
+    const errors = errorsOf(() => buildMarket({ root, generatedAt: 1 }));
+    const expectHit = (where: string, text: string) =>
+      expect(
+        errors.some((e) => e.includes(`${where}：`) && e.includes(text)),
+        `${where} ${text}\n${errors.join("\n")}`,
+      ).toBe(true);
+    expectHit("mcp/unknown", "未知的键 command");
+    expectHit("mcp/runtime", "runtime");
+    expectHit("mcp/entry", "entry");
+    expectHit("mcp/noentry", "没有入口文件 main.mjs");
+    expectHit("mcp/arch", "arch");
+    expectHit("mcp/expo", "exposure");
+    expectHit("mcp/args", "args");
+    expectHit("mcp/reserved", "保留");
+    expectHit("mcp/path", "保留");
+    expectHit("mcp/nolabel", "缺少 label");
+    expectHit("mcp/envkey", "未知的键 value");
+    expectHit("mcp/envurl", "helpUrl");
+    expectHit("mcp/envbool", "secret");
+    expectHit("mcp/stray", "notes.txt");
+    expectHit("mcp/nodemods", "不要提交依赖");
+    expectHit("mcp/leak", "AWS");
+    expectHit("mcp/nolock", "package-lock.json");
+    expectHit("mcp/pyreq", "包名==版本");
+    expectHit("mcp/mixed", "requirements.txt");
+    expectHit("mcp/noserver", "缺少 server/");
+    expect(errors.join("\n")).not.toContain("A".repeat(16));
+  });
+
+  it("有依赖的 MCP 用 --prebuilt：核对源码一致、依赖只在 node_modules/ 下", () => {
+    const files = {
+      "server/package.json": depPkg,
+      "server/package-lock.json": "{}",
+    };
+    const root = repo(mcp("deps", { files }));
+    expect(errorsOf(() => buildMarket({ root, generatedAt: 1 }))).toEqual([
+      expect.stringContaining("需要 --prebuilt"),
+      expect.stringContaining("需要 --prebuilt"),
+    ]);
+    const prebuilt = repo({});
+    const prepare = (arch: string, extra: Record<string, string>) => {
+      const base = join(prebuilt, arch, "deps");
+      const all: Record<string, string> = {
+        "index.mjs": "console.log('mcp');\n",
+        "package.json": depPkg,
+        "package-lock.json": "{}",
+        ...extra,
+      };
+      for (const [p, t] of Object.entries(all)) {
+        mkdirSync(dirname(join(base, p)), { recursive: true });
+        writeFileSync(join(base, p), t);
+      }
+    };
+    prepare("x64", { "node_modules/dep/index.js": "x64" });
+    expect(
+      errorsOf(() => buildMarket({ root, generatedAt: 1, prebuilt })).some((e) =>
+        e.includes("预装目录里没有 arm64/deps"),
+      ),
+    ).toBe(true);
+    prepare("arm64", { "node_modules/dep/index.js": "arm64" });
+    const result = buildMarket({ root, generatedAt: 1, prebuilt });
+    const v = result.index.entries[0].versions[0];
+    const arm = result.files.find((f) => f.name === v.packages.arm64.file);
+    expect(readZip(arm?.data as Buffer)).toContainEqual(["node_modules/dep/index.js", "arm64"]);
+    expect(v.packages.x64.sha256).not.toBe(v.packages.arm64.sha256);
+
+    // 依赖重装的字节变了、源码没变：同版本沿用已发布的安装包，不再输出
+    writeFileSync(join(prebuilt, "arm64/deps/node_modules/dep/index.js"), "arm64 rebuilt");
+    const again = buildMarket({ root, generatedAt: 2, prebuilt, previous: result.index });
+    const v2 = again.index.entries[0].versions[0];
+    expect(v2.packages).toEqual(v.packages);
+    expect(v2.publishTimestamp).toBe(1);
+    expect(again.files.some((f) => f.name.startsWith("mcp-deps-"))).toBe(false);
+    expect(again.keep).toEqual(
+      expect.arrayContaining([v.packages.x64.file, v.packages.arm64.file]),
+    );
+
+    // 源码变了而版本没升：失败
+    writeFileSync(join(root, "mcp/deps/server/index.mjs"), "changed\n");
+    writeFileSync(join(prebuilt, "x64/deps/index.mjs"), "changed\n");
+    writeFileSync(join(prebuilt, "arm64/deps/index.mjs"), "changed\n");
+    expect(
+      errorsOf(() => buildMarket({ root, generatedAt: 3, prebuilt, previous: result.index })),
+    ).toEqual([expect.stringContaining("版本号不能复用")]);
+
+    // 预装副本里的源码被改动、或依赖之外多了文件：拒绝
+    writeFileSync(join(prebuilt, "x64/deps/index.mjs"), "tampered\n");
+    writeFileSync(join(prebuilt, "arm64/deps/extra.js"), "x");
+    const errors = errorsOf(() => buildMarket({ root, generatedAt: 4, prebuilt }));
+    expect(errors.some((e) => e.includes("x64/deps/index.mjs 与仓库里的源码不一致"))).toBe(true);
+    expect(errors.some((e) => e.includes("arm64/deps/extra.js 不是源码"))).toBe(true);
+  });
+
+  it("仓库里的官方条目都能通过构建（含示例 MCP）", () => {
+    const result = buildMarket({ root: join(import.meta.dirname, ".."), generatedAt: 1 });
+    const kinds = result.index.entries.map(
+      (e: { kind: string; name: string }) => `${e.kind}/${e.name}`,
+    );
+    expect(kinds).toEqual(expect.arrayContaining(["mcp/datetime", "mcp/amap-weather"]));
+    const amap = result.index.entries.find((e: { name: string }) => e.name === "amap-weather");
+    expect(amap.versions[0].mcp.env.AMAP_KEY).toMatchObject({ required: true, secret: true });
+    expect(parseArgs(["--prebuilt", "p"])).toEqual({ prebuilt: "p" });
   });
 });
