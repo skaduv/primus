@@ -677,9 +677,10 @@ fn replacement_recovers_from_every_failure_and_crash_point() {
     }
 }
 
-const REMOVE_POINTS: [&str; 5] = [
+const REMOVE_POINTS: [&str; 6] = [
     "remove.journal",
     "remove.old",
+    "remove.commit",
     "remove.env",
     "remove.delete",
     "remove.unjournal",
@@ -971,6 +972,29 @@ fn skill_uninstall_retry_returns_ok_when_finishing_pending_remove() {
     // 没有待收尾卸载且确实未安装时，仍返回“没有安装”
     let again = uninstall(&d, "skill", "demo").unwrap_err();
     assert!(again.to_string().contains("没有安装"), "{again}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn uninstall_retry_confirms_completion_even_if_user_recreated_dir_after_old_was_deleted() {
+    let (root, d) = dirs("uninstall-recreated-after-delete");
+    let zip = skill_zip("---\nname: demo\ndescription: d\n---\n");
+    let pkg = pkg_of(&zip);
+    install_skill(&d, "demo", "1.0.0", &pkg, &zip).unwrap();
+    // 原安装移走并删掉了旧目录，但删除操作记录失败
+    let err = faulted(&["remove.unjournal"], None, || {
+        uninstall(&d, "skill", "demo")
+    })
+    .unwrap()
+    .unwrap_err();
+    assert!(err.to_string().contains("清理没有完成"), "{err}");
+    // 重试前用户在原路径新建了自己的目录（不含 install.json）
+    fs::create_dir_all(d.skills.join("demo")).unwrap();
+    fs::write(d.skills.join("demo/mine.txt"), b"keep").unwrap();
+    // 重试依据 committed 确认原卸载已完成：返回成功、删掉操作记录，并保留用户新建目录
+    uninstall(&d, "skill", "demo").unwrap();
+    assert!(!d.cache.join("ops/skill-demo.json").exists());
+    assert_eq!(fs::read(d.skills.join("demo/mine.txt")).unwrap(), b"keep");
     fs::remove_dir_all(root).unwrap();
 }
 

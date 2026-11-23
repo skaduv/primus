@@ -11,8 +11,21 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseMarketIndex } from "../packages/protocol/src/market.ts";
+
+const readLog = vi.hoisted(() => ({ paths: [] as string[] }));
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    readFileSync: ((...args: Parameters<typeof actual.readFileSync>) => {
+      readLog.paths.push(String(args[0]));
+      return actual.readFileSync(...args);
+    }) as typeof actual.readFileSync,
+  };
+});
+
 import {
   archivePathOk,
   buildMarket,
@@ -590,7 +603,7 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
     ]);
   });
 
-  it("预装依赖里 . 开头的数据目录照常打包（.bin 除外）；只差大小写的路径拒绝", () => {
+  it("预装依赖里 . 开头的数据目录照常打包（仅排除 npm 的 node_modules/.bin）；只差大小写的路径拒绝", () => {
     const optPkg = JSON.stringify({ name: "d", private: true, dependencies: { n: "1.0.0" } });
     const files = { "server/package.json": optPkg, "server/package-lock.json": "{}" };
     const root = repo(mcp("dot", { files, yaml: mcpYaml("arch: [x64]\n") }));
@@ -599,6 +612,8 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
       "x64/dot/package.json": optPkg,
       "x64/dot/package-lock.json": "{}",
       "x64/dot/node_modules/n/.data/schema.json": "{}",
+      "x64/dot/node_modules/n/.bin/table.json": "{}",
+      "x64/dot/node_modules/n/node_modules/.bin/sub.cmd": "x",
       "x64/dot/node_modules/.bin/n.cmd": "x",
       "x64/dot/.npmrc": "x",
     });
@@ -607,7 +622,34 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
     const zip = result.files.find((f) => f.name === v.packages.x64.file);
     const paths = readZip(zip?.data as Buffer).map(([p]) => p);
     expect(paths).toContain("node_modules/n/.data/schema.json");
-    expect(paths.some((p) => p.includes(".bin") || p === ".npmrc")).toBe(false);
+    expect(paths).toContain("node_modules/n/.bin/table.json");
+    expect(
+      paths.some(
+        (p) =>
+          p.startsWith("node_modules/.bin/") || p.includes("/node_modules/.bin/") || p === ".npmrc",
+      ),
+    ).toBe(false);
+
+    // Python 依赖包自身的 .bin 数据目录同样保留
+    const pyRoot = repo({
+      "mcp/pydot/market.yaml": mcpYaml("arch: [x64]\n")
+        .replace("runtime: node", "runtime: python")
+        .replace("entry: index.mjs", "entry: app.py"),
+      "mcp/pydot/server/app.py": "print(1)\n",
+      "mcp/pydot/server/requirements.txt": "demo==1.0.0\n",
+    });
+    const pyPrebuilt = repo({
+      "x64/pydot/app.py": "print(1)\n",
+      "x64/pydot/requirements.txt": "demo==1.0.0\n",
+      "x64/pydot/site-packages/demo/.bin/table.json": "{}",
+    });
+    const pyResult = buildMarket({ root: pyRoot, generatedAt: 1, prebuilt: pyPrebuilt });
+    const pyZip = pyResult.files.find(
+      (f) => f.name === pyResult.index.entries[0].versions[0].packages.x64.file,
+    );
+    expect(readZip(pyZip?.data as Buffer).map(([p]) => p)).toContain(
+      "site-packages/demo/.bin/table.json",
+    );
 
     // 用内存里的路径检查：Windows 默认不区分大小写，夹具写不出两个只差大小写的文件
     expect(caseCollisions(["server/Lib.js", "server/index.mjs", "server/lib.js"])).toEqual([
@@ -682,13 +724,35 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
     });
     for (const part of ["a.bin", "b.bin", "c.bin"])
       truncateSync(join(hugePrebuilt, "x64/big/node_modules/n", part), 90 * 1024 * 1024);
+    readLog.paths = [];
     expect(
       buildMarket({ root, generatedAt: 3, previous: published.index, prebuilt: hugePrebuilt }).index
         .entries,
     ).toHaveLength(1);
+    expect(readLog.paths.filter((p) => p.endsWith(".bin"))).toEqual([]);
+    readLog.paths = [];
     expect(
       errorsOf(() => buildMarket({ root, generatedAt: 3, prebuilt: hugePrebuilt })).join("\n"),
     ).toContain("256 MiB");
+    // 确认在读取任何超大 .bin 文件内容之前即被元数据限额拒绝（读取次数为 0）
+    expect(readLog.paths.filter((p) => p.endsWith(".bin"))).toEqual([]);
+
+    // 预装副本里的源码文件本身被替换为超限文件：同样在 readFileSync 比较内容前被拒绝
+    const hugeSourcePrebuilt = repo({
+      "x64/big/index.mjs": "",
+      "x64/big/package.json": depPkg,
+      "x64/big/package-lock.json": "{}",
+      "x64/big/node_modules/n/index.js": "module.exports = 1;\n",
+    });
+    const hugeIndexPath = join(hugeSourcePrebuilt, "x64/big/index.mjs");
+    truncateSync(hugeIndexPath, 130 * 1024 * 1024);
+    readLog.paths = [];
+    expect(
+      errorsOf(() => buildMarket({ root, generatedAt: 3, prebuilt: hugeSourcePrebuilt })).join(
+        "\n",
+      ),
+    ).toContain("128 MiB");
+    expect(readLog.paths.filter((p) => p === hugeIndexPath)).toEqual([]);
   });
 
   it("固定示例夹具能通过构建并满足索引契约（含 datetime 与 amap-weather）", () => {

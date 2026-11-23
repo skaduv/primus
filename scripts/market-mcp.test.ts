@@ -456,6 +456,24 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
     await expect(
       smokeStdio({ command: process.execPath, args: ["-e", splitUtf8] }, 5000),
     ).resolves.toEqual(["时间查询"]);
+    // 缺少结尾 LF 就关闭 stdout：必须报未完成帧，不能当作合法响应放过
+    const noTrailingLf = `
+      let buf = "";
+      process.stdin.on("data", (d) => {
+        buf += d;
+        for (const line of buf.split("\\n").slice(0, -1)) {
+          const m = JSON.parse(line);
+          if (m.method === "initialize")
+            console.log(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } } }));
+          else if (m.method === "tools/list") {
+            process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { tools: [{ name: "t" }] } }), () => process.exit(0));
+          }
+        }
+        buf = buf.slice(buf.lastIndexOf("\\n") + 1);
+      });`;
+    await expect(
+      smokeStdio({ command: process.execPath, args: ["-e", noTrailingLf] }, 5000),
+    ).rejects.toThrow("未以换行结尾");
   });
 
   it("源清单恢复到已发布的旧版本时，smokePlan 按当前源版本而非历史最高版本选包", () => {

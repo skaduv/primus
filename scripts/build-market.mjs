@@ -410,12 +410,12 @@ export function caseCollisions(paths) {
   return out;
 }
 
-/** 读出要打包的文件并扫描密钥、检查上限（在读取任何文件内容前先检查数量、路径与大小上限）：返回 [{ path, data }] */
-function packFiles(files, limits, fail) {
-  let rejectRead = false;
+/** 读取文件内容前的元数据检查（文件数、大小写冲突、路径安全、单文件与合计大小上限）：返回是否允许继续读文件内容 */
+function checkFileLimits(files, limits, fail) {
+  let ok = true;
   if (files.length > limits.entries) {
     fail(`文件超过 ${limits.entries} 个`);
-    rejectRead = true;
+    ok = false;
   }
   for (const [path, other] of caseCollisions(files.map((f) => f.path)))
     fail(`${path} 与 ${other} 只差大小写，Windows 上会互相覆盖`);
@@ -427,15 +427,20 @@ function packFiles(files, limits, fail) {
       );
     if (f.size > limits.file) {
       fail(`${f.path} 超过 ${limits.file / 1024 / 1024} MiB`);
-      rejectRead = true;
+      ok = false;
     }
     total += f.size;
   }
   if (total > limits.total) {
     fail(`文件合计超过 ${limits.total / 1024 / 1024} MiB`);
-    rejectRead = true;
+    ok = false;
   }
-  if (rejectRead) return [];
+  return ok;
+}
+
+/** 读出要打包的文件并扫描密钥、检查上限（在读取任何文件内容前先检查数量、路径与大小上限）：返回 [{ path, data }] */
+function packFiles(files, limits, fail, checked = false) {
+  if (!checked && !checkFileLimits(files, limits, fail)) return [];
   const packed = [];
   for (const f of files) {
     const data = readFileSync(f.abs);
@@ -678,6 +683,12 @@ function readMcp(root, name, errors) {
   };
 }
 
+/** 是否是 npm 生成的 `node_modules/.bin`（含嵌套依赖的 `.../node_modules/.bin`）；依赖包自身的数据目录 `.bin` 不在此列 */
+function isNpmBinPath(path) {
+  const segs = path.split("/");
+  return segs.some((seg, i) => seg === ".bin" && i > 0 && segs[i - 1] === "node_modules");
+}
+
 /** 需要发布新包时才读取并校验 MCP 各架构的预装依赖，在读取文件内容前按 256 MiB 拒绝超限输入 */
 function loadMcpPackages(item, name, prebuilt, onlyArch, errors) {
   const where = `mcp/${name}`;
@@ -697,28 +708,31 @@ function loadMcpPackages(item, name, prebuilt, onlyArch, errors) {
       continue;
     }
     const depDir = DEP_DIRS[item.runtime];
-    // 依赖目录里 `.` 开头的数据要保留；npm 的 .bin（命令行入口，Unix 上是链接）运行时用不到，不打包
+    // 依赖目录里 `.` 开头的数据要保留；仅排除 npm 生成的 node_modules/.bin（命令行入口，Unix 上是链接），
+    // 保留 Python 轮子和 Node 依赖包自身的 .bin 数据目录
     const built = listDir(
       join(prebuilt, arch, name),
       fail,
-      (p) => p.startsWith(`${depDir}/`) && !p.split("/").includes(".bin"),
+      (p) => p.startsWith(`${depDir}/`) && !(item.runtime === "node" && isNpmBinPath(p)),
     );
     if (!built) {
       fail(`预装目录里没有 ${arch}/${name}`);
       continue;
-    }
-    const byPath = new Map(built.map((f) => [f.path, f]));
-    for (const f of item.sourcePacked) {
-      const b = byPath.get(f.path);
-      if (!b || !readFileSync(b.abs).equals(f.data))
-        fail(`预装的 ${arch}/${name}/${f.path} 与仓库里的源码不一致`);
     }
     const sourcePaths = new Set(item.sourcePacked.map((f) => f.path));
     for (const f of built) {
       if (!sourcePaths.has(f.path) && !f.path.startsWith(`${depDir}/`))
         fail(`预装的 ${arch}/${name}/${f.path} 不是源码，也不在 ${depDir}/ 下`);
     }
-    packages.push({ arch, files: packFiles(built, MCP_LIMITS, fail) });
+    // 在读取任何预装文件内容（包括与源码逐字节比较）之前先按元数据校验单文件与合计大小上限
+    if (!checkFileLimits(built, MCP_LIMITS, fail)) continue;
+    const byPath = new Map(built.map((f) => [f.path, f]));
+    for (const f of item.sourcePacked) {
+      const b = byPath.get(f.path);
+      if (!b || b.size !== f.data.length || !readFileSync(b.abs).equals(f.data))
+        fail(`预装的 ${arch}/${name}/${f.path} 与仓库里的源码不一致`);
+    }
+    packages.push({ arch, files: packFiles(built, MCP_LIMITS, fail, true) });
   }
   errors.push(...local);
   return local.length ? null : packages;

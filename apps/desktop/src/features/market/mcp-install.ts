@@ -66,7 +66,67 @@ function pathKey(p: string): string {
   return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 
-const segments = (p: string) => pathKey(p).split("/").filter(Boolean);
+/** 按对应平台的路径语义规范化绝对路径：解析 `.` / `..`，区分 Windows（盘符 / UNC，不区分大小写）与 POSIX（区分大小写）；相对路径或 `..` 越出根目录返回 null */
+function normalizeAbsPath(
+  p: string,
+): { root: string; parts: string[]; ignoreCase: boolean } | null {
+  let root: string;
+  let rest: string;
+  let ignoreCase: boolean;
+  const drive = /^([A-Za-z]):[\\/](.*)$/.exec(p);
+  const unc = /^(?:\\\\|\/\/)([^\\/]+)[\\/]([^\\/]+)(?:[\\/](.*))?$/.exec(p);
+  if (drive?.[1]) {
+    root = `${drive[1].toLowerCase()}:/`;
+    rest = drive[2] ?? "";
+    ignoreCase = true;
+  } else if (unc?.[1] && unc[2]) {
+    root = `//${unc[1].toLowerCase()}/${unc[2].toLowerCase()}/`;
+    rest = unc[3] ?? "";
+    ignoreCase = true;
+  } else if (p.startsWith("/")) {
+    root = "/";
+    rest = p.slice(1);
+    ignoreCase = false;
+  } else {
+    return null;
+  }
+  const parts: string[] = [];
+  for (const seg of rest.split(/[\\/]+/)) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (!parts.length) return null;
+      parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  return { root, parts, ignoreCase };
+}
+
+/** `value` 规范化后确在 `from` 目录内（或就是它）时换成 `to` 下的同一相对路径（分隔符随 `to`）；越界、共享前缀或无法确认归属时原样返回 */
+function rebasePath(value: string, from: string, to: string): string {
+  const val = normalizeAbsPath(value);
+  const base = normalizeAbsPath(from);
+  if (!val || !base || val.root !== base.root || val.parts.length < base.parts.length) return value;
+  const sameSeg = (a: string, b: string) =>
+    base.ignoreCase ? a.toLowerCase() === b.toLowerCase() : a === b;
+  for (let i = 0; i < base.parts.length; i++) {
+    if (!sameSeg(val.parts[i] ?? "", base.parts[i] ?? "")) return value;
+  }
+  if (val.parts.length === base.parts.length) return to;
+  const rest = val.parts.slice(base.parts.length);
+  const sep = to.includes("\\") ? "\\" : "/";
+  return [to.replace(/[\\/]+$/, ""), ...rest].join(sep);
+}
+
+/** 按多个旧目录候选依次尝试迁移单个路径；命中首个包含该路径的旧目录即返回迁移结果 */
+function rebaseFromAny(value: string, fromDirs: readonly string[], toDir: string): string {
+  for (const from of fromDirs) {
+    const candidate = rebasePath(value, from, toDir);
+    if (candidate !== value) return candidate;
+  }
+  return value;
+}
 
 /** 识别归属用的安装记录字段：当前安装目录与安装时记下的目录（App 换了安装位置后它仍是旧路径） */
 export type MarketOwner = Pick<MarketInstalled, "dir" | "installedDir" | "previousDirs">;
@@ -98,21 +158,6 @@ export function launchDir(entry: unknown, owner: MarketOwner): string | null {
 /** 服务器条目是不是由这个市场安装启动的（见 launchDir） */
 export function isMarketServer(entry: unknown, owner: MarketOwner): boolean {
   return launchDir(entry, owner) !== null;
-}
-
-/** `value` 在 `from` 目录内（或就是它）时换成 `to` 下的同一相对路径（分隔符随 `to`）；否则原样返回 */
-function rebasePath(value: string, from: string, to: string): string {
-  const key = pathKey(value);
-  const base = pathKey(from);
-  if (key === base) return to;
-  if (!key.startsWith(`${base}/`)) return value;
-  // 相对部分取原文（保留大小写）
-  const rest = value
-    .split(/[\\/]+/)
-    .filter(Boolean)
-    .slice(segments(from).length);
-  const sep = to.includes("\\") ? "\\" : "/";
-  return [to.replace(/[\\/]+$/, ""), ...rest].join(sep);
 }
 
 function serversOf(text: string | null): Obj {
@@ -241,8 +286,9 @@ export function removeMarketServer(text: string | null, inst: MarketInstalled): 
 }
 
 /**
- * 对账：已安装的市场 MCP 在 `mcp.json` 里的 command 与薄壳给出的内置运行时路径不一致时改写；条目还指向旧的
- * 安装目录（安装根目录变了）时，把 args、cwd 与 env 里在旧目录内的路径改到当前安装目录。其余字段不动。
+ * 对账：已安装的市场 MCP 在 `mcp.json` 里的 command 与薄壳给出的内置运行时路径不一致时改写；
+ * 若记录中存在不同于当前目录的旧安装目录（安装根目录迁移），把 args、cwd 与 env 里各自指向旧目录的值
+ * 按与 `env.json` 相同的规则迁到当前安装目录（不依赖启动参数是否已改写，也不覆盖用户独立修改的值）。其余字段不动。
  * 没有改动时返回 null
  */
 export function reconcileCommands(
@@ -258,8 +304,13 @@ export function reconcileCommands(
     const from = entry ? launchDir(entry, inst) : null;
     if (!entry || from === null) continue;
     const fixed: Obj = { ...entry, command: inst.command };
-    if (pathKey(from) !== pathKey(inst.dir)) {
-      const move = (v: unknown) => (typeof v === "string" ? rebasePath(v, from, inst.dir) : v);
+    const sources = migrationSources(inst);
+    if (pathKey(from) !== pathKey(inst.dir) && !sources.some((d) => pathKey(d) === pathKey(from))) {
+      sources.unshift(from);
+    }
+    if (sources.length) {
+      const move = (v: unknown) =>
+        typeof v === "string" ? rebaseFromAny(v, sources, inst.dir) : v;
       if (Array.isArray(entry.args)) fixed.args = entry.args.map(move);
       if (typeof entry.cwd === "string") fixed.cwd = move(entry.cwd);
       if (isRecord(entry.env))
@@ -296,15 +347,8 @@ export function rebaseEnvValues(
   let changed = false;
   const next: Record<string, string> = {};
   for (const [k, v] of Object.entries(saved)) {
-    let moved = v;
-    for (const from of fromDirs) {
-      const candidate = rebasePath(moved, from, toDir);
-      if (candidate !== moved) {
-        moved = candidate;
-        changed = true;
-        break;
-      }
-    }
+    const moved = rebaseFromAny(v, fromDirs, toDir);
+    if (moved !== v) changed = true;
     next[k] = moved;
   }
   return changed ? next : null;
@@ -313,7 +357,8 @@ export function rebaseEnvValues(
 /**
  * 逐个在同名操作锁内对账（打开市场或 MCP 页签时调用）：锁内重读安装记录，与列表快照不是同一个安装（排队期间被
  * 更新、修复或卸载）就跳过，免得用旧快照的运行时路径改写刚更新的条目；若安装目录发生过迁移，先同步迁移 `env.json`
- * 里指向旧安装目录的值，再改写 `mcp.json`（任意一步中断均可幂等重来）。返回是否改写过
+ * 里指向旧安装目录的值，再改写 `mcp.json`（任意一步中断均可幂等重来）。单个条目失败时保留错误并继续对账其余条目，
+ * 全部处理完后再抛出首个错误。返回是否改写过
  */
 export async function reconcileMarketMcp(
   platform: Pick<
@@ -324,29 +369,42 @@ export async function reconcileMarketMcp(
   stale: () => boolean = () => false,
 ): Promise<boolean> {
   let changed = false;
+  let firstError: unknown = null;
   for (const inst of installed) {
     if (inst.kind !== "mcp" || inst.missing || inst.configPending || !inst.command) continue;
     if (stale()) break;
-    changed =
-      (await withMarketLock(inst.name, async () => {
-        const now = await currentRecord(platform, inst.name);
-        if (!now || !sameInstall(now, inst) || now.command !== inst.command) return false;
-        const sources = migrationSources(now);
-        let envChanged = false;
-        if (sources.length && !stale()) {
-          const saved = await platform.marketEnvGet(now.name);
-          const nextEnv = rebaseEnvValues(saved, sources, now.dir);
-          if (nextEnv && !stale()) {
-            await platform.marketEnvSet(now.name, nextEnv);
-            envChanged = true;
+    try {
+      changed =
+        (await withMarketLock(inst.name, async () => {
+          const now = await currentRecord(platform, inst.name);
+          if (!now || !sameInstall(now, inst) || now.command !== inst.command) return false;
+          const sources = migrationSources(now);
+          let envChanged = false;
+          let envError: unknown = null;
+          if (sources.length && !stale()) {
+            try {
+              const saved = await platform.marketEnvGet(now.name);
+              const nextEnv = rebaseEnvValues(saved, sources, now.dir);
+              if (nextEnv && !stale()) {
+                await platform.marketEnvSet(now.name, nextEnv);
+                envChanged = true;
+              }
+            } catch (e) {
+              // 不把失败的 env 读取当空值，保留错误继续尝试修正 mcp.json 与后续条目
+              envError = e;
+            }
           }
-        }
-        const cfgChanged = await updateMcpJson(platform, (text) =>
-          stale() ? null : reconcileCommands(text, [now]),
-        );
-        return envChanged || cfgChanged;
-      })) || changed;
+          const cfgChanged = await updateMcpJson(platform, (text) =>
+            stale() ? null : reconcileCommands(text, [now]),
+          );
+          if (envError !== null) throw envError;
+          return envChanged || cfgChanged;
+        })) || changed;
+    } catch (e) {
+      if (firstError === null) firstError = e;
+    }
   }
+  if (firstError !== null) throw firstError;
   return changed;
 }
 
@@ -539,6 +597,26 @@ export async function installMarketMcp(
   );
 }
 
+/** 预检 mcp.json 大小时解析目标运行时的 command 路径：优先用同运行时的真实路径，其次从已有内置运行时路径推导，最后退回占位长度 */
+function probeCommand(
+  cur: MarketInstalled | null,
+  all: readonly MarketInstalled[],
+  runtime: "node" | "python",
+): string {
+  if (cur && !cur.missing && cur.command && cur.runtime === runtime) return cur.command;
+  const peer = all.find(
+    (i) => i.kind === "mcp" && !i.missing && i.runtime === runtime && i.command,
+  );
+  if (peer?.command) return peer.command;
+  if (cur && !cur.missing && cur.command) {
+    if (runtime === "python" && /[\\/]node\.exe$/i.test(cur.command))
+      return cur.command.replace(/node\.exe$/i, "python\\python.exe");
+    if (runtime === "node" && /[\\/]python[\\/]python\.exe$/i.test(cur.command))
+      return cur.command.replace(/python[\\/]python\.exe$/i, "node.exe");
+  }
+  return "x".repeat(260);
+}
+
 async function installLocked(
   platform: InstallPlatform,
   entry: MarketEntry,
@@ -549,7 +627,8 @@ async function installLocked(
   const template = templateOf(version);
   // 排队期间同名条目可能已被安装、修复、卸载或换了版本：按锁内读到的记录确认界面上的状态仍成立
   // （如两次修复同一条 missing 记录，第二次不会把第一次修好的安装当作全新安装覆盖、失败时再卸载掉）
-  const now = await currentRecord(platform, entry.name);
+  const allInstalled = await platform.marketInstalledList();
+  const now = allInstalled.find((i) => i.kind === "mcp" && i.name === entry.name);
   if (!sameInstall(now, previous)) throw new Error(t.changed);
   const cur = now ?? null;
   // 没给值（沿用已保存的）：用锁内读到的，排队期间别处保存的新值不会被旧值覆盖；读不出就不动任何东西
@@ -574,11 +653,12 @@ async function installLocked(
     cur.configPending === true &&
     cur.version === version.version;
   // 按实际写入方式预检大小：补写中断的保存值（configEnvOnly）且条目仍在时只改 env；
-  // 否则按最长路径估算完整条目大小（运行时路径与安装目录要到薄壳装好才确定；已有安装沿用它的目录以认领原条目）
+  // 否则优先用目标运行时的实际路径估算完整条目大小（避免常规更新被 260 字符占位路径误拒）
   let candidate: string;
   if (resume && cur && cur.configEnvOnly === true && marketServerEntry(before.text, cur)) {
     candidate = applyMarketEnv(before.text, cur, template, saved);
   } else {
+    const targetRuntime = template.runtime ?? "node";
     const probe: MarketInstalled = {
       ...(cur ?? {
         kind: "mcp",
@@ -591,7 +671,7 @@ async function installLocked(
       broken: false,
       missing: false,
       dir: cur ? cur.dir : `C:\\${"x".repeat(250)}\\${entry.name}`,
-      command: resume && cur?.command ? cur.command : "x".repeat(260),
+      command: probeCommand(cur, allInstalled, targetRuntime),
     };
     candidate = applyMarketServer(before.text, probe, template, saved);
   }

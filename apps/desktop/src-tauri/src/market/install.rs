@@ -463,7 +463,7 @@ struct Pending {
     op: PendingOp,
     /// 正式目录改成的临时名 `.<名>.old-<id>`
     id: String,
-    /// 替换：新版本已就位（旧目录只删不恢复）
+    /// 替换：新版本已就位（旧目录只删不恢复）；卸载：原安装已移走（不再把正式路径视为未开始卸载）
     #[serde(default)]
     committed: bool,
 }
@@ -560,10 +560,16 @@ pub(super) fn recover(dirs: &MarketDirs, kind: &str, name: &str) -> Result<Settl
             }
         }
         PendingOp::Replace => {}
-        // 正式目录仍在且旧目录不在：卸载没来得及把它移走（崩溃在改名前，或改名失败而记录没撤掉），视为没有发生，只删记录；
-        // 若旧目录已在则原安装已移走（即使原路径上用户新建了目录），按已移走清值并删旧目录，不动原路径
-        PendingOp::Remove if !present(&old)? && present(&target)? => settled = Settled::RolledBack,
+        // 尚未确认移走且正式目录仍在、旧目录不在：卸载没来得及移走原安装，视为没有发生，只删记录；
+        // 一旦旧目录已在或已持久记下 committed，原安装已移走（即使原路径出现用户新建目录），清值删旧目录，不动原路径
+        PendingOp::Remove if !pending.committed && !present(&old)? && present(&target)? => {
+            settled = Settled::RolledBack
+        }
         PendingOp::Remove => {
+            if !pending.committed {
+                pending.committed = true;
+                write_pending(&journal, &pending, "remove.commit")?;
+            }
             if kind == "mcp" {
                 step("remove.env")?;
                 super::mcp::env_set(dirs, name, &Default::default())?;

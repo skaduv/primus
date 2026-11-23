@@ -12,6 +12,7 @@ import {
   isMarketServer,
   marketRecords,
   missingServers,
+  rebaseEnvValues,
   reconcileCommands,
   reconcileMarketMcp,
   removeMarketServer,
@@ -1144,5 +1145,118 @@ describe("市场 MCP 状态机：每个故障点都能由重试回到一致状�
     await installMarketMcp(p, entry, version, null, pendingRec);
     expect(servers(f.text()).amap.env).toEqual({ AMAP_KEY: "2" });
     expect(f.installed[0]?.configPending).toBeUndefined();
+  });
+
+  it("rebaseEnvValues 规范化路径并保留越界、共享前缀与相对路径", () => {
+    const oldDir = "C:\\OldApp\\mcp\\amap";
+    const newDir = "C:\\NewApp\\mcp\\amap";
+    const saved = {
+      INSIDE: "C:\\OldApp\\mcp\\amap\\a\\..\\data\\cache.db",
+      ESCAPE: "C:\\OldApp\\mcp\\amap\\..\\shared\\cache.db",
+      SIBLING: "C:\\OldApp\\mcp\\amap2\\cache.db",
+      REL: "data\\cache.db",
+      SECRET: "sk-plain",
+    };
+    expect(rebaseEnvValues(saved, [oldDir], newDir)).toEqual({
+      INSIDE: "C:\\NewApp\\mcp\\amap\\data\\cache.db",
+      ESCAPE: "C:\\OldApp\\mcp\\amap\\..\\shared\\cache.db",
+      SIBLING: "C:\\OldApp\\mcp\\amap2\\cache.db",
+      REL: "data\\cache.db",
+      SECRET: "sk-plain",
+    });
+    // 只有越界路径时不改动
+    expect(
+      rebaseEnvValues({ ESCAPE: "C:\\OldApp\\mcp\\amap\\..\\shared\\x" }, [oldDir], newDir),
+    ).toBeNull();
+  });
+
+  it("args[0] 已指向新目录时，对账仍迁移 mcp.json 中指向旧目录的环境值且保留用户独立修改", async () => {
+    const oldDir = "C:\\OldApp\\data\\users\\S-1\\mcp\\amap";
+    const entryAlreadyNewArgs = {
+      command: NODE,
+      args: [`${DIR}\\index.mjs`],
+      cwd: DIR,
+      env: {
+        AMAP_KEY: "user-edited-in-mcp-json",
+        DATA_FILE: `${oldDir}\\data\\cache.db`,
+        ESCAPE: `${oldDir}\\..\\shared\\keep.db`,
+      },
+    };
+    const f = fakePlatform(docOf(entryAlreadyNewArgs));
+    f.installed.push(inst({ dir: DIR, installedDir: oldDir, command: NODE }));
+    f.env.set("amap", {
+      AMAP_KEY: "saved-key",
+      DATA_FILE: `${oldDir}\\data\\cache.db`,
+    });
+    const p = f.platform as unknown as Platform;
+    expect(await reconcileMarketMcp(p, [...f.installed])).toBe(true);
+    expect(f.env.get("amap")).toEqual({
+      AMAP_KEY: "saved-key",
+      DATA_FILE: `${DIR}\\data\\cache.db`,
+    });
+    expect(servers(f.text()).amap.env).toEqual({
+      AMAP_KEY: "user-edited-in-mcp-json",
+      DATA_FILE: `${DIR}\\data\\cache.db`,
+      ESCAPE: `${oldDir}\\..\\shared\\keep.db`,
+    });
+  });
+
+  it("单个条目的环境迁移失败时，继续对账其余条目且最后仍上报错误", async () => {
+    const oldDir = "C:\\OldApp\\data\\users\\S-1\\mcp\\amap";
+    const otherDir = "C:\\Primus\\data\\users\\S-1\\mcp\\other";
+    const doc = JSON.stringify({
+      mcpServers: {
+        amap: {
+          command: "C:\\OldApp\\resources\\runtime\\node.exe",
+          args: [`${oldDir}\\index.mjs`],
+          cwd: oldDir,
+        },
+        other: {
+          command: "C:\\OldApp\\resources\\runtime\\node.exe",
+          args: [`${otherDir}\\index.mjs`],
+          cwd: otherDir,
+        },
+      },
+    });
+    const f = fakePlatform(doc);
+    f.installed.push(
+      inst({ name: "amap", server: "amap", dir: DIR, installedDir: oldDir, command: NODE }),
+      inst({
+        name: "other",
+        server: "other",
+        dir: otherDir,
+        installedDir: otherDir,
+        command: NODE,
+      }),
+    );
+    f.platform.marketEnvGet.mockImplementation(async (name: string) => {
+      if (name === "amap") throw new Error("corrupt env.json");
+      return f.env.get(name) ?? {};
+    });
+    const p = f.platform as unknown as Platform;
+    await expect(reconcileMarketMcp(p, [...f.installed])).rejects.toThrow("corrupt env.json");
+    // 第二个条目仍完成运行时路径修正，第一个条目也没被当作空值写入 env.json
+    expect(servers(f.text()).other.command).toBe(NODE);
+    expect(servers(f.text()).amap.command).toBe(NODE);
+    expect(f.platform.marketEnvSet).not.toHaveBeenCalled();
+  });
+
+  it("接近 1 MiB 的 mcp.json 常规同运行时更新时按实际路径预检，不因 260 字符占位命令误拒", async () => {
+    const baseEntry = v1Entry(DIR);
+    const base = `${JSON.stringify({ mcpServers: { amap: baseEntry, pad: { command: "npx", description: "" } } }, null, 2)}\n`;
+    // 仅留 100 字节余量：装得下 v2（增加 "--v2" 参数），但装不下 260 字符占位 command
+    const padLen = 1024 * 1024 - new TextEncoder().encode(base).length - 100;
+    const nearLimit = `${JSON.stringify(
+      { mcpServers: { amap: baseEntry, pad: { command: "npx", description: "x".repeat(padLen) } } },
+      null,
+      2,
+    )}\n`;
+    const f = fakePlatform(nearLimit);
+    const rec = inst({ version: "1.0.0", sha256: v1sha, runtime: "node", command: NODE });
+    f.installed.push(rec);
+    f.env.set("amap", { AMAP_KEY: "1" });
+    const p = f.platform as unknown as Platform;
+    await installMarketMcp(p, entry2, version2, null, rec);
+    expect(servers(f.text()).amap.args).toEqual([`${DIR}\\index.mjs`, "--v2"]);
   });
 });

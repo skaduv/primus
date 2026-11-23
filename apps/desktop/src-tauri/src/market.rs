@@ -365,7 +365,7 @@ fn write_atomic(file: &Path, data: &[u8]) -> io::Result<()> {
     result
 }
 
-/// 创建目录并落盘新创建的各级父目录项，避免首次创建 `ops` 目录本身在断电后丢失。
+/// 创建目录并落盘承载其目录项的父目录，避免首次创建 `ops` 目录后同步父目录失败、重试时跳过同步。
 fn create_dir_all_durable(dir: &Path) -> io::Result<()> {
     let mut created = Vec::new();
     let mut cur = dir;
@@ -377,12 +377,23 @@ fn create_dir_all_durable(dir: &Path) -> io::Result<()> {
         }
     }
     fs::create_dir_all(dir)?;
+    let mut synced_direct_parent = false;
     for p in created.into_iter().rev() {
         if let Some(parent) = p.parent()
             && !parent.as_os_str().is_empty()
         {
             sync_dir(parent)?;
+            if p == dir {
+                synced_direct_parent = true;
+            }
         }
+    }
+    // 即使目录已存在（如上次建目录成功但同步父目录失败），仍同步承载其目录项的父目录
+    if !synced_direct_parent
+        && let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        sync_dir(parent)?;
     }
     Ok(())
 }

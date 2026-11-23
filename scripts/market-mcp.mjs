@@ -250,9 +250,6 @@ export function smokeStdio(entry, timeoutMs = SMOKE_TIMEOUT_MS) {
     let stderr = "";
     let settled = false;
     let closed = false;
-    child.on("close", () => {
-      closed = true;
-    });
     const finish = (err, value) => {
       if (settled) return;
       settled = true;
@@ -273,7 +270,9 @@ export function smokeStdio(entry, timeoutMs = SMOKE_TIMEOUT_MS) {
     );
     const send = (msg) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
     child.on("error", (e) => finish(new Error(`无法启动：${e.message}`)));
-    child.on("exit", (code) => {
+    // 等 close（而非 exit）：保证 stdout / stderr 的 data 与 end 全部派发完后再判定进程提前退出，
+    // 避免缺少换行结尾的残余帧与 exit 竞态
+    child.on("close", (code) => {
       closed = true;
       stderr += stderrDecoder.end();
       finish(new Error(`进程提前退出（${code}）${stderr ? `：${stderr.trim().slice(-500)}` : ""}`));
@@ -355,9 +354,11 @@ export function smokeStdio(entry, timeoutMs = SMOKE_TIMEOUT_MS) {
     });
     child.stdout.on("end", () => {
       buf += stdoutDecoder.end();
-      const line = buf.trim();
+      const trailing = buf.trim();
       buf = "";
-      if (line) handleLine(line);
+      // MCP stdio 传输要求消息以 LF 分帧：流结束时若仍有非空残余，判定为未完成的帧而不是合法响应
+      if (trailing)
+        finish(new Error(`stdout 结束时存在未以换行结尾的残余帧：${trailing.slice(0, 200)}`));
     });
     send({
       id: 1,
