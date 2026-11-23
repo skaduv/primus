@@ -24,8 +24,6 @@ export type MarketSort = "recommended" | "newest" | "updated";
 
 /** 当前版本可以从市场安装的类别 */
 export const INSTALLABLE_KINDS: readonly MarketKind[] = ["skill", "mcp"];
-/** 首屏“精选”使用的标签键 */
-export const FEATURED_LABEL = "featured";
 
 const CJK = /[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/u;
 
@@ -144,11 +142,6 @@ export function filterEntries(index: MarketIndex, filter: MarketFilter): MarketE
       (hasQuery ? b.score - a.score : 0) || key(b.entry) - key(a.entry) || a.order - b.order,
   );
   return scored.map((s) => s.entry);
-}
-
-/** 精选条目（索引顺序） */
-export function featuredEntries(index: MarketIndex): MarketEntry[] {
-  return index.entries.filter((e) => e.metadata.labels.includes(FEATURED_LABEL));
 }
 
 export type EntryStatus =

@@ -1009,33 +1009,30 @@ export const strings = {
       deleted: "聊天已删除",
       actionFailed: "操作失败，请重试",
     },
-    // 能力中心的页签（ADR 0024 第 9 节）：市场 | 技能 | MCP | 插件；原“连接器”并入插件。能力中心只管全局安装，
-    // 不涉及工作区与信任
+    // 能力中心的三个分类市场（ADR 0024 第 9 节），只管全局安装
     capabilityExtras: {
-      tabs: { market: "市场", skills: "Skills", mcp: "MCP", plugins: "插件" },
-      pluginsTitle: "插件",
-      pluginsEmpty: "插件（含原来的“连接器”）将随能力市场的后续版本提供。",
+      tabs: { skills: "Skills", mcp: "MCP", plugins: "插件" },
+      localMcpConfig: "本机 MCP 配置",
+      backToMcpMarket: "返回 MCP 市场",
     },
     // 能力市场（ADR 0024）
     market: {
       searchLabel: "搜索市场",
-      searchPlaceholder: "搜索技能、MCP 与插件",
+      searchPlaceholders: { skill: "搜索技能", mcp: "搜索 MCP", plugin: "搜索插件" },
       refresh: "刷新市场",
-      kindLabel: "类别",
-      kinds: { all: "全部", skill: "技能", mcp: "MCP", plugin: "插件" },
+      kinds: { skill: "技能", mcp: "MCP", plugin: "插件" },
       categoryLabel: "分类",
       categoryAll: "全部分类",
       sortLabel: "排序",
       sorts: { recommended: "推荐", newest: "最新上架", updated: "最近更新" },
-      featured: "精选",
-      allEntries: "全部能力",
       results: "找到 {n} 个",
       loading: "正在读取市场…",
       loadFailed: "市场暂时无法访问",
       invalid: "市场索引无法读取：{message}",
       offline: "无法连接市场，正在显示 {time} 的缓存",
       skipped: "有 {n} 个条目格式不正确，已隐藏",
-      empty: "没有找到匹配的能力",
+      empty: "没有找到匹配的条目",
+      emptyMarkets: { skill: "暂无上架技能", mcp: "暂无上架的 MCP", plugin: "暂无上架插件" },
       retry: "重试",
       status: {
         install: "安装",

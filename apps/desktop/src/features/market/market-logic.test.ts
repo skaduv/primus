@@ -4,7 +4,6 @@ import type { MarketInstalled } from "@/lib/platform";
 import { MOCK_MARKET_INDEX } from "@/lib/platform/mock/market";
 import {
   entryState,
-  featuredEntries,
   filterEntries,
   type MarketFilter,
   matchScore,
@@ -75,11 +74,6 @@ describe("筛选与排序", () => {
     expect(names({}).slice(0, 3)).toEqual(["weekly-report", "meeting-minutes", "zh-proofread"]);
     expect(names({ sort: "newest" })[0]).toBe("meeting-minutes");
     expect(names({ sort: "updated" })[0]).toBe("weekly-report");
-    expect(featuredEntries(index()).map((e) => e.name)).toEqual([
-      "weekly-report",
-      "meeting-minutes",
-      "zh-proofread",
-    ]);
   });
 });
 

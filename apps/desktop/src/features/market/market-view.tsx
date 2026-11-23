@@ -5,6 +5,7 @@ import {
   type MarketArch,
   type MarketEntry,
   type MarketIndex,
+  type MarketKind,
   type MarketVersion,
   missingRequiredEnv,
   parseMarketIndex,
@@ -12,15 +13,7 @@ import {
 } from "@primus/protocol";
 import MarkdownIt from "markdown-it";
 import { Dialog } from "radix-ui";
-import {
-  type MouseEvent,
-  type ReactNode,
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { type MouseEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useExternalLinkConfirm } from "@/components/external-link-confirm";
 import { Icon } from "@/components/icons";
 import { Tooltip } from "@/components/ui/tooltip";
@@ -47,9 +40,7 @@ import {
   categoryTitle,
   type EntryState,
   entryState,
-  featuredEntries,
   filterEntries,
-  type KindFilter,
   type MarketFilter,
   type MarketSort,
   usedCategories,
@@ -69,7 +60,7 @@ import {
 } from "./mcp-install";
 
 // 能力中心·市场（ADR 0024 第 9 节）：拉取官方索引（薄壳缓存，断网时显示缓存）→ 用 @primus/protocol 校验 →
-// 搜索 / 类别 / 分类 / 排序在内存中完成 → 卡片显示安装状态，点开详情看 README（markdown-it，禁用原始 HTML 与图片）。
+// 页签限定条目类型，搜索 / 分类 / 排序在内存中完成 → 卡片显示安装状态，详情看 README（禁用原始 HTML 与图片）。
 // 安装直接进行、对所有工作区生效，不弹信任或范围确认；薄壳只校验安装包的大小与 SHA-256。
 // MCP（M2）：详情抽屉里填写环境变量（明文保存在本机，界面注明），安装后由 mcp-install.ts 合成并写入 mcp.json、
 // 测试连接；必填项没填时点卡片上的“安装”先打开详情。读取市场时顺带对账 mcp.json（运行时路径变化时改写 command，
@@ -80,7 +71,7 @@ const tm = t.mcp;
 
 /** 连接测试：进行中、或结果 */
 type TestState = "testing" | McpTestResult;
-const KINDS: KindFilter[] = ["all", "skill", "mcp", "plugin"];
+type ViewFilter = Omit<MarketFilter, "kind">;
 const SORTS: MarketSort[] = ["recommended", "newest", "updated"];
 
 // README 不可信：不渲染原始 HTML（标签按文本转义），不加载远程图片
@@ -104,15 +95,14 @@ interface Loaded {
   fetch: MarketIndexFetch;
 }
 
-export function MarketView() {
+export function MarketView({ kind, active = true }: { kind: MarketKind; active?: boolean }) {
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [installed, setInstalled] = useState<ReadonlyMap<string, MarketInstalled>>(new Map());
   const [appVersion, setAppVersion] = useState<string | null>(null);
-  const [filter, setFilter] = useState<MarketFilter>({
+  const [filter, setFilter] = useState<ViewFilter>({
     query: "",
-    kind: "all",
     category: null,
     sort: "recommended",
   });
@@ -144,10 +134,11 @@ export function MarketView() {
     const stale = () => gen !== listGen.current;
     if (stale()) return;
     const prevInstalled = installedRef.current;
-    const nextInstalled = new Map(list.map((e) => [e.name, e]));
+    const nextInstalled = new Map(list.filter((e) => e.kind === kind).map((e) => [e.name, e]));
     installedRef.current = nextInstalled;
     setInstalled(nextInstalled);
-    if (!list.some((e) => e.kind === "mcp")) {
+    if (kind !== "mcp") return;
+    if (nextInstalled.size === 0) {
       setLostServers(new Set());
       return;
     }
@@ -242,13 +233,15 @@ export function MarketView() {
     }
   };
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: 只在挂载时读取一次
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 市场可见时重新读取索引和安装状态
   useEffect(() => {
+    if (!active) return;
     void load(false);
     return () => {
       seq.current++;
+      listGen.current++;
     };
-  }, []);
+  }, [active, kind]);
 
   /** 一次只做一个安装、卸载或保存：在第一次 await 之前同步加锁，连点不会开出第二个操作 */
   const exclusive = async (name: string, fn: () => Promise<void>) => {
@@ -419,17 +412,18 @@ export function MarketView() {
     });
 
   const index = loaded?.index ?? null;
-  const results = useMemo(() => (index ? filterEntries(index, filter) : []), [index, filter]);
-  const browsing = !filter.query.trim() && filter.kind === "all" && filter.category === null;
-  const featured = useMemo(
-    () => (index && browsing ? featuredEntries(index) : []),
-    [index, browsing],
+  const results = useMemo(
+    () => (index ? filterEntries(index, { ...filter, kind }) : []),
+    [index, filter, kind],
   );
-  const categories = index ? usedCategories(index, filter.kind) : [];
-  const detailEntry = index?.entries.find((e) => e.name === detail) ?? null;
+  const browsing = !filter.query.trim() && filter.category === null;
+  const categories = index ? usedCategories(index, kind) : [];
+  const detailEntry = active
+    ? (index?.entries.find((e) => e.kind === kind && e.name === detail) ?? null)
+    : null;
   const stateOf = (entry: MarketEntry) =>
     entryState(entry, installed, appVersion, { arch, missingServers: lostServers });
-  const patch = (p: Partial<MarketFilter>) => setFilter((f) => ({ ...f, ...p }));
+  const patch = (p: Partial<ViewFilter>) => setFilter((f) => ({ ...f, ...p }));
 
   const cardProps = (entry: MarketEntry) => ({
     entry,
@@ -457,7 +451,7 @@ export function MarketView() {
               id={searchId}
               type="search"
               value={filter.query}
-              placeholder={t.searchPlaceholder}
+              placeholder={t.searchPlaceholders[kind]}
               onChange={(e) => patch({ query: e.currentTarget.value })}
               className={cn(settingsInputClass, "pl-9")}
             />
@@ -477,22 +471,28 @@ export function MarketView() {
           </button>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <fieldset className="flex flex-wrap items-center gap-1.5">
-            <legend className="sr-only">{t.kindLabel}</legend>
-            {KINDS.map((k) => (
-              <Chip
-                key={k}
-                pressed={filter.kind === k}
-                onClick={() => patch({ kind: k, category: null })}
-              >
-                {t.kinds[k]}
+          {index && categories.length > 0 && (
+            <fieldset className="flex flex-wrap items-center gap-1.5">
+              <legend className="sr-only">{t.categoryLabel}</legend>
+              <Chip pressed={filter.category === null} onClick={() => patch({ category: null })}>
+                {t.categoryAll}
               </Chip>
-            ))}
-          </fieldset>
+              {categories.map((c) => (
+                <Chip
+                  key={c}
+                  pressed={filter.category === c}
+                  onClick={() => patch({ category: c })}
+                >
+                  {categoryTitle(index, c)}
+                </Chip>
+              ))}
+            </fieldset>
+          )}
           <SettingsSelect
             aria-label={t.sortLabel}
             value={filter.sort}
             onChange={(e) => patch({ sort: e.currentTarget.value as MarketSort })}
+            wrapperClassName="ml-auto"
           >
             {SORTS.map((s) => (
               <option key={s} value={s}>
@@ -501,19 +501,6 @@ export function MarketView() {
             ))}
           </SettingsSelect>
         </div>
-        {index && categories.length > 0 && (
-          <fieldset className="flex flex-wrap items-center gap-1.5">
-            <legend className="sr-only">{t.categoryLabel}</legend>
-            <Chip pressed={filter.category === null} onClick={() => patch({ category: null })}>
-              {t.categoryAll}
-            </Chip>
-            {categories.map((c) => (
-              <Chip key={c} pressed={filter.category === c} onClick={() => patch({ category: c })}>
-                {categoryTitle(index, c)}
-              </Chip>
-            ))}
-          </fieldset>
-        )}
       </div>
 
       {loaded?.fetch.error && (
@@ -550,21 +537,22 @@ export function MarketView() {
       ) : (
         <>
           {loadError && <SettingsAlert message={loadError} />}
-          {featured.length > 0 && (
-            <EntryGrid title={t.featured}>
-              {featured.map((e) => (
-                <EntryCard key={e.name} {...cardProps(e)} />
-              ))}
-            </EntryGrid>
-          )}
-          <EntryGrid title={browsing ? t.allEntries : fill(t.results, { n: results.length })}>
-            {results.map((e) => (
-              <EntryCard key={e.name} {...cardProps(e)} />
-            ))}
-          </EntryGrid>
-          {results.length === 0 && (
+          {results.length > 0 ? (
+            <>
+              {!browsing && (
+                <p role="status" className="text-xs text-muted">
+                  {fill(t.results, { n: results.length })}
+                </p>
+              )}
+              <ul className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
+                {results.map((e) => (
+                  <EntryCard key={e.name} {...cardProps(e)} />
+                ))}
+              </ul>
+            </>
+          ) : (
             <p role="status" className="text-xs text-muted">
-              {t.empty}
+              {browsing ? t.emptyMarkets[kind] : t.empty}
             </p>
           )}
         </>
@@ -612,15 +600,6 @@ function Chip({
     >
       {children}
     </button>
-  );
-}
-
-function EntryGrid({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <section className="flex min-w-0 flex-col gap-2">
-      <h3 className="px-1 text-xs font-medium tracking-wide text-muted">{title}</h3>
-      <ul className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">{children}</ul>
-    </section>
   );
 }
 
@@ -736,10 +715,7 @@ function EntryCard({
       >
         <EntryIcon entry={entry} />
         <span className="min-w-0 flex-1">
-          <span className="flex min-w-0 items-center gap-2">
-            <span className="truncate text-sm font-medium text-fg">{name}</span>
-            <Badge>{t.kinds[entry.kind]}</Badge>
-          </span>
+          <span className="block truncate text-sm font-medium text-fg">{name}</span>
           <span className="mt-1 line-clamp-2 text-xs text-muted">
             {localized(entry.description)}
           </span>

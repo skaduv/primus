@@ -1,3 +1,4 @@
+import type { MarketKind } from "@primus/protocol";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type Platform, setPlatformForTesting } from "@/lib/platform";
@@ -10,59 +11,55 @@ import { MarketView } from "./market-view";
 const t = strings.settings.market;
 const tabs = strings.settings.capabilityExtras.tabs;
 
-function setup(patch: Partial<Platform> = {}) {
+function setupMarket(kind: MarketKind, patch: Partial<Platform> = {}) {
   const platform = { ...createMockPlatform(), ...patch };
   setPlatformForTesting(platform);
-  render(<MarketView />);
+  render(<MarketView kind={kind} />);
   return platform;
 }
 
 const card = async (name: string) => {
-  const open = await screen.findAllByRole("button", { name: `查看 ${name} 的详情` });
-  const li = open[0]?.closest("li");
+  const open = await screen.findByRole("button", { name: `查看 ${name} 的详情` });
+  const li = open.closest("li");
   if (!li) throw new Error(name);
   return within(li);
 };
 
-describe("设置·能力中心·市场（ADR 0024）", () => {
+describe("设置·能力中心·Skills 市场（ADR 0024）", () => {
+  const setup = (patch?: Partial<Platform>) => setupMarket("skill", patch);
+
   afterEach(() => {
     setPlatformForTesting(undefined);
     window.history.replaceState(null, "", "/");
   });
 
-  it("首屏显示精选与全部；卡片按状态显示安装与即将支持", async () => {
+  it("每个技能只展示一次，不再分精选与全部，也不显示其他类别", async () => {
     setup();
-    expect(await screen.findByText(t.featured)).toBeTruthy();
-    expect(screen.getByText(t.allEntries)).toBeTruthy();
     const weekly = await card("周报撰写");
     expect(weekly.getByRole("button", { name: "安装 周报撰写" })).toBeTruthy();
-    expect((await card("日期时间")).getByRole("button", { name: "安装 日期时间" })).toBeTruthy();
+    expect(screen.queryByText("精选")).toBeNull();
+    expect(screen.queryByText("全部能力")).toBeNull();
+    expect(screen.queryByRole("button", { name: "查看 日期时间 的详情" })).toBeNull();
     // 浏览器预览没有真实版本号，兼容性只看范围是否合法（不兼容状态见 market-logic.test.ts）
     expect(
       (await card("未来的技能")).getByRole("button", { name: "安装 未来的技能" }),
     ).toBeTruthy();
   });
 
-  it("搜索、类别与分类筛选", async () => {
+  it("搜索和分类筛选都限定在当前市场", async () => {
     setup();
-    await screen.findByText(t.featured);
-    fireEvent.change(screen.getByLabelText(t.searchLabel), { target: { value: "会议记要" } });
-    expect(screen.queryByText(t.featured)).toBeNull();
+    await card("周报撰写");
+    const search = screen.getByLabelText(t.searchLabel);
+    fireEvent.change(search, { target: { value: "会议记要" } });
     expect(screen.getByText(/找到 \d+ 个/)).toBeTruthy();
-    expect(screen.getAllByRole("button", { name: /查看 会议纪要 的详情/ }).length).toBe(1);
-    expect(screen.queryByRole("button", { name: /查看 提交信息 的详情/ })).toBeNull();
-    fireEvent.change(screen.getByLabelText(t.searchLabel), { target: { value: "" } });
-    fireEvent.click(screen.getByRole("button", { name: t.kinds.mcp }));
-    expect(screen.getByRole("button", { name: t.kinds.mcp }).getAttribute("aria-pressed")).toBe(
-      "true",
-    );
-    expect(screen.getAllByRole("button", { name: /的详情/ }).map((b) => b.textContent)).toEqual([
-      expect.stringContaining("高德天气"),
-      expect.stringContaining("日期时间"),
-    ]);
-    fireEvent.click(screen.getByRole("button", { name: t.kinds.all }));
+    expect(screen.getByRole("button", { name: "查看 会议纪要 的详情" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "查看 提交信息 的详情" })).toBeNull();
+    fireEvent.change(search, { target: { value: "datetime" } });
+    expect(screen.getByText(t.empty)).toBeTruthy();
+    fireEvent.change(search, { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "写作" }));
-    expect(screen.getAllByRole("button", { name: /的详情/ }).length).toBe(1);
+    expect(screen.getByRole("button", { name: "查看 中文校对与润色 的详情" })).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: /的详情/ })).toHaveLength(1);
   });
 
   it("安装后显示已安装并可在详情里卸载；README 不渲染原始 HTML", async () => {
@@ -100,7 +97,7 @@ describe("设置·能力中心·市场（ADR 0024）", () => {
     expect(await screen.findByRole("alert")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: t.retry }));
     expect(await screen.findByText(/无法连接市场，正在显示 .* 的缓存/)).toBeTruthy();
-    expect(await screen.findByText(t.featured)).toBeTruthy();
+    expect(await card("周报撰写")).toBeTruthy();
   });
 
   it("索引格式不对时报错", async () => {
@@ -117,6 +114,8 @@ describe("设置·能力中心·市场（ADR 0024）", () => {
 });
 
 describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {
+  const setup = (patch?: Partial<Platform>) => setupMarket("mcp", patch);
+
   afterEach(() => {
     setPlatformForTesting(undefined);
   });
@@ -459,35 +458,94 @@ describe("设置·能力中心页签", () => {
     window.history.replaceState(null, "", "/");
   });
 
-  it("页签为 市场 | Skills | MCP | 插件，默认市场；没有工作区与信任相关的操作", async () => {
+  it("只显示三个分类市场，默认 Skills，不出现旧技能区块", async () => {
     setPlatformForTesting(createMockPlatform());
     render(<CapabilitySettings />);
     expect(screen.getAllByRole("tab").map((x) => x.textContent)).toEqual([
-      tabs.market,
       tabs.skills,
       tabs.mcp,
       tabs.plugins,
     ]);
-    expect(screen.getByRole("tab", { name: tabs.market }).getAttribute("aria-selected")).toBe(
-      "true",
-    );
-    await screen.findByText(t.featured);
+    expect(screen.getByRole("tab", { name: tabs.skills, selected: true })).toBeTruthy();
+    await card("周报撰写");
+    expect(screen.queryByText(strings.settings.capabilities.skills.installTitle)).toBeNull();
+    expect(screen.queryByText(strings.settings.capabilities.skills.installedTitle)).toBeNull();
     expect(screen.queryByText(/工作区|信任/)).toBeNull();
-    expect(screen.queryByRole("switch", { name: /信任/ })).toBeNull();
+    expect(screen.queryByRole("switch")).toBeNull();
+
+    fireEvent.mouseDown(screen.getByRole("tab", { name: tabs.mcp }));
+    await card("日期时间");
+    expect(screen.queryByRole("button", { name: "查看 周报撰写 的详情" })).toBeNull();
+    expect(screen.getByPlaceholderText(t.searchPlaceholders.mcp)).toBeTruthy();
+
     fireEvent.mouseDown(screen.getByRole("tab", { name: tabs.plugins }));
-    expect(await screen.findByText(strings.settings.capabilityExtras.pluginsEmpty)).toBeTruthy();
-    expect(screen.queryByText(/工作区|信任/)).toBeNull();
+    expect(await screen.findByText(t.emptyMarkets.plugin)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /的详情/ })).toBeNull();
   });
 
-  it("?tab= 直接打开页签，旧的 connectors 打开插件", () => {
+  it("在 MCP 市场安装后能在本机配置卸载，返回市场时刷新状态", async () => {
+    window.history.replaceState(null, "", "/settings/?group=capabilities&tab=mcp");
+    setPlatformForTesting(createMockPlatform());
+    render(<CapabilitySettings />);
+    const datetime = await card("日期时间");
+    fireEvent.click(datetime.getByRole("button", { name: "安装 日期时间" }));
+    expect(await screen.findByText(/已安装“日期时间” v1\.0\.0/)).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: strings.settings.capabilityExtras.localMcpConfig }),
+    );
+    expect(
+      await screen.findByRole("list", { name: strings.settings.capabilities.mcp.title }),
+    ).toBeTruthy();
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "卸载 datetime" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    fireEvent.click(
+      dialog.getByRole("button", { name: strings.settings.capabilities.deleteConfirm }),
+    );
+    expect(await screen.findByText(/已卸载“datetime”/)).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: strings.settings.capabilityExtras.backToMcpMarket }),
+    );
+    expect(await datetime.findByRole("button", { name: "安装 日期时间" })).toBeTruthy();
+  });
+
+  it("?tab= 直接打开页签，兼容旧市场和连接器入口；插件条目只在插件页展示", async () => {
     expect(tabFromSearch("?group=capabilities&tab=mcp")).toBe("mcp");
+    expect(tabFromSearch("?tab=market")).toBe("skills");
     expect(tabFromSearch("?tab=connectors")).toBe("plugins");
     expect(tabFromSearch("?tab=nope")).toBeNull();
     window.history.replaceState(null, "", "/settings/?group=capabilities&tab=plugins");
-    setPlatformForTesting(createMockPlatform());
+    const plugin = {
+      name: "sample-plugin",
+      kind: "plugin",
+      title: { zh: "示例插件" },
+      metadata: { labels: [] },
+      versions: [
+        {
+          version: "1.0.0",
+          publishTimestamp: 1,
+          package: { file: "plugin-sample-plugin-1.0.0.zip", size: 10, sha256: "a".repeat(64) },
+        },
+      ],
+    };
+    setPlatformForTesting({
+      ...createMockPlatform(),
+      marketIndexFetch: async () => ({
+        text: JSON.stringify({
+          ...MOCK_MARKET_INDEX,
+          entries: [...MOCK_MARKET_INDEX.entries, plugin],
+        }),
+        fromCache: false,
+        fetchedAt: 1,
+        error: null,
+      }),
+    });
     render(<CapabilitySettings />);
-    expect(screen.getByRole("tab", { name: tabs.plugins }).getAttribute("aria-selected")).toBe(
-      "true",
-    );
+    expect(screen.getByRole("tab", { name: tabs.plugins, selected: true })).toBeTruthy();
+    expect((await card("示例插件")).getByText(t.status.unsupported)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "查看 日期时间 的详情" })).toBeNull();
+    fireEvent.mouseDown(screen.getByRole("tab", { name: tabs.skills }));
+    await card("周报撰写");
+    expect(screen.queryByRole("button", { name: "查看 示例插件 的详情" })).toBeNull();
   });
 });
