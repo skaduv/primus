@@ -23,6 +23,23 @@ pub(crate) const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 /// 条目名（相对路径）最长的字节数。
 const MAX_NAME_BYTES: usize = 1024;
 
+/// 一类压缩包的上限。技能用 [`SKILL_LIMITS`]；能力市场的 MCP 包更大（依赖随包，ADR 0024 第 7.1 节）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limits {
+    pub(crate) archive: u64,
+    pub(crate) entries: usize,
+    pub(crate) file: u64,
+    pub(crate) total: u64,
+}
+
+/// 技能压缩包的上限（ADR 0017）。
+pub(crate) const SKILL_LIMITS: Limits = Limits {
+    archive: MAX_ARCHIVE_BYTES,
+    entries: MAX_ENTRIES,
+    file: MAX_FILE_BYTES,
+    total: MAX_TOTAL_BYTES,
+};
+
 const EOCD_SIG: u32 = 0x0605_4b50;
 const CDH_SIG: u32 = 0x0201_4b50;
 const LFH_SIG: u32 = 0x0403_4b50;
@@ -118,7 +135,7 @@ fn plausible_eocd(data: &[u8], at: usize) -> Option<bool> {
 }
 
 /// 读中央目录。
-fn read_central_directory(data: &[u8]) -> Result<Vec<Entry>, ArchiveError> {
+fn read_central_directory(data: &[u8], limits: &Limits) -> Result<Vec<Entry>, ArchiveError> {
     if data.len() < 22 {
         return Err(invalid("不是 zip 文件"));
     }
@@ -154,8 +171,11 @@ fn read_central_directory(data: &[u8]) -> Result<Vec<Entry>, ArchiveError> {
     if count == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
         return Err(invalid("不支持 ZIP64 格式"));
     }
-    if usize::from(count) > MAX_ENTRIES {
-        return Err(ArchiveError::TooLarge(format!("条目超过 {MAX_ENTRIES} 个")));
+    if usize::from(count) > limits.entries {
+        return Err(ArchiveError::TooLarge(format!(
+            "条目超过 {} 个",
+            limits.entries
+        )));
     }
     let start = cd_offset as usize;
     let end = start
@@ -276,13 +296,22 @@ fn data_range(data: &[u8], entry: &Entry) -> Result<std::ops::Range<usize>, Arch
 
 /// 把 zip 数据解到 `dest`（必须已存在且为空的目录）。失败时 `dest` 里可能留有部分文件，由调用方删除。
 pub(crate) fn extract_zip(data: &[u8], dest: &Path) -> Result<Extracted, ArchiveError> {
-    if data.len() as u64 > MAX_ARCHIVE_BYTES {
+    extract_zip_with(data, dest, &SKILL_LIMITS)
+}
+
+/// 按给定上限解压，其余规则同 [`extract_zip`]。
+pub(crate) fn extract_zip_with(
+    data: &[u8],
+    dest: &Path,
+    limits: &Limits,
+) -> Result<Extracted, ArchiveError> {
+    if data.len() as u64 > limits.archive {
         return Err(ArchiveError::TooLarge(format!(
             "压缩包超过 {} MiB",
-            MAX_ARCHIVE_BYTES / 1024 / 1024
+            limits.archive / 1024 / 1024
         )));
     }
-    let entries = read_central_directory(data)?;
+    let entries = read_central_directory(data, limits)?;
     // 先按中央目录检查名字、重名与大小，任何一条不合格都不写出任何文件
     let mut seen = std::collections::HashSet::new();
     let mut total = 0u64;
@@ -301,18 +330,18 @@ pub(crate) fn extract_zip(data: &[u8], dest: &Path) -> Result<Extracted, Archive
         if !entry.is_dir && entry.method != 0 && entry.method != 8 {
             return Err(invalid(&format!("不支持的压缩方式 {}", entry.method)));
         }
-        if entry.size > MAX_FILE_BYTES {
+        if entry.size > limits.file {
             return Err(ArchiveError::TooLarge(format!(
                 "{} 超过 {} MiB",
                 entry.name,
-                MAX_FILE_BYTES / 1024 / 1024
+                limits.file / 1024 / 1024
             )));
         }
         total = total.saturating_add(entry.size);
-        if total > MAX_TOTAL_BYTES {
+        if total > limits.total {
             return Err(ArchiveError::TooLarge(format!(
                 "解压后超过 {} MiB",
-                MAX_TOTAL_BYTES / 1024 / 1024
+                limits.total / 1024 / 1024
             )));
         }
         let key = parts.join("/").to_lowercase();
@@ -363,7 +392,7 @@ pub(crate) fn extract_zip(data: &[u8], dest: &Path) -> Result<Extracted, Archive
             out.write_all(&buf[..n])?;
         }
         written += copied;
-        if copied != entry.size || crc.sum() != entry.crc || written > MAX_TOTAL_BYTES {
+        if copied != entry.size || crc.sum() != entry.crc || written > limits.total {
             return Err(ArchiveError::Corrupt(entry.name.clone()));
         }
         files += 1;

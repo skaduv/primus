@@ -156,6 +156,7 @@ pub fn run() {
             let index_db = data_paths.app_dir().join("index.db");
             let window_state_file = data_paths.app_dir().join("window-state.json");
             let market_skills_dir = data_paths.market_skills_dir();
+            let market_dirs = market::MarketDirs::new(&data_paths);
             move |app| {
                 // 待装的更新（第 3.6 节）：插件（含单实例）已初始化，到这里已确认是主实例；在创建窗口、写入模型配置
                 // 与拉起 Core 之前处理。版本更高时校验后经 UAC 拉起安装器并立即退出（安装器结束后以普通权限重新打开）；
@@ -176,6 +177,14 @@ pub fn run() {
                 // 能力市场（ADR 0024）：<用户根>/skills 写进 Core 设置的 skills，市场装的技能新会话即可加载；失败只记日志
                 if let Err(e) = model_config.ensure_skills_dir(&market_skills_dir) {
                     eprintln!("[market] 未能把市场技能目录加入 Core 设置：{e}");
+                }
+                // 能力市场启动对账（文件层面）：恢复替换中断前的旧版本、清理残留的临时目录与暂存
+                let reconciled = market::reconcile(&market_dirs);
+                if reconciled.restored + reconciled.cleaned > 0 {
+                    eprintln!(
+                        "[market] 启动对账：恢复 {} 个中断替换前的版本，清理 {} 个临时目录",
+                        reconciled.restored, reconciled.cleaned
+                    );
                 }
                 if fetch_builtin_models {
                     // 内置渠道模型为空时后台获取，不阻塞启动；失败只记日志，下次启动重试
@@ -313,6 +322,8 @@ pub fn run() {
             commands::market_install,
             commands::market_uninstall,
             commands::market_installed_list,
+            commands::market_env_get,
+            commands::market_env_set,
             commands::mcp_config_read,
             commands::mcp_config_write,
             commands::mcp_list,

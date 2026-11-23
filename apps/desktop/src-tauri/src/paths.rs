@@ -279,6 +279,11 @@ impl DataPaths {
     pub(crate) fn market_skills_dir(&self) -> PathBuf {
         self.user_dir().join("skills")
     }
+    /// `users/<SID>/mcp`：能力市场安装的 MCP（ADR 0024 第 4.2 节的 `<用户根>/mcp`），由 market 按需创建；
+    /// 服务器条目写进 Core 用户目录的 `mcp.json`
+    pub(crate) fn market_mcp_dir(&self) -> PathBuf {
+        self.user_dir().join("mcp")
+    }
     /// `users/<SID>/app/market`：能力市场的缓存（索引、图标、README，ADR 0024 第 4.2 节）
     pub(crate) fn market_cache_dir(&self) -> PathBuf {
         self.app_dir().join("market")

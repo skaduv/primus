@@ -1,14 +1,22 @@
 //! market.rs 的单测（放在单独文件，主模块保持在约 700 行以内）。
 
+use super::install::{InstallRecord, Located, McpLaunch, PackageRef, read_record};
+use super::mcp::{orphans, servers_in_mcp_root};
 use super::*;
 use crate::skill_archive::tests::{ZipBuilder, temp};
 
 fn dirs(tag: &str) -> (PathBuf, MarketDirs) {
     let root = temp(&format!("market-{tag}"));
+    fs::create_dir_all(root.join("runtime")).unwrap();
+    fs::write(root.join("runtime/node.exe"), b"").unwrap();
     let d = MarketDirs {
         cache: root.join("app/market"),
         skills: root.join("skills"),
+        mcp: root.join("mcp"),
+        core: root.join("core"),
         tmp: root.join("tmp"),
+        node: root.join("runtime/node.exe"),
+        python: root.join("runtime/python/python.exe"),
     };
     (root, d)
 }
@@ -19,6 +27,27 @@ fn pkg_of(data: &[u8]) -> PackageRef {
         size: data.len() as u64,
         sha256: crate::updater::sha256_hex(data),
     }
+}
+
+fn located(data: &[u8]) -> Located {
+    Located {
+        pkg: pkg_of(data),
+        mcp: None,
+    }
+}
+
+fn install_skill(
+    d: &MarketDirs,
+    name: &str,
+    version: &str,
+    pkg: &PackageRef,
+    data: &[u8],
+) -> Result<InstalledEntry, MarketError> {
+    let loc = Located {
+        pkg: pkg.clone(),
+        mcp: None,
+    };
+    install(d, "skill", name, version, &loc, data)
 }
 
 fn skill_zip(body: &str) -> Vec<u8> {
@@ -66,12 +95,15 @@ fn finds_packages_in_the_index() {
             { "version": "2.0.0", "package": { "file": "../x.zip", "size": 10, "sha256": sha } } ] },
         { "name": "demo", "kind": "mcp", "versions": [] } ] });
     let raw = serde_json::to_vec(&index).unwrap();
-    let p = find_package(&raw, "skill", "demo", "1.0.0").unwrap();
-    assert_eq!((p.file.as_str(), p.size), ("skill-demo-1.0.0.zip", 10));
-    assert!(find_package(&raw, "skill", "demo", "2.0.0").is_err());
-    assert!(find_package(&raw, "skill", "demo", "3.0.0").is_err());
-    assert!(find_package(&raw, "mcp", "demo", "1.0.0").is_err());
-    assert!(find_package(b"<html>", "skill", "demo", "1.0.0").is_err());
+    let p = find_package(&raw, "skill", "demo", "1.0.0", "x64").unwrap();
+    assert_eq!(
+        (p.pkg.file.as_str(), p.pkg.size, p.mcp),
+        ("skill-demo-1.0.0.zip", 10, None)
+    );
+    assert!(find_package(&raw, "skill", "demo", "2.0.0", "x64").is_err());
+    assert!(find_package(&raw, "skill", "demo", "3.0.0", "x64").is_err());
+    assert!(find_package(&raw, "mcp", "demo", "1.0.0", "x64").is_err());
+    assert!(find_package(b"<html>", "skill", "demo", "1.0.0", "x64").is_err());
 }
 
 #[test]
@@ -129,7 +161,7 @@ fn installs_verifies_and_replaces_only_market_installs() {
     assert!(!target.exists());
     assert!(uninstall(&d, "skill", "demo").is_err());
     assert_eq!(
-        uninstall(&d, "mcp", "demo").unwrap_err().code(),
+        uninstall(&d, "plugin", "demo").unwrap_err().code(),
         Some("unsupported")
     );
     fs::remove_dir_all(root).unwrap();
@@ -195,4 +227,290 @@ fn adds_the_market_skills_dir_to_core_settings_once() {
     assert_eq!(crate::core_config::apply_skills_dir(&mut s, dir), Ok(false));
     s.insert("skills".into(), serde_json::json!("x"));
     assert!(crate::core_config::apply_skills_dir(&mut s, dir).is_err());
+}
+
+// ---------- MCP（M2） ----------
+
+fn mcp_zip(extra: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut z = ZipBuilder::new().file("server/index.mjs", b"console.log(1)");
+    for (name, body) in extra {
+        z = z.file(name, body);
+    }
+    z.finish()
+}
+
+fn mcp_located(data: &[u8]) -> Located {
+    Located {
+        pkg: PackageRef {
+            file: "mcp-demo-1.0.0-x64.zip".into(),
+            size: data.len() as u64,
+            sha256: crate::updater::sha256_hex(data),
+        },
+        mcp: Some(McpLaunch {
+            runtime: "node".into(),
+            entry: "server/index.mjs".into(),
+        }),
+    }
+}
+
+#[test]
+fn finds_mcp_packages_by_arch() {
+    let sha = "b".repeat(64);
+    let pkg = |arch: &str| serde_json::json!({ "file": format!("mcp-demo-1.0.0-{arch}.zip"), "size": 10, "sha256": sha });
+    let index = serde_json::json!({ "entries": [
+        { "name": "demo", "kind": "mcp", "versions": [
+            { "version": "1.0.0", "packages": { "x64": pkg("x64"), "arm64": pkg("arm64") },
+              "mcp": { "transport": "stdio", "runtime": "node", "entry": "server/index.mjs" } },
+            { "version": "0.9.0", "packages": { "x64": pkg("x64") },
+              "mcp": { "transport": "stdio", "runtime": "node", "entry": "../x.js" } },
+            { "version": "0.8.0", "packages": { "x64": pkg("x64") },
+              "mcp": { "transport": "http", "url": "https://x.example/mcp" } },
+            { "version": "0.7.0", "package": pkg("any"),
+              "mcp": { "transport": "stdio", "runtime": "python", "entry": "server.py" } } ] } ] });
+    let raw = serde_json::to_vec(&index).unwrap();
+    let arm = find_package(&raw, "mcp", "demo", "1.0.0", "arm64").unwrap();
+    assert_eq!(arm.pkg.file, "mcp-demo-1.0.0-arm64.zip");
+    assert_eq!(
+        arm.mcp,
+        Some(McpLaunch {
+            runtime: "node".into(),
+            entry: "server/index.mjs".into()
+        })
+    );
+    let err = find_package(&raw, "mcp", "demo", "1.0.0", "riscv64").unwrap_err();
+    assert_eq!(err.code(), Some("unsupported"));
+    assert!(
+        find_package(&raw, "mcp", "demo", "0.9.0", "x64").is_err(),
+        "入口越界"
+    );
+    assert_eq!(
+        find_package(&raw, "mcp", "demo", "0.8.0", "x64")
+            .unwrap_err()
+            .code(),
+        Some("unsupported"),
+        "远程 MCP 留给 M3"
+    );
+    let any = find_package(&raw, "mcp", "demo", "0.7.0", "arm64").unwrap();
+    assert_eq!(any.pkg.file, "mcp-demo-1.0.0-any.zip");
+    assert!(matches!(current_arch(), "x64" | "arm64") || !current_arch().is_empty());
+}
+
+#[test]
+fn installs_mcp_with_record_runtime_and_rollback() {
+    let (root, d) = dirs("mcp");
+    let zip = mcp_zip(&[("server/node_modules/dep/index.js", b"x")]);
+    let loc = mcp_located(&zip);
+    // 没有服务器模板的 MCP、缺入口文件的包都拒绝，什么也不留下
+    assert!(install(&d, "mcp", "demo", "1.0.0", &located(&zip), &zip).is_err());
+    let no_entry = ZipBuilder::new().file("other.js", b"x").finish();
+    let err = install(
+        &d,
+        "mcp",
+        "demo",
+        "1.0.0",
+        &mcp_located(&no_entry),
+        &no_entry,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("入口文件"), "{err}");
+    assert!(!d.mcp.join("demo").exists());
+
+    let entry = install(&d, "mcp", "demo", "1.0.0", &loc, &zip).unwrap();
+    let target = d.mcp.join("demo");
+    assert_eq!(entry.dir, target.to_string_lossy());
+    assert_eq!(
+        entry.command.as_deref(),
+        Some(d.node.to_string_lossy().as_ref())
+    );
+    assert!(!entry.broken && !entry.missing);
+    let record = read_record(&target).unwrap();
+    assert_eq!(
+        (
+            record.runtime.as_deref(),
+            record.entry.as_deref(),
+            record.server.as_deref()
+        ),
+        (Some("node"), Some("server/index.mjs"), Some("demo"))
+    );
+    assert!(target.join("server/node_modules/dep/index.js").is_file());
+
+    // 篡改的更新包：校验失败，旧版本原样保留
+    let zip2 = mcp_zip(&[("server/extra.js", b"2")]);
+    let mut bad = zip2.clone();
+    let at = bad.len() - 40;
+    bad[at] ^= 1;
+    let err = install(&d, "mcp", "demo", "1.1.0", &mcp_located(&zip2), &bad).unwrap_err();
+    assert_eq!(err.code(), Some("integrity"));
+    assert_eq!(read_record(&target).unwrap().version, "1.0.0");
+    // 正常更新：新版本就位，没有残留
+    install(&d, "mcp", "demo", "1.1.0", &mcp_located(&zip2), &zip2).unwrap();
+    assert!(target.join("server/extra.js").is_file());
+    assert!(!target.join("server/node_modules").exists());
+    assert_eq!(fs::read_dir(&d.mcp).unwrap().count(), 1);
+
+    // 运行时不见了：标为已损坏，不给 command
+    fs::remove_file(&d.node).unwrap();
+    let list = installed(&d);
+    assert_eq!(list.len(), 1);
+    assert!(list[0].broken && list[0].command.is_none());
+    // 入口被删：同样已损坏
+    fs::write(&d.node, b"").unwrap();
+    fs::remove_file(target.join("server/index.mjs")).unwrap();
+    assert!(installed(&d)[0].broken);
+
+    // 卸载：目录与 env.json 里的值一起删掉；再卸载一次（目录已不在）照样清 env、视为成功
+    let values = std::collections::BTreeMap::from([("DEMO_KEY".to_owned(), "k".to_owned())]);
+    env_set(&d, "demo", &values).unwrap();
+    uninstall(&d, "mcp", "demo").unwrap();
+    assert!(!target.exists());
+    assert!(env_get(&d, "demo").unwrap().is_empty());
+    assert_eq!(fs::read_dir(&d.mcp).unwrap().count(), 0, "没有临时目录残留");
+    env_set(&d, "demo", &values).unwrap();
+    uninstall(&d, "mcp", "demo").unwrap();
+    assert!(env_get(&d, "demo").unwrap().is_empty());
+    // 用户自己的目录不覆盖、不卸载
+    fs::create_dir_all(d.mcp.join("mine")).unwrap();
+    assert_eq!(
+        install(&d, "mcp", "mine", "1.0.0", &loc, &zip)
+            .unwrap_err()
+            .code(),
+        Some("exists")
+    );
+    assert!(uninstall(&d, "mcp", "mine").is_err());
+    assert!(d.mcp.join("mine").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rejects_zip_slip_in_mcp_packages() {
+    let (root, d) = dirs("mcp-slip");
+    for evil in [
+        mcp_zip(&[("../../evil.js", b"x")]),
+        mcp_zip(&[("server/../../evil.js", b"x")]),
+        mcp_zip(&[("C:/evil.js", b"x")]),
+    ] {
+        let err = install(&d, "mcp", "demo", "1.0.0", &mcp_located(&evil), &evil).unwrap_err();
+        assert!(
+            matches!(err, MarketError::Archive(ArchiveError::UnsafeName(_))),
+            "{err}"
+        );
+    }
+    assert!(!d.mcp.join("demo").exists());
+    assert!(!root.join("evil.js").exists() && !d.mcp.join("evil.js").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn env_json_read_write() {
+    let (root, d) = dirs("env");
+    assert!(env_get(&d, "demo").unwrap().is_empty());
+    let mut values = std::collections::BTreeMap::new();
+    values.insert("AMAP_KEY".to_owned(), "明文 value =1".to_owned());
+    values.insert("REGION".to_owned(), String::new());
+    env_set(&d, "demo", &values).unwrap();
+    env_set(&d, "other", &values).unwrap();
+    assert_eq!(env_get(&d, "demo").unwrap(), values);
+    let text = fs::read_to_string(d.cache.join("env.json")).unwrap();
+    assert!(text.contains("明文 value =1"), "明文保存");
+    // 整体替换；空表删除记录，其他条目不受影响
+    values.remove("REGION");
+    env_set(&d, "demo", &values).unwrap();
+    assert_eq!(env_get(&d, "demo").unwrap().len(), 1);
+    env_set(&d, "demo", &Default::default()).unwrap();
+    assert!(env_get(&d, "demo").unwrap().is_empty());
+    assert_eq!(env_get(&d, "other").unwrap().len(), 2);
+    // 非法的名字与值
+    for bad in ["1X", "A B", "", "A=B"] {
+        let v = std::collections::BTreeMap::from([(bad.to_owned(), "v".to_owned())]);
+        assert!(env_set(&d, "demo", &v).is_err(), "{bad:?}");
+    }
+    let nul = std::collections::BTreeMap::from([("K".to_owned(), "a\0b".to_owned())]);
+    assert!(env_set(&d, "demo", &nul).is_err());
+    assert!(env_get(&d, "../x").is_err());
+    // 损坏的文件：报错而不是覆盖
+    fs::write(d.cache.join("env.json"), "not json").unwrap();
+    assert!(env_get(&d, "other").is_err());
+    assert!(env_set(&d, "demo", &values).is_err());
+    assert_eq!(
+        fs::read_to_string(d.cache.join("env.json")).unwrap(),
+        "not json"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reconcile_restores_interrupted_replacement_and_cleans_leftovers() {
+    let (root, d) = dirs("reconcile");
+    let zip = mcp_zip(&[]);
+    install(&d, "mcp", "demo", "1.0.0", &mcp_located(&zip), &zip).unwrap();
+    // 模拟替换中断：旧版本已改名、新版本没就位
+    fs::rename(d.mcp.join("demo"), d.mcp.join(".demo.replaced-123")).unwrap();
+    // 替换后没删掉的旧版本、卸载中断的目录、暂存
+    install(&d, "mcp", "keep", "1.0.0", &mcp_located(&zip), &zip).unwrap();
+    fs::create_dir_all(d.mcp.join(".keep.replaced-9")).unwrap();
+    fs::create_dir_all(d.skills.join(".gone.removed-1/x")).unwrap();
+    fs::create_dir_all(d.tmp.join("market-stage/1-a-0/root")).unwrap();
+    // 不是我们的命名：不碰
+    fs::create_dir_all(d.mcp.join(".git")).unwrap();
+    let done = reconcile(&d);
+    assert_eq!(done.restored, 1);
+    assert_eq!(done.cleaned, 3);
+    assert!(read_record(&d.mcp.join("demo")).is_some());
+    assert!(read_record(&d.mcp.join("keep")).is_some());
+    assert!(!d.mcp.join(".keep.replaced-9").exists());
+    assert!(!d.skills.join(".gone.removed-1").exists());
+    assert!(d.mcp.join(".git").exists());
+    assert_eq!(fs::read_dir(d.tmp.join("market-stage")).unwrap().count(), 0);
+    assert_eq!(reconcile(&d), super::mcp::Reconciled::default());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn lists_mcp_json_servers_whose_install_dir_is_gone() {
+    let (root, d) = dirs("orphans");
+    let zip = mcp_zip(&[]);
+    install(&d, "mcp", "demo", "1.0.0", &mcp_located(&zip), &zip).unwrap();
+    let arg = |name: &str| {
+        let mut p = d.mcp.join(name);
+        p.push("server");
+        p.push("index.mjs");
+        p.to_string_lossy().into_owned()
+    };
+    let text = serde_json::json!({ "mcpServers": {
+        "demo": { "command": "node", "args": [arg("demo")] },
+        "Gone": { "command": "node", "args": [arg("Gone")] },
+        "mine": { "command": "npx", "args": ["-y", "pkg"] },
+        "http": { "url": "https://x.example/mcp" },
+        "root": { "command": "node", "args": [d.mcp.to_string_lossy()] } } })
+    .to_string();
+    let found = servers_in_mcp_root(&text, &d.mcp);
+    assert_eq!(
+        found,
+        vec![
+            ("Gone".to_owned(), "Gone".to_owned()),
+            ("demo".to_owned(), "demo".to_owned())
+        ]
+    );
+    assert!(servers_in_mcp_root("{", &d.mcp).is_empty());
+    fs::create_dir_all(&d.core).unwrap();
+    fs::write(d.core.join("mcp.json"), &text).unwrap();
+    let lost = orphans(&d);
+    assert_eq!(lost.len(), 1);
+    assert_eq!(lost[0].record.name, "Gone");
+    assert_eq!(lost[0].record.server.as_deref(), Some("Gone"));
+    assert!(lost[0].missing && lost[0].broken);
+    let all = installed(&d);
+    assert_eq!(
+        all.iter()
+            .map(|e| (e.record.name.as_str(), e.missing))
+            .collect::<Vec<_>>(),
+        vec![("Gone", true), ("demo", false)]
+    );
+    let json = serde_json::to_value(&all[1]).unwrap();
+    assert!(json.get("missing").is_none() && json["server"] == "demo");
+    let _: InstallRecord = serde_json::from_value(serde_json::json!({
+        "kind": "skill", "name": "a", "version": "1.0.0", "sha256": "", "installedAt": 1, "source": "official"
+    }))
+    .unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
