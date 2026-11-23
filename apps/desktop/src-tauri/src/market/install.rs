@@ -333,7 +333,7 @@ fn place(
         }
         return Err(e.into());
     }
-    if exists && let Err(e) = fs::remove_dir_all(&old) {
+    if exists && let Err(e) = remove_record_last(&old) {
         eprintln!("[market] 删除旧版本失败（{}）：{e}", old.display());
     }
     Ok(entry_for(dirs, target, record))
@@ -379,8 +379,35 @@ pub(super) fn entry_for(dirs: &MarketDirs, dir: PathBuf, record: InstallRecord) 
     }
 }
 
+/// 删除市场目录，`install.json` 最后删：删到一半中断（文件被占用、进程退出）时，留下的残余仍带着安装记录，
+/// 启动对账能认出它是市场的目录并继续清理（没有记录的目录对账一律不碰）。
+pub(super) fn remove_record_last(dir: &Path) -> io::Result<()> {
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        if item.file_name() == INSTALL_FILE {
+            continue;
+        }
+        let path = item.path();
+        if item.file_type()?.is_dir() && !crate::skills::is_link(&path) {
+            fs::remove_dir_all(&path)?;
+        } else if fs::remove_file(&path).is_err() {
+            // Windows 上指向目录的链接（junction / 目录符号链接）要用 remove_dir 删，不跟随
+            fs::remove_dir(&path)?;
+        }
+    }
+    match fs::remove_file(dir.join(INSTALL_FILE)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    fs::remove_dir(dir)
+}
+
 /// 卸载：只删市场安装的目录（有匹配的 `install.json`，且不是链接）。MCP 同时删掉 `env.json` 里它的值；
 /// 它在 `mcp.json` 里的条目由前端先删（目录已被手动删掉、只剩 `mcp.json` 条目时这里照常删 `env.json`）。
+///
+/// 顺序：先把目录整体改名为 `.<名>.removed-<时间>`（改名失败说明文件正被使用，安装与保存的值都原样保留），
+/// 再清 `env.json`，最后删目录（`install.json` 最后删）。任何一步之后中断，改名后的目录都带着安装记录，
+/// 启动对账据此补清 `env.json` 并删掉目录。
 pub(crate) fn uninstall(dirs: &MarketDirs, kind: &str, name: &str) -> Result<(), MarketError> {
     check_kind(kind, name)?;
     let target = kind_dir(dirs, kind).join(name);
@@ -402,14 +429,15 @@ pub(crate) fn uninstall(dirs: &MarketDirs, kind: &str, name: &str) -> Result<(),
     // 先整体改名再删：删到一半被占用时不会留下半个目录（改名失败说明文件正被使用，什么也没动）
     let trash = kind_dir(dirs, kind).join(format!(".{name}{REMOVED_MARK}{}", now_secs()));
     fs::rename(&target, &trash).map_err(busy)?;
-    if let Err(e) = fs::remove_dir_all(&trash) {
+    if kind == "mcp" {
+        // 失败时改名后的目录（带安装记录）留着，启动对账会再清一次
+        mcp::env_set(dirs, name, &Default::default())?;
+    }
+    if let Err(e) = remove_record_last(&trash) {
         eprintln!(
             "[market] 删除 {} 未完成，下次启动时清理：{e}",
             trash.display()
         );
-    }
-    if kind == "mcp" {
-        mcp::env_set(dirs, name, &Default::default())?;
     }
     Ok(())
 }

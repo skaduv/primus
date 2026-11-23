@@ -2,7 +2,8 @@
 //!
 //! - `env.json`（`<用户根>/app/market/env.json`）：用户在环境变量表单里填写的值，按条目名分组，**明文**保存
 //!   （用户决定，AGENTS.md 第 2.5 节的例外）；升级、修复、重装时由前端读出回填。只校验形状与大小，不理解含义。
-//! - 启动对账（文件层面）：恢复或清理上次替换 / 卸载中断留下的 `.` 开头临时目录、清空暂存目录；
+//! - 启动对账（文件层面）：恢复或清理上次替换 / 卸载中断留下的 `.` 开头临时目录（只动带匹配 `install.json` 的，
+//!   同名的用户目录不碰）、卸载中断时补清 `env.json` 里的值、清空暂存目录；
 //!   `mcp.json` 里指向 `<用户根>/mcp/<名>` 却已没有目录的服务器在已安装列表里标为 `missing`（已损坏），
 //!   由界面提供“移除”。`mcp.json` 的内容只读不写：改写条目（运行时路径变化、修复）由前端用 `mcp-config.ts`
 //!   完成，保留原文的键顺序与格式。
@@ -10,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use super::install::{InstallRecord, InstalledEntry, kind_dir, read_record};
+use super::install::{InstallRecord, InstalledEntry, kind_dir, read_record, remove_record_last};
 use super::*;
 
 /// `env.json` 的文件名（在市场缓存目录下）。
@@ -97,6 +98,14 @@ pub(crate) fn env_set(
     }
     let mut text = serde_json::to_vec_pretty(&all).map_err(io::Error::other)?;
     text.push(b'\n');
+    // 转义后的 JSON 可能比各个值的长度之和大得多（控制字符写成 \uXXXX）：超过读取上限的文件下次就读不出来了，
+    // 其他条目也无法回填或清除，所以超限时不写、保留原文件
+    if text.len() as u64 > ENV_MAX_FILE {
+        return Err(invalid(format!(
+            "保存后 env.json 会超过 {} MiB 上限，未保存；请减少或缩短填写的值",
+            ENV_MAX_FILE / 1024 / 1024
+        )));
+    }
     write_atomic(&env_path(dirs), &text)?;
     Ok(())
 }
@@ -125,6 +134,10 @@ fn leftover(file_name: &str) -> Option<(&str, bool)> {
 }
 
 /// 启动对账（文件层面，薄壳启动时调用一次）：恢复替换中断前的旧版本、删除残留的临时目录与暂存。
+///
+/// 只处理带匹配 `install.json`（类别与名字都对）的临时目录：真实的替换与卸载残留都带着它（删除时它最后删），
+/// 恰好同名的用户目录原样保留。MCP 卸载中断（目录已改名、`env.json` 里的值还没清）时，若当前没有同名的市场安装，
+/// 先幂等地清掉它保存的值，成功后才删目录：清不掉就留着目录，下次启动再试。
 pub(crate) fn reconcile(dirs: &MarketDirs) -> Reconciled {
     let mut done = Reconciled::default();
     for kind in ["skill", "mcp"] {
@@ -141,16 +154,31 @@ pub(crate) fn reconcile(dirs: &MarketDirs) -> Reconciled {
             if crate::skills::is_link(&path) || !path.is_dir() {
                 continue;
             }
+            let owned = |dir: &Path| {
+                !crate::skills::is_link(dir)
+                    && read_record(dir).is_some_and(|r| r.kind == kind && r.name == name)
+            };
+            if !owned(&path) {
+                continue;
+            }
             let target = parent.join(name);
-            let ours = read_record(&path).is_some_and(|r| r.kind == kind && r.name == name);
-            if replaced && ours && fs::symlink_metadata(&target).is_err() {
+            if replaced && fs::symlink_metadata(&target).is_err() {
                 match fs::rename(&path, &target) {
                     Ok(()) => done.restored += 1,
                     Err(e) => eprintln!("[market] 恢复 {} 失败：{e}", path.display()),
                 }
                 continue;
             }
-            match fs::remove_dir_all(&path) {
+            // 卸载中断：卸载后又重新安装了同名条目时，env.json 里的是新安装的值，不清
+            if !replaced
+                && kind == "mcp"
+                && !owned(&target)
+                && let Err(e) = env_set(dirs, name, &BTreeMap::new())
+            {
+                eprintln!("[market] 清除 {name} 保存的环境变量失败，下次启动重试：{e}");
+                continue;
+            }
+            match remove_record_last(&path) {
                 Ok(()) => done.cleaned += 1,
                 Err(e) => eprintln!("[market] 清理 {} 失败：{e}", path.display()),
             }

@@ -438,6 +438,48 @@ fn env_json_read_write() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// 在 `dir` 里写一份安装记录（模拟替换 / 卸载留下的、带记录的临时目录）。
+fn write_record(dir: &Path, kind: &str, name: &str) {
+    fs::create_dir_all(dir).unwrap();
+    let record = InstallRecord {
+        kind: kind.into(),
+        name: name.into(),
+        version: "1.0.0".into(),
+        sha256: String::new(),
+        installed_at: 0,
+        source: "official".into(),
+        runtime: None,
+        entry: None,
+        server: None,
+    };
+    fs::write(dir.join(INSTALL_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
+#[test]
+fn env_json_rejects_a_file_over_the_size_limit_and_keeps_the_old_one() {
+    let (root, d) = dirs("env-size");
+    let small = std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]);
+    env_set(&d, "keep", &small).unwrap();
+    let before = fs::read(d.cache.join("env.json")).unwrap();
+    // 每个值 32 KiB 的 U+0001：单个值合法，转义成 \u0001 后整个文件超过 4 MiB
+    let big: std::collections::BTreeMap<_, _> = (0..22)
+        .map(|i| (format!("K{i}"), "\u{1}".repeat(32 * 1024)))
+        .collect();
+    let err = env_set(&d, "big", &big).unwrap_err();
+    assert!(err.to_string().contains("4 MiB"), "{err}");
+    assert_eq!(fs::read(d.cache.join("env.json")).unwrap(), before);
+    assert!(env_get(&d, "big").unwrap().is_empty());
+    assert_eq!(env_get(&d, "keep").unwrap(), small);
+    // 不超限的写入与删除照常
+    let fits: std::collections::BTreeMap<_, _> = (0..4)
+        .map(|i| (format!("K{i}"), "\u{1}".repeat(32 * 1024)))
+        .collect();
+    env_set(&d, "big", &fits).unwrap();
+    env_set(&d, "big", &Default::default()).unwrap();
+    assert!(env_get(&d, "big").unwrap().is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn reconcile_restores_interrupted_replacement_and_cleans_leftovers() {
     let (root, d) = dirs("reconcile");
@@ -445,23 +487,104 @@ fn reconcile_restores_interrupted_replacement_and_cleans_leftovers() {
     install(&d, "mcp", "demo", "1.0.0", &mcp_located(&zip), &zip).unwrap();
     // 模拟替换中断：旧版本已改名、新版本没就位
     fs::rename(d.mcp.join("demo"), d.mcp.join(".demo.replaced-123")).unwrap();
-    // 替换后没删掉的旧版本、卸载中断的目录、暂存
+    // 替换后没删掉的旧版本、卸载中断（删到一半，只剩记录）的目录、暂存
     install(&d, "mcp", "keep", "1.0.0", &mcp_located(&zip), &zip).unwrap();
-    fs::create_dir_all(d.mcp.join(".keep.replaced-9")).unwrap();
+    write_record(&d.mcp.join(".keep.replaced-9"), "mcp", "keep");
+    write_record(&d.skills.join(".gone.removed-1"), "skill", "gone");
     fs::create_dir_all(d.skills.join(".gone.removed-1/x")).unwrap();
+    write_record(&d.skills.join(".half.removed-2"), "skill", "half");
     fs::create_dir_all(d.tmp.join("market-stage/1-a-0/root")).unwrap();
-    // 不是我们的命名：不碰
+    // 不是我们的命名、或同名却没有匹配的安装记录（用户自己的目录）：不碰
     fs::create_dir_all(d.mcp.join(".git")).unwrap();
+    fs::create_dir_all(d.mcp.join(".notes.removed-archive/old")).unwrap();
+    fs::create_dir_all(d.skills.join(".notes.replaced-1")).unwrap();
+    write_record(&d.mcp.join(".other.removed-3"), "mcp", "different");
+    write_record(&d.skills.join(".kind.removed-4"), "mcp", "kind");
     let done = reconcile(&d);
     assert_eq!(done.restored, 1);
-    assert_eq!(done.cleaned, 3);
+    assert_eq!(done.cleaned, 4);
     assert!(read_record(&d.mcp.join("demo")).is_some());
     assert!(read_record(&d.mcp.join("keep")).is_some());
     assert!(!d.mcp.join(".keep.replaced-9").exists());
     assert!(!d.skills.join(".gone.removed-1").exists());
+    assert!(!d.skills.join(".half.removed-2").exists());
     assert!(d.mcp.join(".git").exists());
+    assert!(d.mcp.join(".notes.removed-archive/old").exists());
+    assert!(d.skills.join(".notes.replaced-1").exists());
+    assert!(
+        !d.skills.join("notes").exists(),
+        "没有记录的目录不当作旧版本恢复"
+    );
+    assert!(d.mcp.join(".other.removed-3").exists());
+    assert!(d.skills.join(".kind.removed-4").exists());
     assert_eq!(fs::read_dir(d.tmp.join("market-stage")).unwrap().count(), 0);
     assert_eq!(reconcile(&d), super::mcp::Reconciled::default());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reconcile_finishes_an_interrupted_mcp_uninstall() {
+    let (root, d) = dirs("reconcile-uninstall");
+    let zip = mcp_zip(&[]);
+    let values = std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]);
+    for name in ["demo", "again", "other"] {
+        install(&d, "mcp", name, "1.0.0", &mcp_located(&zip), &zip).unwrap();
+        env_set(&d, name, &values).unwrap();
+    }
+    // 卸载改名之后、清 env.json 之前中断
+    fs::rename(d.mcp.join("demo"), d.mcp.join(".demo.removed-5")).unwrap();
+    // 卸载中断后又重新安装了同名条目：env.json 里是新安装的值，不清
+    write_record(&d.mcp.join(".again.removed-3"), "mcp", "again");
+    let done = reconcile(&d);
+    assert_eq!(done.cleaned, 2);
+    assert!(env_get(&d, "demo").unwrap().is_empty());
+    assert!(!d.mcp.join(".demo.removed-5").exists());
+    assert_eq!(env_get(&d, "again").unwrap(), values);
+    assert!(read_record(&d.mcp.join("again")).is_some());
+    assert_eq!(env_get(&d, "other").unwrap(), values);
+
+    // 清 env.json 失败时卸载报错，改名后的目录（带记录）留着；对账在能写入后补清，再删目录
+    fs::write(d.cache.join("env.json"), "not json").unwrap();
+    assert!(uninstall(&d, "mcp", "other").is_err());
+    assert!(!d.mcp.join("other").exists());
+    assert_eq!(reconcile(&d).cleaned, 0, "清不掉值时不删目录，下次启动再试");
+    let leftover = fs::read_dir(&d.mcp)
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".other.removed-")
+        })
+        .expect("改名后的目录还在")
+        .path();
+    let restored = std::collections::BTreeMap::from([("other".to_owned(), values.clone())]);
+    fs::write(
+        d.cache.join("env.json"),
+        serde_json::to_vec(&restored).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reconcile(&d).cleaned, 1);
+    assert!(!leftover.exists());
+    assert!(env_get(&d, "other").unwrap().is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_keeps_install_and_env_when_the_rename_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, d) = dirs("uninstall-busy");
+    let zip = mcp_zip(&[]);
+    install(&d, "mcp", "demo", "1.0.0", &mcp_located(&zip), &zip).unwrap();
+    let values = std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]);
+    env_set(&d, "demo", &values).unwrap();
+    fs::set_permissions(&d.mcp, fs::Permissions::from_mode(0o555)).unwrap();
+    let result = uninstall(&d, "mcp", "demo");
+    fs::set_permissions(&d.mcp, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(result.is_err());
+    assert!(read_record(&d.mcp.join("demo")).is_some());
+    assert_eq!(env_get(&d, "demo").unwrap(), values);
     fs::remove_dir_all(root).unwrap();
 }
 
