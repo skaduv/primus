@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -43,7 +51,13 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
     const [[py, pyArgs]] = prepareCommands("python", { runtimeDir: "R", hasDeps: true });
     expect(py).toBe(join("R", "python", "python.exe"));
     expect(pyArgs).toEqual(
-      expect.arrayContaining(["--target", "site-packages", "--no-compile", "--only-binary=:all:"]),
+      expect.arrayContaining([
+        "--target",
+        "site-packages",
+        "--no-compile",
+        "--only-binary=:all:",
+        "--no-deps",
+      ]),
     );
     expect(runtimeExe("R", "node")).toBe(join("R", "node.exe"));
   });
@@ -277,6 +291,61 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
     await expect(
       smokeStdio({ command: process.execPath, args: ["-e", "setTimeout(() => {}, 5000)"] }, 300),
     ).rejects.toThrow("秒内");
+    // 握手没有真正完成：initialize 返回空结果、或没有声明 tools
+    const reply = (result: unknown) =>
+      `process.stdin.once("data", () => { console.log(JSON.stringify({ jsonrpc: "2.0", id: 1, result: ${JSON.stringify(
+        result,
+      )} })); setTimeout(() => {}, 5000); });`;
+    await expect(
+      smokeStdio({ command: process.execPath, args: ["-e", reply({})] }, 5000),
+    ).rejects.toThrow("protocolVersion");
+    await expect(
+      smokeStdio(
+        {
+          command: process.execPath,
+          args: ["-e", reply({ protocolVersion: "2025-06-18", capabilities: {} })],
+        },
+        5000,
+      ),
+    ).rejects.toThrow("tools");
+  });
+
+  it("Core 命令行非零退出时，即使 stdout 已列出 connected 也判失败", async () => {
+    const out = join(temp(), "prebuilt");
+    prepare({ root: repoRoot, arch: "x64", runtimeDir: "R", out, run: () => {} });
+    const runtimeDir = temp();
+    symlinkSync(process.execPath, join(runtimeDir, "node.exe"));
+    const core = temp();
+    const list = JSON.stringify({
+      servers: ["datetime", "amap-weather"].map((name) => ({
+        name,
+        state: "connected",
+        tools: ["t"],
+      })),
+      errors: [],
+    });
+    write(core, { "cli.js": `console.log(${JSON.stringify(list)}); process.exit(2);\n` });
+    const results = await smoke({
+      root: repoRoot,
+      arch: "x64",
+      runtimeDir,
+      prebuilt: out,
+      core,
+      command: () => process.execPath,
+    });
+    expect(results.find((r: { name: string }) => r.name === "datetime")?.error).toContain(
+      "以 2 退出",
+    );
+    write(core, { "cli.js": `console.log(${JSON.stringify(list)});\n` });
+    const ok = await smoke({
+      root: repoRoot,
+      arch: "x64",
+      runtimeDir,
+      prebuilt: out,
+      core,
+      command: () => process.execPath,
+    });
+    expect(ok.every((r: { error?: string }) => !r.error)).toBe(true);
   });
 
   it("Core mcp list --json 的判定", () => {

@@ -40,8 +40,14 @@ fn read_env_file(dirs: &MarketDirs) -> Result<EnvFile, MarketError> {
         Ok(m) if m.len() > ENV_MAX_FILE => return Err(invalid("env.json 过大")),
         Ok(_) => {}
     }
-    serde_json::from_slice(&fs::read(&file)?)
-        .map_err(|e| invalid(format!("env.json 内容无效（{e}），请检查或删除该文件")))
+    // 错误里只给位置：serde_json 的说明可能带出文件里的值（如“invalid type: string \"…\"”），而这些值不得进日志
+    serde_json::from_slice(&fs::read(&file)?).map_err(|e| {
+        invalid(format!(
+            "env.json 内容无效（第 {} 行第 {} 列），请检查或删除该文件",
+            e.line(),
+            e.column()
+        ))
+    })
 }
 
 /// 环境变量名：字母或 `_` 开头，字母、数字、`_`、`-`（与索引的声明规则一致）。
@@ -119,15 +125,30 @@ pub(crate) struct Reconciled {
     pub(crate) cleaned: usize,
 }
 
-/// `.<名>.replaced-<编号>` / `.<名>.removed-<时间>` → (名字, 是否是替换留下的旧版本)。
-fn leftover(file_name: &str) -> Option<(&str, bool)> {
+/// 临时目录的种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Leftover {
+    /// 替换中断前的旧版本：目标不在时恢复
+    Replaced,
+    /// 卸载中断：补清 `env.json` 后删除
+    Removed,
+    /// 已被新版本取代、没删完的旧版本：直接删除
+    Discarded,
+}
+
+/// `.<名>.replaced-<编号>` / `.<名>.removed-<时间>` / `.<名>.discarded-<编号>` → (名字, 种类)。
+fn leftover(file_name: &str) -> Option<(&str, Leftover)> {
     let rest = file_name.strip_prefix('.')?;
-    for (mark, replaced) in [(REPLACED_MARK, true), (REMOVED_MARK, false)] {
+    for (mark, kind) in [
+        (REPLACED_MARK, Leftover::Replaced),
+        (REMOVED_MARK, Leftover::Removed),
+        (DISCARDED_MARK, Leftover::Discarded),
+    ] {
         if let Some((name, id)) = rest.split_once(mark)
             && valid_name(name)
             && !id.is_empty()
         {
-            return Some((name, replaced));
+            return Some((name, kind));
         }
     }
     None
@@ -136,8 +157,9 @@ fn leftover(file_name: &str) -> Option<(&str, bool)> {
 /// 启动对账（文件层面，薄壳启动时调用一次）：恢复替换中断前的旧版本、删除残留的临时目录与暂存。
 ///
 /// 只处理带匹配 `install.json`（类别与名字都对）的临时目录：真实的替换与卸载残留都带着它（删除时它最后删），
-/// 恰好同名的用户目录原样保留。MCP 卸载中断（目录已改名、`env.json` 里的值还没清）时，若当前没有同名的市场安装，
-/// 先幂等地清掉它保存的值，成功后才删目录：清不掉就留着目录，下次启动再试。
+/// 恰好同名的用户目录原样保留。先恢复中断的替换，再处理卸载残留：MCP 卸载中断（目录已改名、`env.json` 里的值
+/// 还没清）时，若当前没有同名的市场安装、也没有待恢复的旧版本，先幂等地清掉它保存的值，成功后才删目录；
+/// 清不掉就留着目录，下次启动再试。
 pub(crate) fn reconcile(dirs: &MarketDirs) -> Reconciled {
     let mut done = Reconciled::default();
     for kind in ["skill", "mcp"] {
@@ -145,40 +167,47 @@ pub(crate) fn reconcile(dirs: &MarketDirs) -> Reconciled {
         let Ok(read) = fs::read_dir(parent) else {
             continue;
         };
-        for item in read.flatten() {
-            let file_name = item.file_name().to_string_lossy().into_owned();
-            let Some((name, replaced)) = leftover(&file_name) else {
-                continue;
-            };
-            let path = item.path();
-            if crate::skills::is_link(&path) || !path.is_dir() {
-                continue;
-            }
-            let owned = |dir: &Path| {
-                !crate::skills::is_link(dir)
-                    && read_record(dir).is_some_and(|r| r.kind == kind && r.name == name)
-            };
-            if !owned(&path) {
-                continue;
-            }
+        let owned = |dir: &Path, name: &str| {
+            !crate::skills::is_link(dir)
+                && read_record(dir).is_some_and(|r| r.kind == kind && r.name == name)
+        };
+        let mut items: Vec<(Leftover, String, PathBuf)> = read
+            .flatten()
+            .filter_map(|item| {
+                let file_name = item.file_name().to_string_lossy().into_owned();
+                let (name, which) = leftover(&file_name)?;
+                let path = item.path();
+                (path.is_dir() && owned(&path, name)).then(|| (which, name.to_owned(), path))
+            })
+            .collect();
+        // 替换的恢复在前：卸载残留是否清值要看恢复之后正式目录在不在
+        items.sort();
+        for (which, name, path) in &items {
             let target = parent.join(name);
-            if replaced && fs::symlink_metadata(&target).is_err() {
-                match fs::rename(&path, &target) {
-                    Ok(()) => done.restored += 1,
-                    Err(e) => eprintln!("[market] 恢复 {} 失败：{e}", path.display()),
+            match which {
+                Leftover::Replaced if fs::symlink_metadata(&target).is_err() => {
+                    match fs::rename(path, &target) {
+                        Ok(()) => done.restored += 1,
+                        Err(e) => eprintln!("[market] 恢复 {} 失败：{e}", path.display()),
+                    }
+                    continue;
                 }
-                continue;
+                Leftover::Removed if kind == "mcp" => {
+                    // 卸载后又重新安装了同名条目（或还有没恢复成功的旧版本）时，env.json 里是它的值，不清
+                    let pending = items
+                        .iter()
+                        .any(|(w, n, p)| *w == Leftover::Replaced && n == name && p.is_dir());
+                    if !owned(&target, name)
+                        && !pending
+                        && let Err(e) = env_set(dirs, name, &BTreeMap::new())
+                    {
+                        eprintln!("[market] 清除 {name} 保存的环境变量失败，下次启动重试：{e}");
+                        continue;
+                    }
+                }
+                _ => {}
             }
-            // 卸载中断：卸载后又重新安装了同名条目时，env.json 里的是新安装的值，不清
-            if !replaced
-                && kind == "mcp"
-                && !owned(&target)
-                && let Err(e) = env_set(dirs, name, &BTreeMap::new())
-            {
-                eprintln!("[market] 清除 {name} 保存的环境变量失败，下次启动重试：{e}");
-                continue;
-            }
-            match remove_record_last(&path) {
+            match remove_record_last(path) {
                 Ok(()) => done.cleaned += 1,
                 Err(e) => eprintln!("[market] 清理 {} 失败：{e}", path.display()),
             }

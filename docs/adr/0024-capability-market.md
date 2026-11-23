@@ -315,8 +315,16 @@ primus/                      （skaduv/primus，私有）
 - **沿用的已发布安装包也要冒烟**：源码没变时发布沿用已发布的包（见上），它们不会在本次重新打包。`smoke --published
   <Release 下载地址>` 读已发布的 `index.json`，对发布时会沿用的包（同名同版本、`sourceSha256` 相同、有本架构的包）下载、
   核对大小与 SHA-256、解压后做与新包相同的 stdio 握手、工具枚举与 Core `mcp list` 冒烟；任何一个失败，`mcp` 作业失败，
-  `publish` 不运行。已发布的索引不存在（404，首次发布）时没有可沿用的包。
-- **Python 依赖**：内置 `python.exe -m pip install --target site-packages --no-compile --only-binary=:all:`；运行时靠在
+  `publish` 不运行。已发布的索引不存在（404，首次发布）时没有可沿用的包。只冒烟本次会沿用的当前版本：索引里保留的
+  更早版本是已发布、不会改变的历史包，不随每次发布重新冒烟（否则运行时升级会让旧版本挡住新版本的发布）。
+- **同版本的启动模板变了须升版本**：沿用已发布安装包时还比较 MCP 的安装契约（运行时、入口、参数、暴露方式、环境变量名与
+  `required` / `secret`），变了就失败；只改展示文案（`label`、`description`、`helpUrl`）可以沿用。
+- **冒烟判定**：`initialize` 须返回协商的 `protocolVersion` 并在 `capabilities` 里声明 `tools`；Core 命令行无法运行、超时或
+  非零退出时直接判失败，不看已输出的 stdout。安装包里的路径按薄壳解压规则（`skill_archive.rs` 的 `safe_parts`）检查，
+  不符合的不打包；冒烟解压已发布的包用同一规则。`mcp` 作业总会上传预装工件（没有要预装的条目时只有说明文件），
+  `publish` 按架构名逐个下载到固定目录。
+- **Python 依赖**：内置 `python.exe -m pip install --target site-packages --no-compile --only-binary=:all: --no-deps`
+  （`requirements.txt` 须列出包括传递依赖在内的全部包并用 `==` 锁定，pip 不再现场解析未锁定的版本）；运行时靠在
   `mcp.json` 条目里设 `PRIMUS_PYTHON_PACKAGES=<安装目录>\site-packages`，由内置 Python 的 `sitecustomize.py`（ADR 0010）
   加入 `sys.path`，不另写启动器；`PRIMUS_` 前缀因此对条目声明保留。本次没有 Python 示例条目，Python 路径只有单测覆盖。
 - **`mcp.json` 由前端写、薄壳只读**：第 7.3 节“启动对账（薄壳）……`node.exe` 路径不一致时改写”改为：薄壳启动时只做文件
@@ -336,6 +344,11 @@ primus/                      （skaduv/primus，私有）
   卸载时只清 `mcp.json` 条目与 `env.json`。薄壳的顺序是：目录整体改名为 `.<名>.removed-<时间>`（改名失败时安装与保存的值
   都原样保留）→ 清 `env.json` → 删目录。改名之后任何一步中断，改名后的目录都带着安装记录；启动对账据此在当前没有同名
   市场安装时幂等地补清 `env.json`，成功后才删目录（清不掉就留到下次启动）。
+- **卸载、更新的失败处理**：薄壳卸载失败而安装仍在时，前端放回刚删掉的 `mcp.json` 条目；更新前内置运行时已缺失时直接拒绝
+  （否则文件换成新版本后写不进 `mcp.json`）。`mcp.json` 里的启动参数（`args`、`cwd`）与已安装版本的模板不一致（如更新
+  写 `mcp.json` 失败）时标“已损坏”，修复即按模板重写。薄壳的放置与卸载在进程内互斥，同名条目的卸载与重新安装不会交错。
+  替换成功后旧版本先改名为 `.<名>.discarded-<编号>` 再删，对账只删不恢复；对账先恢复中断的替换、再处理卸载残留，
+  有待恢复的旧版本时不清 `env.json`。`env.json` 读取错误只报行列，不带出文件里的值。
 - **`env.json` 大小**：写入前按含末尾换行的完整序列化结果检查 4 MiB 上限（控制字符转义后可能远大于各值长度之和），超限时报错、
   保留原文件，免得写出下次读不出的文件。
 - **环境变量表单**：表单只对应一个版本的模板——要安装、更新或修复时是目标版本（更新时随更新一并保存），已是最新时是当前

@@ -12,6 +12,7 @@ import {
   missingServers,
   reconcileCommands,
   removeMarketServer,
+  staleServers,
   testMarketMcp,
   uninstallMarketMcp,
   updateMcpJson,
@@ -269,6 +270,7 @@ function fakePlatform(initial: string | null, opts: { conflictOnce?: boolean } =
       installed.length = 0;
       env.delete("amap");
     }),
+    marketInstalledList: vi.fn(async () => [...installed]),
     marketEnvSet: vi.fn(async (name: string, values: Record<string, string>) => {
       if (Object.keys(values).length) env.set(name, values);
       else env.delete(name);
@@ -367,6 +369,50 @@ describe("市场 MCP 的安装与卸载流程", () => {
       fake.platform.marketUninstall.mock.invocationCallOrder[0],
     ];
     expect(order[0]).toBeLessThan(order[1] ?? 0);
+  });
+
+  it("卸载失败而安装仍在：放回 mcp.json 条目，不停用这个 MCP", async () => {
+    const own = applyMarketServer(null, inst(), template, { AMAP_KEY: "k" });
+    const fake = fakePlatform(own);
+    fake.installed.push(inst());
+    fake.platform.marketUninstall.mockRejectedValueOnce(new Error("文件正被使用"));
+    await expect(uninstallMarketMcp(fake.platform as unknown as Platform, inst())).rejects.toThrow(
+      "文件正被使用",
+    );
+    expect(servers(fake.text()).amap).toEqual(servers(own).amap);
+    // 安装已不在（如目录已改名、清值失败）：不放回指向已删除目录的条目
+    const gone = fakePlatform(own);
+    gone.platform.marketUninstall.mockRejectedValueOnce(new Error("env.json 内容无效"));
+    await expect(
+      uninstallMarketMcp(gone.platform as unknown as Platform, inst()),
+    ).rejects.toThrow();
+    expect(servers(gone.text()).amap).toBeUndefined();
+  });
+
+  it("更新时内置运行时缺失：不动已安装的文件，直接拒绝", async () => {
+    const own = applyMarketServer(null, inst(), template, { AMAP_KEY: "k" });
+    const fake = fakePlatform(own);
+    await expect(
+      installMarketMcp(
+        fake.platform as unknown as Platform,
+        entry,
+        version,
+        { AMAP_KEY: "k" },
+        inst({ command: undefined, broken: true }),
+      ),
+    ).rejects.toThrow("内置运行时");
+    expect(fake.platform.marketInstall).not.toHaveBeenCalled();
+  });
+
+  it("启动参数与已安装版本的模板不一致的条目标为已损坏", () => {
+    const own = applyMarketServer(null, inst(), template, { AMAP_KEY: "k" });
+    const byVersion = () => template;
+    expect([...staleServers(own, [inst()], byVersion)]).toEqual([]);
+    // 更新换了文件（模板多了参数），mcp.json 还停在旧参数上
+    const v2 = { ...template, args: ["--v2"] };
+    expect([...staleServers(own, [inst({ version: "2.0.0" })], () => v2)]).toEqual(["amap"]);
+    // 索引里没有该版本：不判断
+    expect([...staleServers(own, [inst()], () => null)]).toEqual([]);
   });
 
   it("连接测试：未列出、失败与已连接", async () => {

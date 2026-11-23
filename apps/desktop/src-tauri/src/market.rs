@@ -118,6 +118,8 @@ const STAGE_DIR: &str = "market-stage";
 const REPLACED_MARK: &str = ".replaced-";
 /// 卸载时先改成的临时名：`.<名>.removed-<时间>`。
 const REMOVED_MARK: &str = ".removed-";
+/// 替换成功后、删除旧版本前先改成的名字：`.<名>.discarded-<编号>`（已被新版本取代，对账只删不恢复）。
+const DISCARDED_MARK: &str = ".discarded-";
 
 /// 市场用到的目录与内置运行时（目录都在 `users/<SID>/` 之下，同一卷）。
 #[derive(Debug, Clone)]

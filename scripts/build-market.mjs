@@ -227,7 +227,6 @@ function listFiles(dir, rel, errors, out) {
   return out;
 }
 
-/** 读 market.yaml 并校验与技能共有的键：返回 { meta, common }，问题经 fail 报告 */
 /** 读条目目录下的 market.yaml（YAML 解析）；读不出或不是有效的 YAML 时抛出。scripts/market-mcp.mjs 也用它 */
 export function readManifest(dir) {
   return parseYaml(readFileSync(join(dir, "market.yaml"), "utf8")) ?? {};
@@ -244,6 +243,7 @@ export function nodeDependencyNames(pkg) {
   return [...new Set([...names(pkg?.dependencies), ...names(pkg?.optionalDependencies)])];
 }
 
+/** 读 market.yaml 并校验与技能共有的键：返回 { meta, common }，问题经 fail 报告 */
 function readMeta(dir, keys, fail) {
   let meta = {};
   try {
@@ -339,12 +339,51 @@ function entryOf(kind, name, common, category) {
   };
 }
 
+/** 薄壳解压（skill_archive.rs 的 safe_parts）接受的条目名上限（UTF-8 字节） */
+export const MAX_ARCHIVE_NAME_BYTES = 1024;
+
+/** Windows 保留的设备名（不分大小写、不论扩展名），与薄壳 skill_archive.rs 的 is_reserved_windows_name 一致 */
+function isReservedWindowsName(part) {
+  const stem = part.split(".")[0].toUpperCase();
+  if (["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].includes(stem)) return true;
+  return /^(COM|LPT)[0-9¹²³]$/u.test(stem);
+}
+
+/**
+ * 安装包里的路径（`/` 分隔）是否能被薄壳解压：与 skill_archive.rs 的 safe_parts 同一套规则（不超过 1024 字节、
+ * 不以 / 开头、没有空段、. 与 ..、控制字符与 \ : < > " | ? *、不以点或空格结尾、不是设备名）。
+ * 生成器据此拒绝打包，CI 冒烟解压已发布的包时也用它，保证“冒烟能过”即“用户能装”
+ */
+export function archivePathOk(path) {
+  if (!path || Buffer.byteLength(path, "utf8") > MAX_ARCHIVE_NAME_BYTES || path.startsWith("/"))
+    return false;
+  return path.split("/").every(
+    (part) =>
+      part !== "" &&
+      part !== "." &&
+      part !== ".." &&
+      // Rust 的 char::is_control：C0、DEL 与 C1 控制字符
+      ![...part].some((c) => {
+        const cp = c.codePointAt(0) ?? 0;
+        return cp < 0x20 || (cp >= 0x7f && cp <= 0x9f);
+      }) &&
+      !/[\\:<>"|?*]/.test(part) &&
+      !part.endsWith(".") &&
+      !part.endsWith(" ") &&
+      !isReservedWindowsName(part),
+  );
+}
+
 /** 读出要打包的文件并扫描密钥、检查上限：返回 [{ path, data }] */
 function packFiles(files, limits, fail) {
   if (files.length > limits.entries) fail(`文件超过 ${limits.entries} 个`);
   const packed = [];
   let total = 0;
   for (const f of files) {
+    if (!archivePathOk(f.path))
+      fail(
+        `${f.path}：路径不能被安装器解压（超过 1024 字节、含 Windows 不允许的字符或设备名、以点或空格结尾）`,
+      );
     if (f.size > limits.file) fail(`${f.path} 超过 ${limits.file / 1024 / 1024} MiB`);
     total += f.size;
     const data = readFileSync(f.abs);
@@ -532,7 +571,10 @@ function readMcp(root, name, errors, prebuilt, onlyArch) {
   const serverDir = join(dir, "server");
   const source = listDir(serverDir, fail);
   if (!source) fail("缺少 server/ 目录（stdio 服务器的源码）");
-  const rootFiles = listFiles(dir, "", [], []).filter((f) => !f.path.startsWith("server/"));
+  // 条目根目录的链接（如指向外部文件的 README.md）同样拒绝；server/ 下的问题由上面的 listDir 报告
+  const rootErrors = [];
+  const rootFiles = listFiles(dir, "", rootErrors, []).filter((f) => !f.path.startsWith("server/"));
+  for (const e of rootErrors) if (!e.startsWith("server/")) fail(e);
   for (const f of rootFiles) {
     if (!["market.yaml", "README.md", common.iconFile].includes(f.path))
       fail(`${f.path}：条目目录下只能放 market.yaml、README.md、图标与 server/`);
@@ -598,6 +640,22 @@ function readMcp(root, name, errors, prebuilt, onlyArch) {
   version.mcp = mcp;
   version.sourceSha256 = sourceSha256;
   return { entry, version, packages, icon, readme: common.readme };
+}
+
+/** MCP 模板里决定安装与启动行为的部分（规范化成字符串比较）；展示用的文案不算 */
+export function mcpContract(mcp) {
+  if (!mcp) return "";
+  const env = Object.keys(mcp.env ?? {})
+    .sort()
+    .map((k) => [k, mcp.env[k]?.required === true, mcp.env[k]?.secret === true]);
+  return JSON.stringify([
+    mcp.transport,
+    mcp.runtime ?? null,
+    mcp.entry ?? null,
+    mcp.args ?? [],
+    mcp.exposure ?? null,
+    env,
+  ]);
 }
 
 /** 列出一类目录下的条目名；根下只允许 README.md 与 .gitkeep */
@@ -697,6 +755,14 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
         continue;
       }
       const same = old.versions.find((v) => v.version === ver);
+      // MCP 的安装契约（运行时、入口、参数、暴露方式、环境变量名与必填 / 密码属性）变了必须升版本：
+      // 已安装同一版本的用户不会更新，新模板也不能配旧安装包。只改展示文案（label、description、helpUrl）可以复用
+      if (same && kind === "mcp" && mcpContract(same.mcp) !== mcpContract(fresh.mcp)) {
+        errors.push(
+          `${where}：版本 ${ver} 已发布，但 MCP 的启动模板变了（运行时、入口、参数、暴露方式或环境变量声明）；请在 market.yaml 里升版本号`,
+        );
+        continue;
+      }
       if (same) {
         const samePackages = () => {
           const a = versionPackages(same);

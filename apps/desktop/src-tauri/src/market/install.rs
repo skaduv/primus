@@ -17,6 +17,9 @@ const MCP_LIMITS: skill_archive::Limits = skill_archive::Limits {
     total: 512 * 1024 * 1024,
 };
 
+/// 本进程内放置与卸载目录的互斥（下载与校验不在锁内）。
+static OPS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 安装时要用的安装包信息（从缓存的索引里读出）。
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub(crate) struct PackageRef {
@@ -264,6 +267,7 @@ pub(crate) fn install(
         return Err(invalid("索引中的 MCP 缺少服务器模板"));
     }
     verify(data, &located.pkg)?;
+    let _ops = OPS.lock().unwrap_or_else(|p| p.into_inner());
     let stage = stage_dir(&dirs.tmp)?;
     let result = place(dirs, &stage, kind, name, version, located, data);
     let _ = fs::remove_dir_all(&stage);
@@ -333,8 +337,17 @@ fn place(
         }
         return Err(e.into());
     }
-    if exists && let Err(e) = remove_record_last(&old) {
-        eprintln!("[market] 删除旧版本失败（{}）：{e}", old.display());
+    if exists {
+        // 新版本已就位：先把旧版本改成“已取代”的名字再删，删到一半中断时对账只会删掉它，
+        // 不会在用户之后卸载新版本时把残缺的旧版本当作中断的替换恢复回来
+        let discarded = parent.join(format!(".{name}{DISCARDED_MARK}{stage_id}"));
+        let doomed = match fs::rename(&old, &discarded) {
+            Ok(()) => discarded,
+            Err(_) => old,
+        };
+        if let Err(e) = remove_record_last(&doomed) {
+            eprintln!("[market] 删除旧版本失败（{}）：{e}", doomed.display());
+        }
     }
     Ok(entry_for(dirs, target, record))
 }
@@ -410,6 +423,8 @@ pub(super) fn remove_record_last(dir: &Path) -> io::Result<()> {
 /// 启动对账据此补清 `env.json` 并删掉目录。
 pub(crate) fn uninstall(dirs: &MarketDirs, kind: &str, name: &str) -> Result<(), MarketError> {
     check_kind(kind, name)?;
+    // 与安装互斥：同名条目的卸载（改名 → 清值）与重新安装不会交错，卸载不会清掉重装刚保存的值
+    let _ops = OPS.lock().unwrap_or_else(|p| p.into_inner());
     let target = kind_dir(dirs, kind).join(name);
     if fs::symlink_metadata(&target).is_err() {
         // MCP 的目录已被手动删掉（对账标出的 missing）：前端删掉 mcp.json 条目后在这里清掉 env.json，视为成功

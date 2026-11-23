@@ -570,6 +570,41 @@ fn reconcile_finishes_an_interrupted_mcp_uninstall() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn reconcile_restores_before_clearing_and_never_restores_discarded_versions() {
+    let (root, d) = dirs("reconcile-order");
+    let values = std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]);
+    env_set(&d, "demo", &values).unwrap();
+    // 早先的卸载残留，之后重新安装并在升级改名时中断：正式目录不在，只有待恢复的旧版本
+    write_record(&d.mcp.join(".demo.removed-1"), "mcp", "demo");
+    write_record(&d.mcp.join(".demo.replaced-2"), "mcp", "demo");
+    // 已被新版本取代、没删完的旧版本：即使正式目录不在也不恢复
+    write_record(&d.mcp.join(".old.discarded-3"), "mcp", "old");
+    let done = reconcile(&d);
+    assert_eq!(done.restored, 1);
+    assert_eq!(done.cleaned, 2);
+    assert!(read_record(&d.mcp.join("demo")).is_some());
+    assert_eq!(
+        env_get(&d, "demo").unwrap(),
+        values,
+        "恢复的安装保留保存的值"
+    );
+    assert!(!d.mcp.join("old").exists());
+    assert!(!d.mcp.join(".old.discarded-3").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn env_json_errors_do_not_echo_saved_values() {
+    let (root, d) = dirs("env-leak");
+    fs::create_dir_all(&d.cache).unwrap();
+    fs::write(d.cache.join("env.json"), r#"{"demo":"sentinel-test"}"#).unwrap();
+    let err = env_get(&d, "demo").unwrap_err().to_string();
+    assert!(!err.contains("sentinel-test"), "{err}");
+    assert!(err.contains("第 1 行"), "{err}");
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn uninstall_keeps_install_and_env_when_the_rename_fails() {

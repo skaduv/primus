@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseMarketIndex } from "../packages/protocol/src/market.ts";
 import {
+  archivePathOk,
   buildMarket,
   deterministicZip,
   MarketError,
@@ -504,6 +505,47 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
     const pv = plain.index.entries[0].versions[0];
     const x64 = plain.files.find((f) => f.name === pv.packages.x64.file);
     expect(readZip(x64?.data as Buffer).map(([p]) => p)).toEqual(["index.mjs"]);
+  });
+
+  it("同版本的 MCP 启动模板变了必须升版本；只改展示文案可以沿用", () => {
+    const root = repo(mcp("demo", { yaml: mcpYaml("env:\n  K:\n    label: 甲\n") }));
+    const first = buildMarket({ root, generatedAt: 1 });
+    writeFileSync(join(root, "mcp/demo/market.yaml"), mcpYaml("env:\n  K:\n    label: 乙\n"));
+    expect(buildMarket({ root, generatedAt: 2, previous: first.index }).index.entries).toHaveLength(
+      1,
+    );
+    writeFileSync(
+      join(root, "mcp/demo/market.yaml"),
+      mcpYaml("args: [--write]\nenv:\n  K:\n    label: 甲\n"),
+    );
+    expect(errorsOf(() => buildMarket({ root, generatedAt: 3, previous: first.index }))).toEqual([
+      expect.stringContaining("启动模板变了"),
+    ]);
+    writeFileSync(
+      join(root, "mcp/demo/market.yaml"),
+      mcpYaml("env:\n  K:\n    label: 甲\n    required: true\n"),
+    );
+    expect(errorsOf(() => buildMarket({ root, generatedAt: 3, previous: first.index }))).toEqual([
+      expect.stringContaining("启动模板变了"),
+    ]);
+  });
+
+  it("安装包路径按薄壳的解压规则检查；条目根目录的链接拒绝", () => {
+    expect(archivePathOk("node_modules/a/index.js")).toBe(true);
+    expect(archivePathOk(`${"a/".repeat(200)}x.js`)).toBe(true); // 超过 260 字符、不超过 1024 字节
+    expect(archivePathOk(`${"a/".repeat(520)}x.js`)).toBe(false);
+    for (const bad of ["a/../b", "/a", "a//b", "con.txt", "x/LPT1", "a.", "a ", "a:b", "a\u0085b"])
+      expect(archivePathOk(bad), bad).toBe(false);
+    const root = repo(mcp("bad", { files: { "server/aux.js": "x" } }));
+    expect(errorsOf(() => buildMarket({ root, generatedAt: 1 })).join("\n")).toContain(
+      "不能被安装器解压",
+    );
+    const linked = repo(mcp("linked"));
+    const outside = repo({ "secret.txt": "外部文件" });
+    symlinkSync(join(outside, "secret.txt"), join(linked, "mcp/linked/README.md"));
+    expect(errorsOf(() => buildMarket({ root: linked, generatedAt: 1 })).join("\n")).toContain(
+      "README.md 是链接",
+    );
   });
 
   it("仓库里的官方条目都能通过构建（含示例 MCP）", () => {

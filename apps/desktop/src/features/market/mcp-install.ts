@@ -246,6 +246,35 @@ export function missingServers(text: string | null, installed: MarketInstalled[]
   return out;
 }
 
+/**
+ * `mcp.json` 里的启动参数（`args`、`cwd`）与已安装版本的模板不一致的市场 MCP（如更新时文件已换成新版本、写 `mcp.json`
+ * 却失败，条目还停在旧版本的参数上）：界面标为“已损坏”，修复即按模板重写。`templateFor` 给出已安装版本的模板，
+ * 索引里没有该版本时返回 null（不判断）。应在 reconcileCommands 之后调用
+ */
+export function staleServers(
+  text: string | null,
+  installed: MarketInstalled[],
+  templateFor: (inst: MarketInstalled) => MarketMcpTemplate | null | undefined,
+): Set<string> {
+  const out = new Set<string>();
+  for (const inst of installed) {
+    if (inst.kind !== "mcp" || inst.missing || !inst.command) continue;
+    let entry: Obj | null;
+    try {
+      entry = marketServerEntry(text, inst);
+    } catch {
+      return out;
+    }
+    const tpl = templateFor(inst);
+    if (!entry || tpl?.transport !== "stdio" || !tpl.runtime || !tpl.entry) continue;
+    const expected = marketMcpServerEntry(tpl, inst.dir, inst.command, {});
+    const same = (a: unknown, b: unknown) =>
+      JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+    if (!same(entry.args, expected.args) || !same(entry.cwd, expected.cwd)) out.add(inst.name);
+  }
+  return out;
+}
+
 /** 读出 mcp.json → 改写 → 按读出的版本写入；版本冲突时重读、再改写重试一次。`mutate` 返回 null 表示不用写 */
 export async function updateMcpJson(
   platform: Pick<Platform, "mcpConfigRead" | "mcpConfigWrite">,
@@ -321,6 +350,8 @@ export async function installMarketMcp(
   // 先确认没有同名的手写服务器，免得装好文件才发现写不进 mcp.json
   // previous 可能是目录已丢失（missing）的记录：它的 mcp.json 条目算自己的，但失败时照样回滚
   const update = previous !== null && !previous.missing;
+  // 更新会先换掉已安装的文件：内置运行时缺失时写不进 mcp.json，旧版本也已删除，所以先拒绝
+  if (update && !previous.command) throw new Error(t.noRuntime);
   const before = await platform.mcpConfigRead();
   const conflict = installConflict(
     before.text,
@@ -349,13 +380,39 @@ export async function installMarketMcp(
   return { installed, test };
 }
 
-/** 卸载：先删 mcp.json 里的条目，再删目录与 env.json 里的值（目录已丢失的 missing 条目同样清理） */
+/**
+ * 卸载：先删 mcp.json 里的条目，再删目录与 env.json 里的值（目录已丢失的 missing 条目同样清理）。
+ * 薄壳卸载失败（如文件被占用、目录改名失败）而安装仍在时，放回删掉的条目，不让一次失败的卸载停用这个 MCP
+ */
 export async function uninstallMarketMcp(
-  platform: Pick<Platform, "marketUninstall" | "mcpConfigRead" | "mcpConfigWrite">,
+  platform: Pick<
+    Platform,
+    "marketUninstall" | "marketInstalledList" | "mcpConfigRead" | "mcpConfigWrite"
+  >,
   inst: MarketInstalled,
 ): Promise<void> {
-  await updateMcpJson(platform, (text) => removeMarketServer(text, inst));
-  await platform.marketUninstall("mcp", inst.name);
+  const removed: { entry: Obj | null } = { entry: null };
+  await updateMcpJson(platform, (text) => {
+    removed.entry = marketServerEntry(text, inst);
+    return removeMarketServer(text, inst);
+  });
+  try {
+    await platform.marketUninstall("mcp", inst.name);
+  } catch (e) {
+    const entry = removed.entry;
+    if (entry) {
+      const name = serverName(inst);
+      const still = await platform
+        .marketInstalledList()
+        .then((list) => list.some((i) => i.kind === "mcp" && i.name === inst.name && !i.missing))
+        .catch(() => false);
+      if (still)
+        await updateMcpJson(platform, (text) =>
+          Object.hasOwn(serversOf(text), name) ? null : setServer(text, name, entry, name),
+        ).catch(() => {});
+    }
+    throw e;
+  }
 }
 
 /** 只改填写的值：保存到 env.json 并改写 mcp.json 条目的 env（不重新下载） */

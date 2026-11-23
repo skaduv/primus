@@ -63,6 +63,7 @@ import {
   reconcileCommands,
   saveMarketEnv,
   serverName,
+  staleServers,
   testMarketMcp,
   uninstallMarketMcp,
   updateMcpJson,
@@ -126,7 +127,13 @@ export function MarketView() {
   const searchId = useId();
   const seq = useRef(0);
 
-  /** 已安装列表与 mcp.json 对账：运行时路径变了就改写 command；没有服务器条目的 MCP 记下来标为已损坏 */
+  /** 最近一次读到的索引：对账时据此找已安装版本的模板 */
+  const indexRef = useRef<MarketIndex | null>(null);
+
+  /**
+   * 已安装列表与 mcp.json 对账：运行时路径或安装目录变了就改写启动字段；没有服务器条目、或启动参数与已安装版本的
+   * 模板不一致的 MCP 记下来标为已损坏（修复即按模板重写）
+   */
   const syncInstalled = async (platform: Platform, list: MarketInstalled[]) => {
     setInstalled(new Map(list.map((e) => [e.name, e])));
     if (!list.some((e) => e.kind === "mcp")) {
@@ -139,7 +146,18 @@ export function MarketView() {
       console.warn(fill(tm.reconcileFailed, { message: errorText(e, "") }));
     }
     const file = await platform.mcpConfigRead().catch(() => null);
-    setLostServers(file ? missingServers(file.text, list) : new Set());
+    if (!file) {
+      setLostServers(new Set());
+      return;
+    }
+    const lost = missingServers(file.text, list);
+    const index = indexRef.current;
+    const templateFor = (inst: MarketInstalled) =>
+      index?.entries
+        .find((e) => e.kind === "mcp" && e.name === inst.name)
+        ?.versions.find((v) => v.version === inst.version)?.mcp;
+    for (const name of staleServers(file.text, list, templateFor)) lost.add(name);
+    setLostServers(lost);
   };
 
   const refreshInstalled = async () => {
@@ -161,14 +179,16 @@ export function MarketView() {
       // 浏览器预览的版本号不是真实版本：兼容性只看范围是否合法
       setAppVersion(app && app.runtime === "tauri" ? app.appVersion : null);
       setArch(archOf(app?.arch));
-      await syncInstalled(platform, list);
       let raw: unknown;
       try {
         raw = JSON.parse(fetched.text);
       } catch (e) {
+        await syncInstalled(platform, list);
         throw new Error(fill(t.invalid, { message: errorText(e, "JSON") }));
       }
       const parsed = parseMarketIndex(raw);
+      if (parsed.ok) indexRef.current = parsed.index;
+      await syncInstalled(platform, list);
       if (!parsed.ok) throw new Error(fill(t.invalid, { message: parsed.errors[0] ?? "" }));
       if (parsed.warnings.length) console.warn("[market] 跳过不合格的条目：", parsed.warnings);
       setLoaded({ index: parsed.index, skipped: parsed.warnings.length, fetch: fetched });

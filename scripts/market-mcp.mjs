@@ -10,7 +10,7 @@
 //   再把 server/（不含 . 开头的项与依赖目录）复制到 `<out>/<arch>/<名>/`，有依赖的再装依赖：
 //   Node 用运行器上的 npm 执行 `npm ci --omit=dev --ignore-scripts`（内置 node.exe 没有 npm；不跑安装脚本，原生模块
 //   须以预编译的可选依赖提供）；Python 用内置 `python.exe -m pip install --target site-packages --no-compile
-//   --only-binary=:all:`（只装轮子、不写字节码）。生成器 build-market.mjs 再核对源码一致、按架构打包。
+//   --only-binary=:all: --no-deps`（只装轮子、不写字节码、只装清单里锁定的包，传递依赖也要写进 requirements.txt）。生成器 build-market.mjs 再核对源码一致、按架构打包。
 // - smoke：用生成器同一套校验读出每个 MCP 的模板，按 `@primus/protocol` 的 marketMcpServerEntry 合成与用户机器上
 //   完全相同的 mcp.json 条目（声明的环境变量填占位值），然后
 //   1. 直接按 MCP stdio 协议拉起：initialize → tools/list，至少列出一个工具；
@@ -38,7 +38,6 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
 import {
-  isSafeRelativePath,
   localized,
   MARKET_ARCHES,
   MARKET_PACKAGE_LIMITS,
@@ -46,6 +45,7 @@ import {
   parseMarketIndex,
 } from "../packages/protocol/src/market.ts";
 import {
+  archivePathOk,
   buildMarket,
   DEP_DIRS,
   manifestArches,
@@ -87,6 +87,8 @@ export function prepareCommands(runtime, { runtimeDir, hasDeps }) {
         DEP_DIRS.python,
         "--no-compile",
         "--only-binary=:all:",
+        // 只装 requirements.txt 里锁定的包：传递依赖也必须逐个写进清单（包名==版本），不让 pip 现场解析出未锁定的版本
+        "--no-deps",
         "--no-input",
         "--disable-pip-version-check",
         "-r",
@@ -261,6 +263,16 @@ export function smokeStdio(entry, timeoutMs = SMOKE_TIMEOUT_MS) {
           return;
         }
         if (msg.id === 1) {
+          // 握手须真正完成：返回协商的协议版本，并声明 tools 能力
+          const result = msg.result;
+          if (typeof result?.protocolVersion !== "string" || !result.protocolVersion) {
+            finish(new Error("initialize 没有返回协商的 protocolVersion"));
+            return;
+          }
+          if (!result.capabilities || typeof result.capabilities.tools !== "object") {
+            finish(new Error("initialize 返回的 capabilities 没有声明 tools"));
+            return;
+          }
           send({ method: "notifications/initialized" });
           send({ id: 2, method: "tools/list", params: {} });
         } else if (msg.id === 2) {
@@ -323,6 +335,10 @@ function smokeCore(name, entry, { node, core }) {
       timeout: 120_000,
       windowsHide: true,
     });
+    // 命令本身失败（无法启动、超时、非零退出）时不看 stdout：已输出的 connected 不代表连接测试完成
+    if (r.error) return `Core 命令行无法运行：${r.error.message}`;
+    if (r.status !== 0)
+      return `Core 命令行以 ${r.status ?? r.signal} 退出${r.stderr ? `：${String(r.stderr).trim().slice(-500)}` : ""}`;
     return checkCoreList(r.stdout ?? "", name);
   } finally {
     rmSync(agentDir, { recursive: true, force: true });
@@ -414,7 +430,7 @@ export function extractPackage(data, dest) {
     if (flags & 1 || method !== 0) fail(`${name} 不是未加密、未压缩的条目`);
     const isDir = name.endsWith("/");
     const path = isDir ? name.slice(0, -1) : name;
-    if (!isSafeRelativePath(path)) fail(`条目路径不安全：${name}`);
+    if (!archivePathOk(path)) fail(`条目路径不安全：${name}`);
     const target = join(dest, ...path.split("/"));
     if (isDir) {
       mkdirSync(target, { recursive: true });
