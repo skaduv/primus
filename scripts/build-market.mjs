@@ -5,7 +5,7 @@
 //
 //   node scripts/build-market.mjs [--root <仓库根>] [--out <输出目录，默认 dist/market>]
 //     [--previous <已发布的 index.json>] [--commit <提交哈希>] [--generated-at <Unix 秒>]
-//     [--keep-list <文件>] [--prebuilt <预装依赖的目录>]
+//     [--keep-list <文件>] [--prebuilt <预装依赖的目录>] [--smoked <冒烟记录所在的预装目录>]
 //
 // - 校验：条目名（字母、数字、-、_，三类之间不区分大小写不重名）、market.yaml（已知键严格、未知键报错）、
 //   技能按 Core 规则解析 SKILL.md（scripts/market-skill.mjs，Core 不加载或只告警的都拒绝，name 须与目录名相同）、
@@ -24,11 +24,21 @@
 //   或新版本号低于已发布的最高版本，构建失败。重新构建未改动的条目沿用原来的发布时间。
 // - 输出目录先清空；写出 index.json、`<类>-<名>-<版本>.zip`、`icon-<名>.<svg|png>`、`readme-<名>.md`。GitHub Release
 //   的附件没有目录，所以图标与 README 是平铺的附件名，相对索引所在的 Release 解析。
+// - --smoked：`<目录>/<arch>/smoked-<arch>.json` 是 mcp 作业冒烟过的新 MCP 安装包（文件名 → SHA-256）；给出时要发布的
+//   新 MCP 包必须与之逐个一致（冒烟的就是最终上传的字节），否则失败。沿用的已发布包不受影响。
 // - --keep-list：写出发布后 Release 应有的全部附件名（本次输出 + 索引引用的旧版本安装包），工作流据此删除其余附件。
 // 单测：scripts/build-market.test.ts。
 
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
@@ -677,7 +687,8 @@ function readMcp(root, name, errors, prebuilt, onlyArch) {
   if (meta.exposure !== undefined) mcp.exposure = meta.exposure;
   version.mcp = mcp;
   version.sourceSha256 = sourceSha256;
-  return { entry, version, packages, icon, readme: common.readme };
+  // arches：清单声明的全部架构（只打一个架构的冒烟也按它判断能否沿用已发布的包）
+  return { entry, version, packages, arches, icon, readme: common.readme };
 }
 
 /** MCP 模板里决定安装与启动行为的部分（规范化成字符串比较）；展示用的文案不算 */
@@ -720,10 +731,11 @@ function listEntries(root, kind, errors) {
 }
 
 /**
- * 生成市场（`onlyArch` 只给 scripts/market-mcp.mjs 的冒烟用：MCP 只处理这一个架构，不支持它的条目跳过）：返回 { index, files: [{ name, data }]（写进输出目录的附件）, keep（发布后 Release 应有的全部附件名） }。
+ * 生成市场（`onlyArch` 只给 scripts/market-mcp.mjs 的冒烟用：MCP 只处理这一个架构，不支持它的条目跳过；
+ * `smoked` 为冒烟记录 `{ <arch>: { <安装包文件名>: <SHA-256> } }`，给出时新 MCP 包必须与之一致）：返回 { index, files: [{ name, data }]（写进输出目录的附件）, keep（发布后 Release 应有的全部附件名） }。
  * 校验不通过时抛出 MarketError（列出全部问题）。
  */
-export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onlyArch }) {
+export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onlyArch, smoked }) {
   const errors = [];
   const seen = new Map();
   const names = {};
@@ -805,9 +817,11 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
             )
           );
         };
+        // 与清单声明的全部架构比较（onlyArch 时本次只打了一个架构的包）
+        const freshArches = item.arches ?? Object.keys(fresh.packages ?? {});
         const sameArches =
           JSON.stringify(Object.keys(same.packages ?? {}).sort()) ===
-          JSON.stringify(Object.keys(fresh.packages ?? {}).sort());
+          JSON.stringify([...freshArches].sort());
         // MCP 的依赖在 CI 上重装：源码与架构都没变就沿用已发布的安装包
         if (
           kind === "mcp" &&
@@ -845,6 +859,17 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
         );
         continue;
       }
+      // 给出冒烟记录（publish 作业）时：要发布的新 MCP 包必须正是 mcp 作业冒烟过的字节
+      const unsmoked =
+        kind === "mcp" && smoked
+          ? built.find((b) => smoked[b.arch]?.[b.pkg.file] !== b.pkg.sha256)
+          : undefined;
+      if (unsmoked) {
+        errors.push(
+          `${where}：安装包 ${unsmoked.pkg.file} 没有经过冒烟，或与冒烟时的字节不同（SHA-256 不符），不发布`,
+        );
+        continue;
+      }
       versions.push({ ...fresh, publishTimestamp });
       for (const b of built) files.push({ name: b.pkg.file, data: b.zip });
     }
@@ -878,6 +903,19 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
   return { index, files, keep: [...keep].sort() };
 }
 
+/** 冒烟记录的文件名（scripts/market-mcp.mjs smoke 写在 `<预装目录>/<arch>/` 下，随预装工件交给 publish 作业） */
+export const smokedFile = (arch) => `smoked-${arch}.json`;
+
+/** 读出各架构的冒烟记录：`{ <arch>: { <安装包文件名>: <SHA-256> } }`；某个架构没有记录时为空 */
+export function readSmoked(dir) {
+  const out = {};
+  for (const arch of MARKET_ARCHES) {
+    const file = join(dir, arch, smokedFile(arch));
+    out[arch] = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+  }
+  return out;
+}
+
 /** 清空输出目录并写出附件 */
 export function writeMarket(out, result) {
   rmSync(out, { recursive: true, force: true });
@@ -895,6 +933,7 @@ export function parseArgs(argv) {
     "--generated-at": "generatedAt",
     "--keep-list": "keepList",
     "--prebuilt": "prebuilt",
+    "--smoked": "smoked",
   };
   for (let i = 0; i < argv.length; i++) {
     const key = known[argv[i]];
@@ -923,6 +962,7 @@ function main() {
     commit: opts.commit,
     generatedAt: opts.generatedAt ?? Math.floor(Date.now() / 1000),
     prebuilt: opts.prebuilt ? resolve(opts.prebuilt) : undefined,
+    smoked: opts.smoked ? readSmoked(resolve(opts.smoked)) : undefined,
   });
   writeMarket(out, result);
   if (opts.keepList) writeFileSync(opts.keepList, `${result.keep.join("\n")}\n`);

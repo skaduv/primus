@@ -1,9 +1,12 @@
 //! 市场条目的安装、卸载与已安装列表（ADR 0024 第 7.1、7.3 节）：技能进 `<用户根>/skills/<名>`，
 //! MCP 进 `<用户根>/mcp/<名>`。下载的字节数与 SHA-256 必须与索引一致；先解到暂存目录、写好 `install.json`，
-//! 再整体改名到目标（同一卷，原子）；已有的旧版本先改名为 `.` 开头的临时名，新版本就位后删除，失败时改回。
-//! 目标已存在却不是市场安装的（没有匹配的 `install.json`）时拒绝，不覆盖用户自己的文件。
-//! MCP 的 `mcp.json` 条目由前端合成并经 `mcp_config_write` 写入（薄壳不做业务逻辑）；这里只记下运行时与入口，
-//! 供已安装列表给出内置运行时的绝对路径与“已损坏”判断。
+//! 再整体改名到目标（同一卷，原子）。目标已存在却不是市场安装的（没有匹配的 `install.json`）时拒绝，不覆盖用户自己的文件。
+//!
+//! 替换与卸载按同一个状态机（ADR 0024 第 14 节）：先落盘一份操作记录 `<缓存>/ops/<类>-<名>.json`，再把正式目录整体
+//! 改名为 `.<名>.old-<编号>`，之后的每一步都交给 [`recover`]——它也是启动对账与同名下一次操作开头的收尾，按记录
+//! 往前滚（新版本已就位就删旧目录；卸载就清值、删目录）或往回滚（新版本没就位就把旧目录改回），所以任何一步中断都
+//! 由重试或对账幂等地补完。MCP 的 `mcp.json` 条目由前端合成并经 `mcp_config_write` 写入（薄壳不做业务逻辑）；
+//! MCP 的安装记录带 `configPending`，前端写好 `mcp.json` 后经 [`config_mark`] 清掉，没清掉的在列表里标为待修复。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -195,6 +198,13 @@ pub(crate) struct InstallRecord {
     /// 还指向旧目录的市场条目（迁移的依据只认这条记录，不按路径结构猜）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) installed_dir: Option<String>,
+    /// MCP：`mcp.json` 还没确认与这个安装一致（安装 / 更新后、保存值的过程中）。列表标为待修复，修复即补写配置
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) config_pending: bool,
+    /// MCP：被这次安装取代的记录里的旧目录（迁移前的安装位置）；`mcp.json` 写好之前仍可能指向它们，
+    /// 前端据此认领旧条目，确认写好（[`config_mark`]）时清空
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) previous_dirs: Vec<String>,
 }
 
 /// 已安装列表中的一项（`market_installed_list`）。
@@ -239,17 +249,21 @@ pub(crate) fn check_kind(kind: &str, name: &str) -> Result<(), MarketError> {
     Ok(())
 }
 
-fn stage_dir(tmp: &Path) -> io::Result<PathBuf> {
+fn stage_name() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
-    let dir = tmp.join(STAGE_DIR).join(format!(
+    format!(
         "{}-{nanos:x}-{}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+    )
+}
+
+fn stage_dir(tmp: &Path) -> io::Result<PathBuf> {
+    let dir = tmp.join(STAGE_DIR).join(stage_name());
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -314,6 +328,14 @@ fn place(
     }
     let parent = kind_dir(dirs, kind);
     let target = parent.join(name);
+    fs::create_dir_all(parent)?;
+    // 同名上一次中断的替换 / 卸载先收尾；收不了尾就不动（正式目录的归属还说不清）
+    recover(dirs, kind, name)?;
+    let exists = present(&target)?;
+    let old_record = owned_record(&target, kind, name);
+    if exists && old_record.is_none() {
+        return Err(MarketError::Exists(name.into()));
+    }
     let record = InstallRecord {
         kind: kind.into(),
         name: name.into(),
@@ -325,99 +347,259 @@ fn place(
         entry: located.mcp.as_ref().map(|m| m.entry.clone()),
         server: located.mcp.as_ref().map(|_| name.to_owned()),
         installed_dir: Some(target.to_string_lossy().into_owned()),
+        config_pending: located.mcp.is_some(),
+        previous_dirs: old_record
+            .as_ref()
+            .map(|r| carried_dirs(r, &target))
+            .unwrap_or_default(),
     };
     let json = serde_json::to_vec_pretty(&record).map_err(io::Error::other)?;
     let _ = fs::remove_file(root.join(INSTALL_FILE));
     fs::write(root.join(INSTALL_FILE), json)?;
-    fs::create_dir_all(parent)?;
-    let exists = fs::symlink_metadata(&target).is_ok();
-    let owned = !crate::skills::is_link(&target)
-        && read_record(&target).is_some_and(|r| r.kind == kind && r.name == name);
-    if exists && !owned {
-        return Err(MarketError::Exists(name.into()));
+    if !exists {
+        step("install.new")?;
+        fs::rename(&root, &target)?;
+        return Ok(entry_for(dirs, target, record));
     }
-    let stage_id = stage.file_name().unwrap_or_default().to_string_lossy();
-    let old = parent.join(format!(".{name}{REPLACED_MARK}{stage_id}"));
-    if exists {
-        // 更早的替换留下、没能标记的旧版本先标记：替换中断时只有当前版本可被恢复；标记不了就不替换
-        discard_superseded(parent, kind, name).map_err(busy)?;
-        // Windows 上正在运行的 MCP 占用着目录里的文件时改名会失败：什么也没动，原样报错
-        rename(&target, &old).map_err(busy)?;
-    }
-    if let Err(e) = rename(&root, &target) {
-        if exists && let Err(re) = rename(&old, &target) {
-            return Err(invalid(format!(
-                "安装失败（{e}），原来的版本也没能恢复，已保留在 {}（{re}），重新启动乾元时会自动恢复",
-                old.display()
-            )));
-        }
-        return Err(e.into());
-    }
-    if exists {
-        // 新版本已就位：先把旧版本持久标记为“已取代”再删，删到一半中断时对账只会删掉它，
-        // 不会在用户之后卸载新版本时把残缺的旧版本当作中断的替换恢复回来；标记不成就整个留着，由对账再标记、清理
-        let discarded = parent.join(format!(".{name}{DISCARDED_MARK}{stage_id}"));
-        match mark_discarded(&old, discarded) {
-            Ok(doomed) => {
-                if let Err(e) = remove_record_last(&doomed) {
-                    eprintln!("[market] 删除旧版本失败（{}）：{e}", doomed.display());
-                }
-            }
-            Err(e) => eprintln!(
-                "[market] 标记旧版本失败，原样保留（{}）：{e}",
-                old.display()
-            ),
-        }
-    }
-    Ok(entry_for(dirs, target, record))
-}
-
-/// 把已被新版本取代的旧目录持久标记为“只删不恢复”：先改名为 `discarded`（`.<名>.discarded-<编号>`），
-/// 改名不成（如文件被占用）就在目录里写入并落盘标记文件 [`DISCARDED_FILE`]。返回接下来要删的目录；
-/// 两样都失败时返回错误，调用方不得开始删除（目录完整保留，对账下次仍按“新版本已就位”再标记）。
-pub(super) fn mark_discarded(old: &Path, discarded: PathBuf) -> io::Result<PathBuf> {
-    let renamed = match rename(old, &discarded) {
-        Ok(()) => return Ok(discarded),
-        Err(e) => e,
+    let id = stage.file_name().unwrap_or_default().to_string_lossy();
+    let journal = pending_path(dirs, kind, name);
+    let mut pending = Pending {
+        op: PendingOp::Replace,
+        id: id.into_owned(),
+        committed: false,
     };
-    let marker = old.join(DISCARDED_FILE);
-    let written = (|| {
-        #[cfg(test)]
-        if fault::hit(&marker) {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    write_pending(&journal, &pending, "replace.journal")?;
+    let old = old_dir(parent, name, &pending.id);
+    // Windows 上正在运行的 MCP 占用着目录里的文件时改名会失败：什么也没动，撤掉记录后原样报错
+    if let Err(e) = step("replace.old").and_then(|()| fs::rename(&target, &old)) {
+        let _ = remove_pending(&journal, "replace.unjournal");
+        return Err(busy(e));
+    }
+    let moved = step("replace.new").and_then(|()| fs::rename(&root, &target));
+    if moved.is_ok() {
+        // 新版本已就位：记下“已提交”，之后中断也只删旧目录、不恢复（写不成时收尾按“正式目录是市场安装”同样判定）
+        pending.committed = true;
+        if let Err(e) = write_pending(&journal, &pending, "replace.commit") {
+            eprintln!("[market] 记录 {name} 的替换已提交失败：{e}");
         }
-        fs::File::create(&marker)?.sync_all()
-    })();
-    match written {
-        Ok(()) => Ok(old.to_path_buf()),
-        Err(e) => Err(io::Error::other(format!(
-            "改名失败（{renamed}），写标记也失败（{e}）"
+    }
+    // 其余（删旧目录，或新版本没就位时改回旧目录）与对账同一段代码
+    let settled = recover(dirs, kind, name);
+    match (moved, settled) {
+        (Ok(()), Ok(_)) => Ok(entry_for(dirs, target, record)),
+        (Ok(()), Err(e)) => {
+            eprintln!("[market] {name} 已更新，旧版本的清理留到下次：{e}");
+            Ok(entry_for(dirs, target, record))
+        }
+        (Err(e), Ok(_)) => Err(e.into()),
+        (Err(e), Err(re)) => Err(invalid(format!(
+            "安装失败（{e}），原来的版本也没能恢复（{re}），已记下，重新启动乾元或再次操作时会自动恢复"
         ))),
     }
 }
 
-/// 正式目录是市场安装时，同名的 `.<名>.replaced-*`（带匹配的安装记录、还没标记的）都是已被取代的旧版本：
-/// 逐个持久标记后删除（删不完的留给对账，它已标记，只删不恢复）。任何一个标记不了就返回错误。
-fn discard_superseded(parent: &Path, kind: &str, name: &str) -> io::Result<()> {
-    let prefix = format!(".{name}{REPLACED_MARK}");
-    for item in fs::read_dir(parent)?.flatten() {
-        let file_name = item.file_name().to_string_lossy().into_owned();
+/// 被取代的记录里、`mcp.json` 写好之前仍可能指向的旧目录：它记下的迁移前目录与更早没确认的旧目录（去掉当前目录、去重）。
+fn carried_dirs(old: &InstallRecord, target: &Path) -> Vec<String> {
+    let here = super::mcp::path_key(&target.to_string_lossy());
+    let mut out: Vec<String> = Vec::new();
+    for d in old.previous_dirs.iter().chain(old.installed_dir.as_ref()) {
+        let key = super::mcp::path_key(d);
+        if key != here && !out.iter().any(|o| super::mcp::path_key(o) == key) {
+            out.push(d.clone());
+        }
+    }
+    out
+}
+
+/// 路径上有没有东西；读不出信息（如没有权限）时报错，不当作不存在。
+fn present(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// 目录是这个条目的市场安装（不是链接、有类别与名字都对的 `install.json`）时返回它的记录。
+pub(super) fn owned_record(dir: &Path, kind: &str, name: &str) -> Option<InstallRecord> {
+    if crate::skills::is_link(dir) {
+        return None;
+    }
+    read_record(dir).filter(|r| r.kind == kind && r.name == name)
+}
+
+// ---------- 操作记录与收尾（ADR 0024 第 14 节状态机） ----------
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum PendingOp {
+    /// 用新版本替换正式目录
+    Replace,
+    /// 卸载
+    Remove,
+}
+
+/// 进行中的替换 / 卸载（`<缓存>/ops/<类>-<名>.json`）。同名同一时刻最多一份：每个操作开头先 [`recover`]。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Pending {
+    op: PendingOp,
+    /// 正式目录改成的临时名 `.<名>.old-<id>`
+    id: String,
+    /// 替换：新版本已就位（旧目录只删不恢复）
+    #[serde(default)]
+    committed: bool,
+}
+
+pub(super) fn pending_path(dirs: &MarketDirs, kind: &str, name: &str) -> PathBuf {
+    dirs.cache.join(OPS_DIR).join(format!("{kind}-{name}.json"))
+}
+
+fn old_dir(parent: &Path, name: &str, id: &str) -> PathBuf {
+    parent.join(format!(".{name}{OLD_MARK}{id}"))
+}
+
+fn write_pending(file: &Path, pending: &Pending, point: &str) -> io::Result<()> {
+    step(point)?;
+    write_durable(
+        file,
+        &serde_json::to_vec(pending).map_err(io::Error::other)?,
+    )
+}
+
+fn remove_pending(file: &Path, point: &str) -> io::Result<()> {
+    step(point)?;
+    match fs::remove_file(file) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// 收尾的结果（对账只用来计数）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Settled {
+    /// 没有进行中的操作
+    Idle,
+    /// 替换没完成：旧版本已改回正式目录
+    RolledBack,
+    /// 替换或卸载已补完
+    Finished,
+}
+
+/// 按操作记录把同名条目收尾到稳定状态（启动对账、同名的每个操作开头、替换与卸载自己的后半段都调用它；幂等）：
+///
+/// - 替换、旧目录不在：要么还没改名、要么已处理完，只删记录；
+/// - 替换、未提交、正式目录不在：新版本没就位，把旧目录改回正式目录；
+/// - 替换、未提交、正式目录在却不是市场安装：归属说不清，什么也不动、报错（下次再看）；
+/// - 替换、已提交或正式目录是市场安装：新版本已就位，先记“已提交”再删旧目录（删不完的留作残留，对账只删不恢复）；
+/// - 卸载：正式目录还在就改名移走，MCP 清掉 `env.json` 里的值，再删旧目录。
+///
+/// 记录只在这些都做完后删除；任何一步失败都保留记录并报错，下次重试或启动时从头再走一遍。
+pub(super) fn recover(dirs: &MarketDirs, kind: &str, name: &str) -> Result<Settled, MarketError> {
+    let journal = pending_path(dirs, kind, name);
+    let mut pending: Pending = match fs::read(&journal) {
+        Ok(raw) => serde_json::from_slice(&raw).map_err(|_| {
+            invalid(format!(
+                "{name} 的操作记录已损坏（{}），请删除该文件后重试",
+                journal.display()
+            ))
+        })?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            sweep_old(dirs, kind, name);
+            return Ok(Settled::Idle);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let parent = kind_dir(dirs, kind);
+    let target = parent.join(name);
+    let old = old_dir(parent, name, &pending.id);
+    let mut settled = Settled::Finished;
+    match pending.op {
+        PendingOp::Replace if present(&old)? => {
+            if !pending.committed && !present(&target)? {
+                step("replace.restore")
+                    .and_then(|()| fs::rename(&old, &target))
+                    .map_err(busy)?;
+                settled = Settled::RolledBack;
+            } else {
+                if !pending.committed {
+                    if owned_record(&target, kind, name).is_none() {
+                        return Err(invalid(format!(
+                            "{name} 的正式目录无法确认归属，保留旧版本 {}",
+                            old.display()
+                        )));
+                    }
+                    pending.committed = true;
+                    write_pending(&journal, &pending, "replace.commit")?;
+                }
+                delete_old(&old, "replace.delete");
+            }
+        }
+        PendingOp::Replace => {}
+        PendingOp::Remove => {
+            if present(&target)? && owned_record(&target, kind, name).is_some() {
+                step("remove.old")
+                    .and_then(|()| fs::rename(&target, &old))
+                    .map_err(busy)?;
+            }
+            if kind == "mcp" {
+                step("remove.env")?;
+                super::mcp::env_set(dirs, name, &Default::default())?;
+            }
+            if present(&old)? {
+                delete_old(&old, "remove.delete");
+            }
+        }
+    }
+    remove_pending(
+        &journal,
+        if pending.op == PendingOp::Remove {
+            "remove.unjournal"
+        } else {
+            "replace.unjournal"
+        },
+    )?;
+    sweep_old(dirs, kind, name);
+    Ok(settled)
+}
+
+/// 没有操作记录时，同名的 `.<名>.old-*`（带匹配 `install.json`）都是处理完、没删干净的旧目录：删除，从不恢复；
+/// 恰好同名的用户目录不碰。返回删掉的个数。
+pub(super) fn sweep_old(dirs: &MarketDirs, kind: &str, name: &str) -> usize {
+    let parent = kind_dir(dirs, kind);
+    let prefix = format!(".{name}{OLD_MARK}");
+    let Ok(read) = fs::read_dir(parent) else {
+        return 0;
+    };
+    if pending_path(dirs, kind, name).exists() {
+        return 0;
+    }
+    let mut cleaned = 0;
+    for item in read.flatten() {
         let path = item.path();
-        if !file_name.starts_with(&prefix)
+        let file_name = item.file_name().to_string_lossy().into_owned();
+        if file_name.len() == prefix.len()
+            || !file_name.starts_with(&prefix)
             || !path.is_dir()
-            || crate::skills::is_link(&path)
-            || path.join(DISCARDED_FILE).exists()
-            || !read_record(&path).is_some_and(|r| r.kind == kind && r.name == name)
+            || owned_record(&path, kind, name).is_none()
         {
             continue;
         }
-        let discarded = parent.join(file_name.replacen(REPLACED_MARK, DISCARDED_MARK, 1));
-        let doomed = mark_discarded(&path, discarded)?;
-        if let Err(e) = remove_record_last(&doomed) {
-            eprintln!("[market] 删除旧版本失败（{}）：{e}", doomed.display());
+        match remove_record_last(&path) {
+            Ok(()) => cleaned += 1,
+            Err(e) => eprintln!("[market] 清理 {} 失败：{e}", path.display()),
         }
     }
-    Ok(())
+    cleaned
+}
+
+/// 删除已不再需要的旧目录；删不完时留作残留（没有操作记录的 `.old-` 目录对账只删不恢复）。
+fn delete_old(old: &Path, point: &str) {
+    if let Err(e) = step(point).and_then(|()| remove_record_last(old)) {
+        eprintln!(
+            "[market] 删除 {} 未完成，下次启动时清理：{e}",
+            old.display()
+        );
+    }
 }
 
 /// `dir` 下的相对路径（`/` 分隔）。
@@ -460,12 +642,12 @@ pub(super) fn entry_for(dirs: &MarketDirs, dir: PathBuf, record: InstallRecord) 
     }
 }
 
-/// 删除市场目录，`install.json` 最后删（“已取代”的标记在它之后）：删到一半中断（文件被占用、进程退出）时，
+/// 删除市场目录，`install.json` 最后删：删到一半中断（文件被占用、进程退出）时，
 /// 留下的残余仍带着安装记录，启动对账能认出它是市场的目录并继续清理（没有记录的目录对账一律不碰）。
 pub(super) fn remove_record_last(dir: &Path) -> io::Result<()> {
     for item in fs::read_dir(dir)? {
         let item = item?;
-        if item.file_name() == INSTALL_FILE || item.file_name() == DISCARDED_FILE {
+        if item.file_name() == INSTALL_FILE {
             continue;
         }
         let path = item.path();
@@ -476,64 +658,88 @@ pub(super) fn remove_record_last(dir: &Path) -> io::Result<()> {
             fs::remove_dir(&path)?;
         }
     }
-    for last in [INSTALL_FILE, DISCARDED_FILE] {
-        match fs::remove_file(dir.join(last)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
+    match fs::remove_file(dir.join(INSTALL_FILE)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
     }
     fs::remove_dir(dir)
 }
 
 /// 卸载：只删市场安装的目录（有匹配的 `install.json`，且不是链接）。MCP 同时删掉 `env.json` 里它的值；
-/// 它在 `mcp.json` 里的条目由前端先删（目录已被手动删掉、只剩 `mcp.json` 条目时这里照常删 `env.json`）。
+/// 它在 `mcp.json` 里的条目由前端先删。
 ///
-/// 顺序：先把目录整体改名为 `.<名>.removed-<时间>`（改名失败说明文件正被使用，安装与保存的值都原样保留），
-/// 再清 `env.json`，最后删目录（`install.json` 最后删）。任何一步之后中断，改名后的目录都带着安装记录，
-/// 启动对账据此补清 `env.json` 并删掉目录。
+/// 先收尾同名上一次中断的操作（替换中断时旧版本先恢复，再按正常卸载走；收不了尾就报错，值原样保留）。正式目录
+/// 不在（MCP 目录被手动删掉、只剩 `mcp.json` 条目）时只幂等地清 `env.json`。否则落盘卸载记录 → 正式目录整体改名
+/// （失败说明文件正被使用：撤掉记录，安装与值都原样保留）→ 其余（清值、删目录、删记录）交给 [`recover`]。
 pub(crate) fn uninstall(dirs: &MarketDirs, kind: &str, name: &str) -> Result<(), MarketError> {
     check_kind(kind, name)?;
-    // 与安装互斥：同名条目的卸载（改名 → 清值）与重新安装不会交错，卸载不会清掉重装刚保存的值
     let _ops = OPS.lock().unwrap_or_else(|p| p.into_inner());
+    recover(dirs, kind, name)?;
     let parent = kind_dir(dirs, kind);
     let target = parent.join(name);
-    match fs::symlink_metadata(&target) {
-        Ok(_) => {}
-        // MCP 的目录已被手动删掉（对账标出的 missing）：前端删掉 mcp.json 条目后在这里清掉 env.json，视为成功
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if kind == "mcp" {
-                return mcp::env_set(dirs, name, &Default::default());
-            }
-            return Err(invalid(format!("{name} 没有安装")));
+    if !present(&target)? {
+        if kind == "mcp" {
+            return mcp::env_set(dirs, name, &Default::default());
         }
-        // 读不出目录信息（如没有权限）：不能当作目录已不在去清值
-        Err(e) => return Err(e.into()),
+        return Err(invalid(format!("{name} 没有安装")));
     }
-    let owned = !crate::skills::is_link(&target)
-        && read_record(&target).is_some_and(|r| r.kind == kind && r.name == name);
-    if !owned {
+    if owned_record(&target, kind, name).is_none() {
         return Err(invalid(format!(
             "{name} 不是从市场安装的，请在{}页签中管理",
             if kind == "mcp" { " MCP " } else { "技能" }
         )));
     }
-    // 新版本在位时，早先替换留下、没能标记的旧版本（`.replaced-`）都已被取代：先标记为只删不恢复，
-    // 免得卸载后对账把它当作中断的替换恢复成正式安装；标记不了就不卸载（什么也没动）
-    discard_superseded(parent, kind, name).map_err(busy)?;
-    // 先整体改名再删：删到一半被占用时不会留下半个目录（改名失败说明文件正被使用，什么也没动）
-    let trash = parent.join(format!(".{name}{REMOVED_MARK}{}", now_secs()));
-    rename(&target, &trash).map_err(busy)?;
-    if kind == "mcp" {
-        // 失败时改名后的目录（带安装记录）留着，启动对账会再清一次
-        mcp::env_set(dirs, name, &Default::default())?;
+    let journal = pending_path(dirs, kind, name);
+    let pending = Pending {
+        op: PendingOp::Remove,
+        id: unique_id(),
+        committed: false,
+    };
+    write_pending(&journal, &pending, "remove.journal")?;
+    if let Err(e) =
+        step("remove.old").and_then(|()| fs::rename(&target, old_dir(parent, name, &pending.id)))
+    {
+        let _ = remove_pending(&journal, "remove.unjournal");
+        return Err(busy(e));
     }
-    if let Err(e) = remove_record_last(&trash) {
-        eprintln!(
-            "[market] 删除 {} 未完成，下次启动时清理：{e}",
-            trash.display()
-        );
-    }
+    // 从这里起卸载已确定：失败时记录留着，启动对账或下一次操作补完
+    recover(dirs, kind, name).map_err(|e| {
+        invalid(format!(
+            "{name} 已移除，但清理没有完成（{e}），重新启动乾元或再次操作时会继续"
+        ))
+    })?;
     Ok(())
+}
+
+/// 前端写好（或开始改写）MCP 的 `mcp.json` 条目时更新安装记录：`pending = true` 表示配置待写（保存值开始前），
+/// `false` 表示 `mcp.json` 已与这个安装一致（同时清掉迁移前的旧目录）。`sha256` 须与当前安装一致，
+/// 不一致说明安装已经变了，拒绝。
+pub(crate) fn config_mark(
+    dirs: &MarketDirs,
+    name: &str,
+    sha256: &str,
+    pending: bool,
+) -> Result<InstalledEntry, MarketError> {
+    check_kind("mcp", name)?;
+    let _ops = OPS.lock().unwrap_or_else(|p| p.into_inner());
+    recover(dirs, "mcp", name)?;
+    let target = dirs.mcp.join(name);
+    let mut record = owned_record(&target, "mcp", name)
+        .filter(|r| r.sha256 == sha256)
+        .ok_or_else(|| invalid(format!("{name} 的安装已变化，请刷新后重试")))?;
+    record.config_pending = pending;
+    if !pending {
+        record.previous_dirs.clear();
+    }
+    let json = serde_json::to_vec_pretty(&record).map_err(io::Error::other)?;
+    step("config.write")?;
+    write_durable(&target.join(INSTALL_FILE), &json)?;
+    Ok(entry_for(dirs, target, record))
+}
+
+/// 本进程内唯一的操作编号（时间 + 进程号 + 计数）。
+fn unique_id() -> String {
+    stage_name()
 }
 
 /// 已安装的市场条目：`<用户根>/skills` 与 `<用户根>/mcp` 下带 `install.json` 的目录，再加上 `mcp.json` 里

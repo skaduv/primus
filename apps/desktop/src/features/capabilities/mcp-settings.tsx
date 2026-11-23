@@ -411,7 +411,7 @@ export function McpSettings() {
                         >
                           <span>
                             <Badge>
-                              {inst.missing || inst.broken
+                              {inst.missing || inst.broken || inst.configPending
                                 ? tmk.brokenBadge
                                 : fill(tmk.fromMarket, { version: inst.version })}
                             </Badge>

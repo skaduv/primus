@@ -504,6 +504,11 @@ export interface Platform {
   marketEnvGet(name: string): Promise<Record<string, string>>;
   /** 整体替换市场 MCP 保存的环境变量（明文保存在本机）；空对象删除记录 */
   marketEnvSet(name: string, values: Record<string, string>): Promise<void>;
+  /**
+   * 市场 MCP 的 `mcp.json` 条目写好（`pending = false`，同时清掉 `previousDirs`）或开始改写（`true`）时更新安装记录的
+   * `configPending`；`sha256` 须与当前安装一致，否则拒绝（安装已变化）
+   */
+  marketConfigMark(name: string, sha256: string, pending: boolean): Promise<MarketInstalled>;
   storageUsage(): Promise<Record<string, number>>;
   storageClean(category: string): Promise<void>;
   diagnosticsExport(options?: Record<string, unknown>): Promise<string>;
@@ -638,6 +643,13 @@ export interface MarketInstalled {
    * 认作这个市场安装（迁移的唯一依据）
    */
   installedDir?: string;
+  /**
+   * MCP：`mcp.json` 还没确认与这个安装一致（装好文件、写配置之前，或保存值的过程中中断）。界面标为已损坏，
+   * 修复即补写配置（ADR 0024 第 14 节）
+   */
+  configPending?: boolean;
+  /** MCP：被这次安装取代的记录里的旧目录（迁移前的安装位置）：配置写好之前，`mcp.json` 里指向它们的条目仍认作这个安装 */
+  previousDirs?: string[];
   /** MCP：内置运行时的绝对路径（`mcp.json` 的 `command`）；运行时缺失时没有 */
   command?: string;
   /** MCP：目录已不在、只剩 `mcp.json` 里指向它的条目（启动对账发现），只能移除或重新安装 */
@@ -800,6 +812,7 @@ export const COMMANDS = {
   marketInstalledList: "market_installed_list",
   marketEnvGet: "market_env_get",
   marketEnvSet: "market_env_set",
+  marketConfigMark: "market_config_mark",
   storageUsage: "storage_usage",
   storageClean: "storage_clean",
   diagnosticsExport: "diagnostics_export",

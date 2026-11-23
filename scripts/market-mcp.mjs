@@ -5,6 +5,7 @@
 //   node scripts/market-mcp.mjs prepare --arch <x64|arm64> --runtime dist/runtime --out market-prebuilt
 //   node scripts/market-mcp.mjs smoke --arch <x64|arm64> --runtime dist/runtime --prebuilt market-prebuilt
 //     [--core dist/agent-core] [--published <已发布 Release 的下载地址>]
+//   （publish 作业：node scripts/build-market.mjs … --prebuilt market-prebuilt --smoked market-prebuilt）
 //
 // - prepare：先用生成器同一个 YAML 解析读出每个 MCP 的 market.yaml，跳过不支持 `--arch` 的条目（`arch` 声明）；
 //   再把 server/（不含 . 开头的项与依赖目录）复制到 `<out>/<arch>/<名>/`，有依赖的再装依赖：
@@ -16,9 +17,11 @@
 //   1. 直接按 MCP stdio 协议拉起：initialize → tools/list，至少列出一个工具；
 //   2. 给出 --core 时再用 Core 命令行 `cli.js mcp list --json`（临时的 PRIMUS_CODING_AGENT_DIR）实测：
 //      状态为 connected 且列出工具。
-//   3. 给出 --published 时，发布会沿用的已发布安装包（同名同版本、源码 SHA-256 未变，生成器不重新打包）同样
-//      下载、核对大小与 SHA-256、解压后做第 1、2 步，免得依赖或内置运行时变了而旧包已无法启动却照常发布。
-//   任何一个 MCP 失败即退出码 1（mcp 作业失败，publish 作业不会运行）。
+//   冒烟对象由“发布计划”决定：带上 --published 的已发布索引跑一次生成器（与 publish 作业同一套判断，先决定沿用
+//   再查新包大小），发布新包的条目把生成器输出的 ZIP 解压到独立目录后冒烟（冒烟的就是要上传的字节，压缩时排除的
+//   文件如 node_modules/.bin 不会让冒烟误过），沿用已发布包的条目下载、核对大小与 SHA-256、解压后同样冒烟。
+//   全部通过后把新包的文件名与 SHA-256 写进 `<prebuilt>/<arch>/smoked-<arch>.json`，随预装工件交给 publish 作业，
+//   生成器（--smoked）只发布与之一致的字节。任何一个 MCP 失败即退出码 1（mcp 作业失败，publish 作业不会运行）。
 // 单测：scripts/market-mcp.test.ts（用当前 node 实测示例条目）。
 
 import { spawn, spawnSync } from "node:child_process";
@@ -42,7 +45,6 @@ import {
   MARKET_ARCHES,
   MARKET_PACKAGE_LIMITS,
   marketMcpServerEntry,
-  parseMarketIndex,
 } from "../packages/protocol/src/market.ts";
 import {
   archivePathOk,
@@ -51,6 +53,7 @@ import {
   manifestArches,
   nodeDependencyNames,
   readManifest,
+  smokedFile,
 } from "./build-market.mjs";
 
 /** 冒烟时给声明的环境变量填的占位值（不是真实 Key；需要 Key 的 MCP 在 tools/list 阶段不应校验它） */
@@ -123,18 +126,35 @@ function readText(file) {
   return readFileSync(file, "utf8").replace(/^\uFEFF/, "");
 }
 
-/** 列出仓库里支持 `arch` 的 MCP 条目与模板（经生成器同一套校验，含预装副本的核对） */
-export function mcpEntries(root, prebuilt, arch) {
-  const { index } = buildMarket({ root, generatedAt: 0, prebuilt, onlyArch: arch });
+/**
+ * 本次发布对 `arch` 的计划：与 publish 作业的生成器同一次判断（带上已发布的索引 `previous`，没有时为首次发布）——
+ * 先决定沿用，只对要发布的新包检查大小。返回支持 `arch` 的每个 MCP：{ name, title, version, template, pkg,
+ * zip }，`zip` 为要发布的新包字节（生成器的输出），沿用已发布的包时为 null（`pkg` 是已发布的那个）
+ */
+export function smokePlan({ root, prebuilt, arch, previous }) {
+  const { index, files } = buildMarket({
+    root,
+    generatedAt: 0,
+    prebuilt,
+    onlyArch: arch,
+    previous: previous ?? undefined,
+  });
+  const output = new Map(files.map((f) => [f.name, f.data]));
   return index.entries
     .filter((e) => e.kind === "mcp")
-    .map((e) => ({
-      name: e.name,
-      title: localized(e.title),
-      version: e.versions[0].version,
-      sourceSha256: e.versions[0].sourceSha256,
-      template: e.versions[0].mcp,
-    }));
+    .map((e) => {
+      // 版本只增不减：仓库里的当前版本总是排在最前
+      const v = e.versions[0];
+      const pkg = v.packages[arch];
+      return {
+        name: e.name,
+        title: localized(e.title),
+        version: v.version,
+        template: v.mcp,
+        pkg,
+        zip: output.get(pkg.file) ?? null,
+      };
+    });
 }
 
 /** prepare：复制 server/ 并装依赖到 `<out>/<arch>/<名>/`；清单不支持 `arch` 的条目跳过 */
@@ -360,40 +380,61 @@ async function smokeOne(name, template, dir, { runtimeDir, core, command }) {
 
 const errorMessage = (e) => (e instanceof Error ? e.message : String(e));
 
-/** smoke：逐个冒烟，返回 [{ name, tools?, error? }] */
-export async function smoke({ root, arch, runtimeDir, prebuilt, core, command }) {
+/**
+ * smoke：按发布计划逐个冒烟（`previous` 为已发布的 index.json 原文对象，没有时为首次发布；`download(file)` 取已发布的
+ * 附件，返回字节或 null）。新包解压生成器输出的 ZIP、沿用的包解压下载并核对过的 ZIP，都在独立目录里冒烟。
+ * 返回 [{ name, reused?, tools?, error?, file?, sha256? }]（新包带文件名与 SHA-256，写进冒烟记录）
+ */
+export async function smoke({
+  root,
+  arch,
+  runtimeDir,
+  prebuilt,
+  core,
+  command,
+  previous = null,
+  download = async () => null,
+}) {
   const results = [];
-  for (const { name, template } of mcpEntries(root, prebuilt, arch)) {
-    try {
-      const tools = await smokeOne(name, template, resolve(prebuilt, arch, name), {
-        runtimeDir,
-        core,
-        command,
-      });
-      results.push({ name, tools });
-    } catch (e) {
-      results.push({ name, error: errorMessage(e) });
+  const work = mkdtempSync(join(tmpdir(), "primus-market-smoke-pkg-"));
+  try {
+    for (const { name, template, pkg, zip } of smokePlan({ root, prebuilt, arch, previous })) {
+      const reused = zip === null;
+      try {
+        let data = zip;
+        if (reused) {
+          data = await download(pkg.file);
+          if (!data) throw new Error(`已发布的 Release 上没有 ${pkg.file}`);
+          if (data.length !== pkg.size || sha256(data) !== pkg.sha256)
+            throw new Error(`已发布的 ${pkg.file} 大小或 SHA-256 与索引不符`);
+        }
+        const dir = join(work, name);
+        extractPackage(data, dir);
+        const tools = await smokeOne(name, template, dir, { runtimeDir, core, command });
+        results.push(
+          reused
+            ? { name, reused: true, tools }
+            : { name, tools, file: pkg.file, sha256: pkg.sha256 },
+        );
+      } catch (e) {
+        results.push(
+          reused
+            ? { name, reused: true, error: `沿用的已发布安装包 ${pkg.file}：${errorMessage(e)}` }
+            : { name, error: errorMessage(e) },
+        );
+      }
     }
+  } finally {
+    rmSync(work, { recursive: true, force: true });
   }
   return results;
 }
 
-/**
- * 发布时会沿用的已发布安装包：与生成器（build-market.mjs）的判断一致，同名同版本、已发布版本记下的 sourceSha256 与
- * 仓库源码相同，且已发布的版本有 `arch` 的包。返回 [{ name, template（仓库里当前的模板，即发布后索引里的写法）, pkg }]
- */
-export function reusedPackages(entries, previous, arch) {
-  const published = new Map(
-    (previous?.entries ?? []).filter((e) => e.kind === "mcp").map((e) => [e.name, e]),
+/** 冒烟记录：通过冒烟的新包 → SHA-256（publish 作业的生成器只发布与之一致的字节） */
+export function smokedRecord(results) {
+  return Object.fromEntries(
+    results.filter((r) => !r.reused && !r.error && r.file).map((r) => [r.file, r.sha256]),
   );
-  const out = [];
-  for (const e of entries) {
-    const same = published.get(e.name)?.versions.find((v) => v.version === e.version);
-    const pkg = same?.packages?.[arch];
-    if (pkg && same.sourceSha256 && same.sourceSha256 === e.sourceSha256)
-      out.push({ name: e.name, template: e.template, pkg });
-  }
-  return out;
 }
 
 /**
@@ -460,51 +501,6 @@ export async function fetchPublished(base, file, maxBytes) {
   return data;
 }
 
-/**
- * 冒烟发布会沿用的已发布安装包（`previous` 为已发布的 index.json 原文对象，没有时什么也不做）：下载（`download(file)`
- * 返回字节或 null），核对大小与 SHA-256，解压到临时目录，再做与新包相同的冒烟。返回 [{ name, reused: true, tools?, error? }]
- */
-export async function smokeReused({
-  root,
-  arch,
-  runtimeDir,
-  prebuilt,
-  core,
-  command,
-  previous,
-  download,
-}) {
-  if (!previous) return [];
-  const parsed = parseMarketIndex(previous);
-  if (!parsed.ok) throw new Error(`已发布的索引无法解析：${parsed.errors.join("；")}`);
-  const reused = reusedPackages(mcpEntries(root, prebuilt, arch), parsed.index, arch);
-  const results = [];
-  const work = mkdtempSync(join(tmpdir(), "primus-market-reused-"));
-  try {
-    for (const { name, template, pkg } of reused) {
-      try {
-        const data = await download(pkg.file);
-        if (!data) throw new Error(`已发布的 Release 上没有 ${pkg.file}`);
-        if (data.length !== pkg.size || sha256(data) !== pkg.sha256)
-          throw new Error(`已发布的 ${pkg.file} 大小或 SHA-256 与索引不符`);
-        const dir = join(work, arch, name);
-        extractPackage(data, dir);
-        const tools = await smokeOne(name, template, dir, { runtimeDir, core, command });
-        results.push({ name, reused: true, tools });
-      } catch (e) {
-        results.push({
-          name,
-          reused: true,
-          error: `沿用的已发布安装包 ${pkg.file}：${errorMessage(e)}`,
-        });
-      }
-    }
-  } finally {
-    rmSync(work, { recursive: true, force: true });
-  }
-  return results;
-}
-
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 
 export function parseArgs(argv) {
@@ -545,26 +541,23 @@ async function main() {
     console.error(`✓ ${opts.arch}：预装 ${done.length} 个 MCP（${done.join("、") || "无"}）`);
     return;
   }
-  const common = {
+  // 已发布的索引：404（Release 或索引还不存在）为首次发布，没有可沿用的包；其他错误一律失败
+  const raw = opts.published
+    ? await fetchPublished(opts.published, "index.json", MAX_PUBLISHED_INDEX)
+    : null;
+  const prebuilt = resolve(opts.prebuilt);
+  const results = await smoke({
     root,
     arch: opts.arch,
     runtimeDir,
-    prebuilt: resolve(opts.prebuilt),
+    prebuilt,
     core: opts.core ? resolve(opts.core) : undefined,
-  };
-  const results = await smoke(common);
-  if (opts.published) {
-    // 已发布的索引：404（Release 或索引还不存在）为首次发布，没有可沿用的包；其他错误一律失败
-    const raw = await fetchPublished(opts.published, "index.json", MAX_PUBLISHED_INDEX);
-    const previous = raw ? JSON.parse(raw.toString("utf8")) : null;
-    results.push(
-      ...(await smokeReused({
-        ...common,
-        previous,
-        download: (file) => fetchPublished(opts.published, file, MARKET_PACKAGE_LIMITS.mcp),
-      })),
-    );
-  }
+    previous: raw ? JSON.parse(raw.toString("utf8")) : null,
+    download: (file) =>
+      opts.published
+        ? fetchPublished(opts.published, file, MARKET_PACKAGE_LIMITS.mcp)
+        : Promise.resolve(null),
+  });
   let failed = 0;
   for (const r of results) {
     const label = r.reused ? `${r.name}（沿用的已发布包）` : r.name;
@@ -574,6 +567,10 @@ async function main() {
     } else console.error(`✓ ${label}：${r.tools.join("、")}`);
   }
   if (failed) process.exit(1);
+  // 全部通过才写冒烟记录：publish 作业只发布这里记下的新包字节
+  const record = join(prebuilt, opts.arch, smokedFile(opts.arch));
+  mkdirSync(dirname(record), { recursive: true });
+  writeFileSync(record, `${JSON.stringify(smokedRecord(results), null, 2)}\n`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

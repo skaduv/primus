@@ -21,8 +21,9 @@ import {
   runtimeExe,
   SMOKE_PLACEHOLDER,
   smoke,
+  smokedRecord,
   smokeEntry,
-  smokeReused,
+  smokePlan,
   smokeStdio,
 } from "./market-mcp.mjs";
 
@@ -191,14 +192,20 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
       command: () => process.execPath,
     });
     const byName = Object.fromEntries(results.map((r: { name: string }) => [r.name, r]));
-    expect(byName.datetime).toEqual({
+    // 首次发布：冒烟的是生成器输出的 ZIP（解压后），记下要发布的文件名与 SHA-256
+    expect(byName.datetime).toMatchObject({
       name: "datetime",
       tools: ["current_time", "format_time", "date_diff"],
+      file: "mcp-datetime-1.0.0-x64.zip",
     });
-    expect(byName["amap-weather"]).toEqual({
+    expect(byName.datetime.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(byName["amap-weather"]).toMatchObject({
       name: "amap-weather",
       tools: ["weather_now", "weather_forecast"],
     });
+    expect(Object.keys(smokedRecord(results)).sort()).toEqual(
+      results.map((r: { file: string }) => r.file).sort(),
+    );
   });
 
   it("沿用的已发布安装包：核对 SHA-256、解压后同样冒烟，启动不了或字节不符时失败", async () => {
@@ -217,9 +224,11 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
       runtimeDir: "R",
       command: () => process.execPath,
     };
-    // 没有已发布的索引：没有可沿用的包
-    expect(await smokeReused({ ...base, previous: null, download: async () => null })).toEqual([]);
-    const ok = await smokeReused({
+    // 没有已发布的索引：首次发布，冒烟新包
+    const [fresh] = await smoke({ ...base, previous: null });
+    expect(fresh).toMatchObject({ name: "clock", file: "mcp-clock-1.0.0-x64.zip" });
+    expect(fresh.reused).toBeUndefined();
+    const ok = await smoke({
       ...base,
       previous: published.index,
       download: async (file: string) => assets.get(file) ?? null,
@@ -227,6 +236,7 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
     expect(ok).toEqual([
       { name: "clock", reused: true, tools: ["current_time", "format_time", "date_diff"] },
     ]);
+    expect(smokedRecord(ok)).toEqual({});
 
     // 已发布的旧包（源码 SHA-256 与仓库相同、会被沿用）已经启动不了：失败
     const brokenRoot = temp();
@@ -241,7 +251,7 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
     const brokenAssets = new Map(
       broken.files.map((f: { name: string; data: Buffer }) => [f.name, f.data]),
     );
-    const [bad] = await smokeReused({
+    const [bad] = await smoke({
       ...base,
       previous: brokenIndex,
       download: async (file: string) => brokenAssets.get(file) ?? null,
@@ -250,24 +260,70 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
     expect(bad.error).toContain("提前退出");
 
     // 下载到的字节与索引不符、或 Release 上没有：失败
-    const [tampered] = await smokeReused({
+    const [tampered] = await smoke({
       ...base,
       previous: published.index,
       download: async () => Buffer.from("x"),
     });
     expect(tampered.error).toContain("SHA-256");
-    const [gone] = await smokeReused({
-      ...base,
-      previous: published.index,
-      download: async () => null,
-    });
+    const [gone] = await smoke({ ...base, previous: published.index, download: async () => null });
     expect(gone.error).toContain("没有");
 
-    // 版本升了（源码变了）：不沿用，不冒烟旧包
+    // 版本升了（源码变了）：不沿用，冒烟新包，不下载旧包
     write(root, { "mcp/clock/market.yaml": yaml.replace("1.0.0", "1.1.0") });
-    expect(
-      await smokeReused({ ...base, previous: published.index, download: async () => null }),
-    ).toEqual([]);
+    const [bumped] = await smoke({
+      ...base,
+      previous: published.index,
+      download: async () => {
+        throw new Error("不应下载");
+      },
+    });
+    expect(bumped).toMatchObject({ name: "clock", file: "mcp-clock-1.1.0-x64.zip" });
+    expect(bumped.error).toBeUndefined();
+  });
+
+  it("发布计划：可沿用已发布的包时不冒烟重装出的包；新包冒烟的是生成器输出的 ZIP，压缩时排除的文件不会让冒烟误过", async () => {
+    const root = temp();
+    const prebuilt = temp();
+    const yaml =
+      "title: 依赖\ndescription: x\nversion: 1.0.0\ncategory: life\nruntime: node\nentry: index.mjs\narch: [x64]\n";
+    // 入口依赖 node_modules/.bin 里的文件：预装目录里有，但生成器打包时排除 .bin
+    const entrySrc =
+      'import { readFileSync } from "node:fs";\nreadFileSync(new URL("./node_modules/.bin/helper", import.meta.url));\n' +
+      readFileSync(join(repoRoot, "mcp/datetime/server/index.mjs"), "utf8");
+    const pkgJson = JSON.stringify({ name: "dep", dependencies: { helper: "1.0.0" } });
+    write(root, {
+      "mcp/dep/market.yaml": yaml,
+      "mcp/dep/server/index.mjs": entrySrc,
+      "mcp/dep/server/package.json": pkgJson,
+      "mcp/dep/server/package-lock.json": "{}",
+    });
+    write(prebuilt, {
+      "x64/dep/index.mjs": entrySrc,
+      "x64/dep/package.json": pkgJson,
+      "x64/dep/package-lock.json": "{}",
+      "x64/dep/node_modules/helper/index.js": "",
+      "x64/dep/node_modules/.bin/helper": "#!/bin/sh\n",
+    });
+    const base = { root, arch: "x64", runtimeDir: "R", prebuilt, command: () => process.execPath };
+    const [res] = await smoke({ ...base });
+    expect(res.error).toContain("提前退出");
+    expect(smokedRecord([res])).toEqual({});
+
+    // 源码与架构没变：按发布计划沿用已发布的包，本次重装出的包不冒烟、不查大小（大小规则见 build-market.test.ts）
+    const ok = temp();
+    write(ok, {
+      "mcp/dep/market.yaml": yaml,
+      "mcp/dep/server/index.mjs": readFileSync(
+        join(repoRoot, "mcp/datetime/server/index.mjs"),
+        "utf8",
+      ),
+    });
+    const published = buildMarket({ root: ok, generatedAt: 1 });
+    const plan = smokePlan({ root: ok, arch: "x64", previous: published.index });
+    expect(plan.map((p: { zip: unknown }) => p.zip)).toEqual([null]);
+    // 首次发布（没有已发布的索引）时生成器照常检查新包，超过上限就失败（见 build-market.test.ts）
+    expect(smokePlan({ root: ok, arch: "x64", previous: null })[0].zip).toBeInstanceOf(Buffer);
   });
 
   it("解压安装包：拒绝不安全的路径与 CRC 不符", () => {

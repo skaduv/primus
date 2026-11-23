@@ -185,6 +185,8 @@ export function createTauriPlatform(): Platform {
     marketInstalledList: () => call("marketInstalledList"),
     marketEnvGet: (name) => call("marketEnvGet", { name }),
     marketEnvSet: (name, values) => call("marketEnvSet", { name, values }),
+    marketConfigMark: (name, sha256, pending) =>
+      call("marketConfigMark", { name, sha256, pending }),
     storageUsage: () => call("storageUsage"),
     storageClean: (category) => call("storageClean", { category }),
     diagnosticsExport: (options) => call("diagnosticsExport", { options }),

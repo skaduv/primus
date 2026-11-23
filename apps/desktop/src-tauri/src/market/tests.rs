@@ -466,6 +466,8 @@ fn write_record(dir: &Path, kind: &str, name: &str) {
         entry: None,
         server: None,
         installed_dir: None,
+        config_pending: false,
+        previous_dirs: Vec::new(),
     };
     fs::write(dir.join(INSTALL_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
 }
@@ -496,120 +498,6 @@ fn env_json_rejects_a_file_over_the_size_limit_and_keeps_the_old_one() {
 }
 
 #[test]
-fn reconcile_restores_interrupted_replacement_and_cleans_leftovers() {
-    let (root, d) = dirs("reconcile");
-    let zip = mcp_zip(&[]);
-    install(&d, "mcp", "demo", "1.0.0", &mcp_located(&zip), &zip).unwrap();
-    // 模拟替换中断：旧版本已改名、新版本没就位
-    fs::rename(d.mcp.join("demo"), d.mcp.join(".demo.replaced-123")).unwrap();
-    // 替换后没删掉的旧版本、卸载中断（删到一半，只剩记录）的目录、暂存
-    install(&d, "mcp", "keep", "1.0.0", &mcp_located(&zip), &zip).unwrap();
-    write_record(&d.mcp.join(".keep.replaced-9"), "mcp", "keep");
-    write_record(&d.skills.join(".gone.removed-1"), "skill", "gone");
-    fs::create_dir_all(d.skills.join(".gone.removed-1/x")).unwrap();
-    write_record(&d.skills.join(".half.removed-2"), "skill", "half");
-    fs::create_dir_all(d.tmp.join("market-stage/1-a-0/root")).unwrap();
-    // 不是我们的命名、或同名却没有匹配的安装记录（用户自己的目录）：不碰
-    fs::create_dir_all(d.mcp.join(".git")).unwrap();
-    fs::create_dir_all(d.mcp.join(".notes.removed-archive/old")).unwrap();
-    fs::create_dir_all(d.skills.join(".notes.replaced-1")).unwrap();
-    write_record(&d.mcp.join(".other.removed-3"), "mcp", "different");
-    write_record(&d.skills.join(".kind.removed-4"), "mcp", "kind");
-    let done = reconcile(&d);
-    assert_eq!(done.restored, 1);
-    assert_eq!(done.cleaned, 4);
-    assert!(read_record(&d.mcp.join("demo")).is_some());
-    assert!(read_record(&d.mcp.join("keep")).is_some());
-    assert!(!d.mcp.join(".keep.replaced-9").exists());
-    assert!(!d.skills.join(".gone.removed-1").exists());
-    assert!(!d.skills.join(".half.removed-2").exists());
-    assert!(d.mcp.join(".git").exists());
-    assert!(d.mcp.join(".notes.removed-archive/old").exists());
-    assert!(d.skills.join(".notes.replaced-1").exists());
-    assert!(
-        !d.skills.join("notes").exists(),
-        "没有记录的目录不当作旧版本恢复"
-    );
-    assert!(d.mcp.join(".other.removed-3").exists());
-    assert!(d.skills.join(".kind.removed-4").exists());
-    assert_eq!(fs::read_dir(d.tmp.join("market-stage")).unwrap().count(), 0);
-    assert_eq!(reconcile(&d), super::mcp::Reconciled::default());
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn reconcile_finishes_an_interrupted_mcp_uninstall() {
-    let (root, d) = dirs("reconcile-uninstall");
-    let zip = mcp_zip(&[]);
-    let values = std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]);
-    for name in ["demo", "again", "other"] {
-        install(&d, "mcp", name, "1.0.0", &mcp_located(&zip), &zip).unwrap();
-        env_set(&d, name, &values).unwrap();
-    }
-    // 卸载改名之后、清 env.json 之前中断
-    fs::rename(d.mcp.join("demo"), d.mcp.join(".demo.removed-5")).unwrap();
-    // 卸载中断后又重新安装了同名条目：env.json 里是新安装的值，不清
-    write_record(&d.mcp.join(".again.removed-3"), "mcp", "again");
-    let done = reconcile(&d);
-    assert_eq!(done.cleaned, 2);
-    assert!(env_get(&d, "demo").unwrap().is_empty());
-    assert!(!d.mcp.join(".demo.removed-5").exists());
-    assert_eq!(env_get(&d, "again").unwrap(), values);
-    assert!(read_record(&d.mcp.join("again")).is_some());
-    assert_eq!(env_get(&d, "other").unwrap(), values);
-
-    // 清 env.json 失败时卸载报错，改名后的目录（带记录）留着；对账在能写入后补清，再删目录
-    fs::write(d.cache.join("env.json"), "not json").unwrap();
-    assert!(uninstall(&d, "mcp", "other").is_err());
-    assert!(!d.mcp.join("other").exists());
-    assert_eq!(reconcile(&d).cleaned, 0, "清不掉值时不删目录，下次启动再试");
-    let leftover = fs::read_dir(&d.mcp)
-        .unwrap()
-        .flatten()
-        .find(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with(".other.removed-")
-        })
-        .expect("改名后的目录还在")
-        .path();
-    let restored = std::collections::BTreeMap::from([("other".to_owned(), values.clone())]);
-    fs::write(
-        d.cache.join("env.json"),
-        serde_json::to_vec(&restored).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(reconcile(&d).cleaned, 1);
-    assert!(!leftover.exists());
-    assert!(env_get(&d, "other").unwrap().is_empty());
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn reconcile_restores_before_clearing_and_never_restores_discarded_versions() {
-    let (root, d) = dirs("reconcile-order");
-    let values = std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]);
-    env_set(&d, "demo", &values).unwrap();
-    // 早先的卸载残留，之后重新安装并在升级改名时中断：正式目录不在，只有待恢复的旧版本
-    write_record(&d.mcp.join(".demo.removed-1"), "mcp", "demo");
-    write_record(&d.mcp.join(".demo.replaced-2"), "mcp", "demo");
-    // 已被新版本取代、没删完的旧版本：即使正式目录不在也不恢复
-    write_record(&d.mcp.join(".old.discarded-3"), "mcp", "old");
-    let done = reconcile(&d);
-    assert_eq!(done.restored, 1);
-    assert_eq!(done.cleaned, 2);
-    assert!(read_record(&d.mcp.join("demo")).is_some());
-    assert_eq!(
-        env_get(&d, "demo").unwrap(),
-        values,
-        "恢复的安装保留保存的值"
-    );
-    assert!(!d.mcp.join("old").exists());
-    assert!(!d.mcp.join(".old.discarded-3").exists());
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
 fn env_json_errors_do_not_echo_saved_values() {
     let (root, d) = dirs("env-leak");
     fs::create_dir_all(&d.cache).unwrap();
@@ -620,139 +508,369 @@ fn env_json_errors_do_not_echo_saved_values() {
     fs::remove_dir_all(root).unwrap();
 }
 
-/// 本线程内让目标文件名含这些片段的改名、写标记失败（注入的错误，与进程权限无关）。
-fn failing<T>(marks: &[&'static str], f: impl FnOnce() -> T) -> T {
-    super::fault::FAIL.with(|v| *v.borrow_mut() = marks.to_vec());
-    let out = f();
+// ---------- 替换 / 卸载状态机（ADR 0024 第 14 节）：逐个故障点、逐种中断方式 ----------
+
+/// 故障方式：这一步返回错误（调用方照常处理），或进程在这一步之前崩溃（什么也不收拾）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    Fail,
+    Crash,
+}
+
+/// 之后怎样回到稳定状态：重新启动（对账）后再操作，或直接再操作一次（操作开头的收尾）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settle {
+    Reconcile,
+    Retry,
+}
+
+/// 在 `fail` 的步骤上注入错误、在 `crash` 的步骤前模拟崩溃，运行 `f`；崩溃时返回 None。
+fn faulted<T>(
+    fail: &[&'static str],
+    crash: Option<&'static str>,
+    f: impl FnOnce() -> T,
+) -> Option<T> {
+    super::fault::FAIL.with(|v| *v.borrow_mut() = fail.to_vec());
+    super::fault::CRASH.with(|c| c.set(crash));
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok();
     super::fault::FAIL.with(|v| v.borrow_mut().clear());
+    super::fault::CRASH.with(|c| c.set(None));
     out
 }
 
-#[test]
-fn uninstall_keeps_install_and_env_when_the_rename_fails() {
-    let (root, d) = dirs("uninstall-busy");
-    let zip = mcp_zip(&[]);
-    install(&d, "mcp", "demo", "1.0.0", &mcp_located(&zip), &zip).unwrap();
-    let values = std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]);
-    env_set(&d, "demo", &values).unwrap();
-    let result = failing(&[REMOVED_MARK], || uninstall(&d, "mcp", "demo"));
-    assert!(result.is_err());
-    assert!(read_record(&d.mcp.join("demo")).is_some());
-    assert_eq!(env_get(&d, "demo").unwrap(), values);
-    fs::remove_dir_all(root).unwrap();
+/// `name` 的 `.<名>.old-*` 临时目录。
+fn old_dirs(d: &MarketDirs, name: &str) -> Vec<PathBuf> {
+    let prefix = format!(".{name}.old-");
+    fs::read_dir(&d.mcp)
+        .map(|r| {
+            r.flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
-fn leftovers(dir: &Path, prefix: &str) -> Vec<PathBuf> {
-    fs::read_dir(dir)
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
-        .map(|e| e.path())
-        .collect()
+fn journal(d: &MarketDirs, name: &str) -> PathBuf {
+    d.cache.join("ops").join(format!("mcp-{name}.json"))
 }
 
-#[test]
-fn replacement_marks_the_old_version_before_deleting_it() {
-    let (root, d) = dirs("discard-mark");
-    let zip = mcp_zip(&[]);
-    install(&d, "mcp", "demo", "1.0.0", &mcp_located(&zip), &zip).unwrap();
-    // 改不成 .discarded- 名字：写标记文件后照常删除
-    failing(&[DISCARDED_MARK], || {
-        install(&d, "mcp", "demo", "1.1.0", &mcp_located(&zip), &zip).unwrap()
-    });
-    assert_eq!(read_record(&d.mcp.join("demo")).unwrap().version, "1.1.0");
-    assert!(leftovers(&d.mcp, ".demo.").is_empty());
-
-    // 改名与写标记都失败：一个文件都不删，旧版本整个留着；对账看到新版本已就位，先标记再删，不恢复
-    failing(&[DISCARDED_MARK, DISCARDED_FILE], || {
-        install(&d, "mcp", "demo", "1.2.0", &mcp_located(&zip), &zip).unwrap()
-    });
-    let kept = leftovers(&d.mcp, ".demo.replaced-");
-    assert_eq!(kept.len(), 1);
+/// 稳定状态：没有操作记录、没有临时目录；返回正式目录的版本（不在时为 None），并核对目录内容与记录一致。
+fn settled_version(d: &MarketDirs, name: &str) -> Option<String> {
+    assert!(!journal(d, name).exists(), "操作记录已收尾");
+    assert!(old_dirs(d, name).is_empty(), "没有临时目录");
+    let target = d.mcp.join(name);
+    let record = read_record(&target)?;
+    let marker = format!("server/v{}.txt", record.version);
     assert!(
-        kept[0].join("server/index.mjs").is_file(),
-        "标记失败时不开始删除"
+        target.join(&marker).is_file(),
+        "目录内容是 {}",
+        record.version
     );
-    assert_eq!(
-        failing(&[DISCARDED_MARK, DISCARDED_FILE], || reconcile(&d)),
-        super::mcp::Reconciled::default(),
-        "对账也标记不了时原样保留"
-    );
-    assert!(kept[0].join("server/index.mjs").is_file());
-    let done = reconcile(&d);
-    assert_eq!((done.restored, done.cleaned), (0, 1));
-    assert!(leftovers(&d.mcp, ".demo.").is_empty());
-    assert_eq!(read_record(&d.mcp.join("demo")).unwrap().version, "1.2.0");
-
-    // 标记都失败后用户卸载新版本：卸载先标记旧版本，标记不了就不卸载（什么也没动）；标记成了才卸载，
-    // 之后对账也不会把旧版本恢复成正式安装
-    failing(&[DISCARDED_MARK, DISCARDED_FILE], || {
-        install(&d, "mcp", "demo", "1.3.0", &mcp_located(&zip), &zip).unwrap()
-    });
-    assert_eq!(leftovers(&d.mcp, ".demo.replaced-").len(), 1);
-    // 再次替换前也先标记更早的旧版本，标记不了就不替换（当前版本原样保留）
-    let again = failing(&[DISCARDED_MARK, DISCARDED_FILE], || {
-        install(&d, "mcp", "demo", "1.4.0", &mcp_located(&zip), &zip)
-    });
-    assert!(again.is_err());
-    assert_eq!(read_record(&d.mcp.join("demo")).unwrap().version, "1.3.0");
-    let err = failing(&[DISCARDED_MARK, DISCARDED_FILE], || {
-        uninstall(&d, "mcp", "demo")
-    });
-    assert!(err.is_err());
-    assert_eq!(read_record(&d.mcp.join("demo")).unwrap().version, "1.3.0");
-    assert_eq!(leftovers(&d.mcp, ".demo.replaced-").len(), 1);
-    uninstall(&d, "mcp", "demo").unwrap();
-    assert_eq!(reconcile(&d).restored, 0);
-    assert!(!d.mcp.join("demo").exists());
-    assert!(leftovers(&d.mcp, ".demo.").is_empty());
-
-    // 替换中断后正式路径上出现了用户自己的目录（没有安装记录）：新版本未必就位，保留可恢复的旧版本
-    write_record(&d.mcp.join(".demo.replaced-8"), "mcp", "demo");
-    fs::create_dir_all(d.mcp.join("demo")).unwrap();
-    assert_eq!(reconcile(&d), super::mcp::Reconciled::default());
-    assert!(d.mcp.join(".demo.replaced-8").exists());
-    fs::remove_dir_all(root).unwrap();
+    Some(record.version)
 }
 
-#[test]
-fn reconcile_never_restores_a_marked_old_version() {
-    let (root, d) = dirs("discard-file");
-    // 替换完成后只写了标记、删到一半中断，之后用户卸载了新版本：正式目录不在，也不恢复残缺的旧版本
-    write_record(&d.mcp.join(".demo.replaced-7"), "mcp", "demo");
-    fs::write(d.mcp.join(".demo.replaced-7").join(DISCARDED_FILE), b"").unwrap();
-    let done = reconcile(&d);
-    assert_eq!((done.restored, done.cleaned), (0, 1));
-    assert!(!d.mcp.join("demo").exists());
-    assert!(!d.mcp.join(".demo.replaced-7").exists());
-    fs::remove_dir_all(root).unwrap();
+fn versioned_zip(version: &str) -> Vec<u8> {
+    let marker = format!("server/v{version}.txt");
+    mcp_zip(&[(marker.as_str(), version.as_bytes())])
 }
 
+const REPLACE_POINTS: [&str; 7] = [
+    "replace.journal",
+    "replace.old",
+    "replace.new",
+    "replace.restore",
+    "replace.commit",
+    "replace.delete",
+    "replace.unjournal",
+];
+
 #[test]
-fn reconcile_keeps_the_uninstall_record_until_the_values_are_settled() {
-    let (root, d) = dirs("removed-pending");
+fn replacement_recovers_from_every_failure_and_crash_point() {
     let values = std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]);
-    env_set(&d, "pend", &values).unwrap();
-    write_record(&d.mcp.join(".pend.removed-1"), "mcp", "pend");
-    write_record(&d.mcp.join(".pend.replaced-2"), "mcp", "pend");
-    // 旧版本恢复失败：值不清，卸载记录也留着
-    let done = failing(&["pend"], || reconcile(&d));
-    assert_eq!(done, super::mcp::Reconciled::default());
-    assert!(d.mcp.join(".pend.removed-1").exists());
-    assert_eq!(env_get(&d, "pend").unwrap(), values);
-    // 恢复成功后正式安装在：值归它，只删卸载记录
-    let done = reconcile(&d);
-    assert_eq!((done.restored, done.cleaned), (1, 1));
-    assert!(!d.mcp.join(".pend.removed-1").exists());
-    assert_eq!(env_get(&d, "pend").unwrap(), values);
+    let (v1, v2) = (versioned_zip("1.0.0"), versioned_zip("2.0.0"));
+    for (i, point) in REPLACE_POINTS.into_iter().enumerate() {
+        for fault in [Fault::Fail, Fault::Crash] {
+            for settle in [Settle::Reconcile, Settle::Retry] {
+                let case = format!("{point} {fault:?} {settle:?}");
+                let (root, d) = dirs(&format!("replace-{i}-{fault:?}-{settle:?}"));
+                install(&d, "mcp", "demo", "1.0.0", &mcp_located(&v1), &v1).unwrap();
+                env_set(&d, "demo", &values).unwrap();
+                // 走到“改回旧目录”需要新版本没就位
+                let mut fail = vec![];
+                if point == "replace.restore" {
+                    fail.push("replace.new");
+                }
+                let crash = match fault {
+                    Fault::Fail => {
+                        fail.push(point);
+                        None
+                    }
+                    Fault::Crash => Some(point),
+                };
+                let result = faulted(&fail, crash, || {
+                    install(&d, "mcp", "demo", "2.0.0", &mcp_located(&v2), &v2)
+                });
+                // 新版本已就位之后的失败不影响结果；之前的失败报错，旧版本原样在（或已记下待恢复）
+                let swapped = REPLACE_POINTS[4..].contains(&point);
+                match (fault, &result) {
+                    (Fault::Crash, r) => assert!(r.is_none(), "{case}"),
+                    (Fault::Fail, Some(r)) => assert_eq!(r.is_ok(), swapped, "{case}"),
+                    (Fault::Fail, None) => panic!("{case}: 不该崩溃"),
+                }
+                if fault == Fault::Fail && !swapped && point != "replace.restore" {
+                    assert_eq!(
+                        settled_version(&d, "demo").as_deref(),
+                        Some("1.0.0"),
+                        "{case}"
+                    );
+                }
+                // 回到稳定状态：替换要么整个没发生（v1）、要么整个完成（v2），值都原样
+                let expect = if swapped { "2.0.0" } else { "1.0.0" };
+                match settle {
+                    Settle::Reconcile => {
+                        reconcile(&d);
+                        assert_eq!(
+                            settled_version(&d, "demo").as_deref(),
+                            Some(expect),
+                            "{case}"
+                        );
+                        assert_eq!(
+                            reconcile(&d),
+                            super::mcp::Reconciled::default(),
+                            "{case} 幂等"
+                        );
+                    }
+                    Settle::Retry => {}
+                }
+                // 重试同一次更新总能成功，结束在稳定的 v2
+                install(&d, "mcp", "demo", "2.0.0", &mcp_located(&v2), &v2).unwrap();
+                assert_eq!(
+                    settled_version(&d, "demo").as_deref(),
+                    Some("2.0.0"),
+                    "{case}"
+                );
+                assert!(read_record(&d.mcp.join("demo")).unwrap().config_pending);
+                assert_eq!(
+                    env_get(&d, "demo").unwrap(),
+                    values,
+                    "{case}: 替换不动保存的值"
+                );
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+}
 
-    // 正式目录在却读不出安装记录：确认不了归属，值与卸载记录都保留
-    env_set(&d, "odd", &values).unwrap();
-    fs::create_dir_all(d.mcp.join("odd")).unwrap();
-    write_record(&d.mcp.join(".odd.removed-3"), "mcp", "odd");
-    assert_eq!(reconcile(&d).cleaned, 0);
-    assert!(d.mcp.join(".odd.removed-3").exists());
-    assert_eq!(env_get(&d, "odd").unwrap(), values);
+const REMOVE_POINTS: [&str; 5] = [
+    "remove.journal",
+    "remove.old",
+    "remove.env",
+    "remove.delete",
+    "remove.unjournal",
+];
+
+#[test]
+fn uninstall_recovers_from_every_failure_and_crash_point() {
+    let values = std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]);
+    let v1 = versioned_zip("1.0.0");
+    for (i, point) in REMOVE_POINTS.into_iter().enumerate() {
+        for fault in [Fault::Fail, Fault::Crash] {
+            for settle in [Settle::Reconcile, Settle::Retry] {
+                let case = format!("{point} {fault:?} {settle:?}");
+                let (root, d) = dirs(&format!("remove-{i}-{fault:?}-{settle:?}"));
+                install(&d, "mcp", "demo", "1.0.0", &mcp_located(&v1), &v1).unwrap();
+                env_set(&d, "demo", &values).unwrap();
+                let (fail, crash) = match fault {
+                    Fault::Fail => (vec![point], None),
+                    Fault::Crash => (vec![], Some(point)),
+                };
+                let result = faulted(&fail, crash, || uninstall(&d, "mcp", "demo"));
+                // 改名之前失败：什么也没动；改名之后的失败只是清理没完成（删旧目录失败不算失败）
+                let kept = fault == Fault::Fail && i < 2;
+                match (fault, &result) {
+                    (Fault::Crash, r) => assert!(r.is_none(), "{case}"),
+                    (Fault::Fail, Some(r)) => {
+                        assert_eq!(r.is_ok(), point == "remove.delete", "{case}")
+                    }
+                    (Fault::Fail, None) => panic!("{case}: 不该崩溃"),
+                }
+                if kept {
+                    assert_eq!(
+                        settled_version(&d, "demo").as_deref(),
+                        Some("1.0.0"),
+                        "{case}"
+                    );
+                    assert_eq!(env_get(&d, "demo").unwrap(), values, "{case}");
+                }
+                // 卸载记录一旦落盘就往前滚：要么整个没发生（安装与值都在），要么整个完成（目录与值都没了）
+                let gone = !kept && !(fault == Fault::Crash && point == "remove.journal");
+                if settle == Settle::Reconcile {
+                    reconcile(&d);
+                    let version = settled_version(&d, "demo");
+                    assert_eq!(version.is_none(), gone, "{case}");
+                    assert_eq!(env_get(&d, "demo").unwrap().is_empty(), gone, "{case}");
+                    assert_eq!(
+                        reconcile(&d),
+                        super::mcp::Reconciled::default(),
+                        "{case} 幂等"
+                    );
+                }
+                // 重试卸载总能成功、幂等
+                uninstall(&d, "mcp", "demo").unwrap();
+                uninstall(&d, "mcp", "demo").unwrap();
+                assert_eq!(settled_version(&d, "demo"), None, "{case}");
+                assert!(env_get(&d, "demo").unwrap().is_empty(), "{case}");
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn uninstall_restores_a_pending_replacement_before_removing_it() {
+    let (root, d) = dirs("uninstall-pending");
+    let values = std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]);
+    let (v1, v2) = (versioned_zip("1.0.0"), versioned_zip("2.0.0"));
+    install(&d, "mcp", "demo", "1.0.0", &mcp_located(&v1), &v1).unwrap();
+    env_set(&d, "demo", &values).unwrap();
+    // 新版本没就位、旧版本也没改回：正式目录不在，只有记下的待恢复旧版本
+    let r = faulted(&["replace.new", "replace.restore"], None, || {
+        install(&d, "mcp", "demo", "2.0.0", &mcp_located(&v2), &v2)
+    });
+    assert!(r.unwrap().is_err());
+    assert!(!d.mcp.join("demo").exists() && journal(&d, "demo").exists());
+    // 还是改不回：卸载报错，值与记录都原样保留（不会清了值、之后又被对账恢复成没有值的安装）
+    let r = faulted(&["replace.restore"], None, || uninstall(&d, "mcp", "demo"));
+    assert!(r.unwrap().is_err());
+    assert_eq!(env_get(&d, "demo").unwrap(), values);
+    assert!(journal(&d, "demo").exists());
+    // 改得回：先恢复旧版本，再按正常卸载删掉它与值；之后对账没有可恢复的
+    uninstall(&d, "mcp", "demo").unwrap();
+    assert_eq!(settled_version(&d, "demo"), None);
+    assert!(env_get(&d, "demo").unwrap().is_empty());
+    assert_eq!(reconcile(&d), super::mcp::Reconciled::default());
+    assert!(!d.mcp.join("demo").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn config_mark_and_previous_dirs_follow_the_mcp_json_state() {
+    let (root, d) = dirs("config-mark");
+    let (v1, v2) = (versioned_zip("1.0.0"), versioned_zip("2.0.0"));
+    let target = d.mcp.join("demo");
+    let first = install(&d, "mcp", "demo", "1.0.0", &mcp_located(&v1), &v1).unwrap();
+    assert!(first.record.config_pending, "装好文件时配置还没写");
+    assert!(first.record.previous_dirs.is_empty());
+    assert!(
+        config_mark(&d, "demo", "0".repeat(64).as_str(), false).is_err(),
+        "安装已变化"
+    );
+    let sha1 = first.record.sha256.clone();
+    assert!(
+        faulted(&["config.write"], None, || config_mark(
+            &d, "demo", &sha1, false
+        ))
+        .unwrap()
+        .is_err()
+    );
+    assert!(read_record(&target).unwrap().config_pending, "写不成时原样");
+    let done = config_mark(&d, "demo", &sha1, false).unwrap();
+    assert!(!done.record.config_pending && !read_record(&target).unwrap().config_pending);
+    // 模拟数据随 App 迁移：记录里的安装时目录还是旧位置
+    let old_home = "C:\\Old\\data\\users\\S-1\\mcp\\demo".to_owned();
+    let mut record = read_record(&target).unwrap();
+    record.installed_dir = Some(old_home.clone());
+    fs::write(
+        target.join(INSTALL_FILE),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    // 迁移后的第一次更新：旧位置随新记录落盘，配置写好之前一直认得旧条目（多次没写成的更新也一直带着）
+    let up = install(&d, "mcp", "demo", "2.0.0", &mcp_located(&v2), &v2).unwrap();
+    assert_eq!(up.record.previous_dirs, vec![old_home.clone()]);
+    assert_eq!(
+        up.record.installed_dir.as_deref(),
+        Some(target.to_string_lossy().as_ref())
+    );
+    let again = install(&d, "mcp", "demo", "2.0.0", &mcp_located(&v2), &v2).unwrap();
+    assert_eq!(again.record.previous_dirs, vec![old_home]);
+    assert!(again.record.config_pending);
+    let json = serde_json::to_value(&again).unwrap();
+    assert_eq!(json["configPending"], true);
+    assert!(json["previousDirs"].is_array());
+    // 配置写好：旧位置不再需要
+    let done = config_mark(&d, "demo", &again.record.sha256, false).unwrap();
+    assert!(done.record.previous_dirs.is_empty());
+    let json = serde_json::to_value(&done).unwrap();
+    assert!(json.get("configPending").is_none() && json.get("previousDirs").is_none());
+    // 开始改写（保存值）时可以重新标记为待写
+    assert!(
+        config_mark(&d, "demo", &done.record.sha256, true)
+            .unwrap()
+            .record
+            .config_pending
+    );
+    assert!(config_mark(&d, "nope", &done.record.sha256, false).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reconcile_only_deletes_leftovers_it_owns_and_keeps_unreadable_records() {
+    let (root, d) = dirs("reconcile-leftovers");
+    let v1 = versioned_zip("1.0.0");
+    // 没有操作记录的旧目录是处理完没删干净的：删除，从不恢复（即使正式目录不在）
+    write_record(&d.mcp.join(".gone.old-1"), "mcp", "gone");
+    fs::create_dir_all(d.mcp.join(".gone.old-1/server")).unwrap();
+    install(&d, "mcp", "keep", "1.0.0", &mcp_located(&v1), &v1).unwrap();
+    write_record(&d.mcp.join(".keep.old-2"), "mcp", "keep");
+    write_record(&d.skills.join(".s.old-3"), "skill", "s");
+    // 不是我们的：没有记录、名字不对、类别不对
+    fs::create_dir_all(d.mcp.join(".notes.old-archive/x")).unwrap();
+    fs::create_dir_all(d.mcp.join(".git")).unwrap();
+    write_record(&d.mcp.join(".other.old-4"), "mcp", "different");
+    write_record(&d.skills.join(".kind.old-5"), "mcp", "kind");
+    fs::create_dir_all(d.tmp.join("market-stage/1-a-0/root")).unwrap();
+    // 损坏的操作记录：不猜，相关目录不动，同名操作报错
+    write_record(&d.mcp.join(".bad.old-6"), "mcp", "bad");
+    fs::create_dir_all(d.cache.join("ops")).unwrap();
+    fs::write(journal(&d, "bad"), "{").unwrap();
+    let done = reconcile(&d);
+    assert_eq!((done.restored, done.finished, done.cleaned), (0, 0, 4));
+    assert!(!d.mcp.join("gone").exists() && !d.mcp.join(".gone.old-1").exists());
+    assert!(!d.mcp.join(".keep.old-2").exists() && !d.skills.join(".s.old-3").exists());
+    assert_eq!(settled_version(&d, "keep").as_deref(), Some("1.0.0"));
+    for kept in [".notes.old-archive/x", ".git", ".other.old-4", ".bad.old-6"] {
+        assert!(d.mcp.join(kept).exists(), "{kept}");
+    }
+    assert!(d.skills.join(".kind.old-5").exists());
+    assert_eq!(fs::read_dir(d.tmp.join("market-stage")).unwrap().count(), 0);
+    assert!(install(&d, "mcp", "bad", "1.0.0", &mcp_located(&v1), &v1).is_err());
+    assert!(uninstall(&d, "mcp", "bad").is_err());
+    assert_eq!(reconcile(&d), super::mcp::Reconciled::default());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn replacement_keeps_the_old_version_when_the_new_dir_cannot_be_claimed() {
+    let (root, d) = dirs("replace-unclaimed");
+    let v1 = versioned_zip("1.0.0");
+    install(&d, "mcp", "demo", "1.0.0", &mcp_located(&v1), &v1).unwrap();
+    // 替换中断（旧目录已移走）后，正式路径上出现了没有安装记录的目录：新版本未必就位，保留可恢复的旧版本
+    let r = faulted(&[], Some("replace.new"), || {
+        install(&d, "mcp", "demo", "1.0.0", &mcp_located(&v1), &v1)
+    });
+    assert!(r.is_none());
+    fs::create_dir_all(d.mcp.join("demo")).unwrap();
+    let done = reconcile(&d);
+    assert_eq!((done.restored, done.finished), (0, 0));
+    assert_eq!(old_dirs(&d, "demo").len(), 1);
+    assert!(journal(&d, "demo").exists());
+    assert!(uninstall(&d, "mcp", "demo").is_err(), "归属说不清时不卸载");
+    // 用户移走那个目录后，对账恢复旧版本
+    fs::remove_dir(d.mcp.join("demo")).unwrap();
+    assert_eq!(reconcile(&d).restored, 1);
+    assert_eq!(settled_version(&d, "demo").as_deref(), Some("1.0.0"));
     fs::remove_dir_all(root).unwrap();
 }
 

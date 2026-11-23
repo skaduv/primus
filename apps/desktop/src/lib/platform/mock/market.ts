@@ -22,6 +22,7 @@ type MarketMethods = Pick<
   | "marketInstalledList"
   | "marketEnvGet"
   | "marketEnvSet"
+  | "marketConfigMark"
 >;
 
 const USER_ROOT = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock";
@@ -269,14 +270,24 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
         dir: `${USER_ROOT}\\${kind === "mcp" ? "mcp" : "skills"}\\${name}`,
         broken: false,
       };
-      if (kind === "mcp")
+      if (kind === "mcp") {
+        const old = installed.get(name);
+        const carried = [
+          ...(old?.previousDirs ?? []),
+          ...(old?.installedDir ? [old.installedDir] : []),
+        ].filter(
+          (d, i, all) => d.toLowerCase() !== entry.dir.toLowerCase() && all.indexOf(d) === i,
+        );
         Object.assign(entry, {
           runtime: "node",
           entry: "index.mjs",
           server: name,
           command: MOCK_NODE_EXE,
           installedDir: entry.dir,
+          configPending: true,
+          ...(carried.length && old && !old.missing ? { previousDirs: carried } : {}),
         });
+      }
       installed.set(name, entry);
       return structuredClone(entry);
     },
@@ -296,6 +307,15 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
         if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(k)) throw new PlatformError(`环境变量名无效：${k}`);
       if (Object.keys(values).length) env.set(name, structuredClone(values));
       else env.delete(name);
+    },
+    marketConfigMark: async (name, sha256, pending) => {
+      const had = installed.get(name);
+      if (!had || had.missing || had.kind !== "mcp" || had.sha256 !== sha256)
+        throw new PlatformError(`${name} 的安装已变化，请刷新后重试`);
+      const { configPending: _pending, previousDirs: _dirs, ...rest } = had;
+      const next: MarketInstalled = pending ? { ...had, configPending: true } : rest;
+      installed.set(name, next);
+      return structuredClone(next);
     },
     marketInstalledList: async () =>
       [...installed.values()]

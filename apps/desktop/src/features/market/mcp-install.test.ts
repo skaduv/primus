@@ -1,9 +1,12 @@
 import type { MarketEntry, MarketMcpTemplate, MarketVersion } from "@primus/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { type MarketInstalled, MCP_CONFLICT, type Platform, PlatformError } from "@/lib/platform";
+import { entryState } from "./market-logic";
 import {
+  applyMarketEnv,
   applyMarketServer,
   archOf,
+  envProblem,
   envValues,
   installConflict,
   installMarketMcp,
@@ -225,9 +228,16 @@ describe("安装根目录变了（App 换了安装位置）", () => {
     const fake = fakePlatform(doc(oldEntry()));
     fake.installed.push(moved());
     fake.env.set("amap", { AMAP_KEY: "k" });
-    // 薄壳换包后返回的新记录只记当前目录
-    fake.platform.marketInstall.mockResolvedValueOnce(inst({ installedDir: DIR }));
-    await installMarketMcp(fake.platform as unknown as Platform, entry, version, null, moved());
+    // 薄壳换包后的新记录：当前目录之外，被取代记录里的旧目录随它落盘（previousDirs），配置写好后清掉
+    const done = await installMarketMcp(
+      fake.platform as unknown as Platform,
+      entry,
+      version,
+      null,
+      moved(),
+    );
+    expect(done.installed.previousDirs).toBeUndefined();
+    expect(done.installed.configPending).toBeUndefined();
     expect(servers(fake.text()).amap).toEqual({
       command: NODE,
       args: [`${DIR}\\index.mjs`],
@@ -287,16 +297,41 @@ describe("安装根目录变了（App 换了安装位置）", () => {
   });
 });
 
-/** 内存里的 mcp.json，带版本冲突检查；`conflictOnce` 时第一次写入以冲突拒绝 */
+/**
+ * 内存里的薄壳与 mcp.json：mcp.json 带版本冲突检查（`conflictOnce` 时第一次写入以冲突拒绝）；安装记录按薄壳的规则
+ * 带 configPending / previousDirs，目录不在却有指向它的条目时列出 missing 记录。`fault` 在第 n 次调用某个方法时
+ * 注入故障：fail 只让这一次失败，crash 让这一次及之后的所有调用都失败（模拟进程在这一步之前退出）
+ */
 function fakePlatform(initial: string | null, opts: { conflictOnce?: boolean } = {}) {
   let text = initial;
   let version = 0;
   let conflict = opts.conflictOnce ?? false;
   const installed: MarketInstalled[] = [];
   const env = new Map<string, Record<string, string>>();
+  const fault: { at: string | null; mode: "fail" | "crash"; dead: boolean } = {
+    at: null,
+    mode: "fail",
+    dead: false,
+  };
+  const seen = new Map<string, number>();
+  const gate = (method: string) => {
+    const n = (seen.get(method) ?? 0) + 1;
+    seen.set(method, n);
+    if (fault.dead) throw new Error("进程已退出");
+    if (fault.at === `${method}:${n}`) {
+      fault.at = null;
+      if (fault.mode === "crash") fault.dead = true;
+      throw new Error("注入的故障");
+    }
+  };
+  const record = (name: string) => installed.find((i) => i.name === name);
   const platform = {
-    mcpConfigRead: vi.fn(async () => ({ path: "mcp.json", text, version: String(version) })),
+    mcpConfigRead: vi.fn(async () => {
+      gate("mcpConfigRead");
+      return { path: "mcp.json", text, version: String(version) };
+    }),
     mcpConfigWrite: vi.fn(async (next: string, v: string) => {
+      gate("mcpConfigWrite");
       if (conflict || v !== String(version)) {
         conflict = false;
         version++;
@@ -306,20 +341,58 @@ function fakePlatform(initial: string | null, opts: { conflictOnce?: boolean } =
       version++;
       return String(version);
     }),
-    marketInstall: vi.fn(async () => {
-      const i = inst();
-      installed.push(i);
-      return i;
+    marketInstall: vi.fn(async (_kind: string, name: string, ver: string) => {
+      gate("marketInstall");
+      const old = record(name);
+      const carried = [
+        ...(old?.previousDirs ?? []),
+        ...(old?.installedDir ? [old.installedDir] : []),
+      ].filter((d) => d.toLowerCase() !== DIR.toLowerCase());
+      const i = inst({
+        version: ver,
+        sha256: ver.replace(/\D/g, "").padEnd(64, "0"),
+        installedDir: DIR,
+        configPending: true,
+        ...(carried.length && !old?.missing ? { previousDirs: carried } : {}),
+      });
+      installed.splice(0, installed.length, ...installed.filter((x) => x.name !== name), i);
+      return { ...i };
     }),
-    marketUninstall: vi.fn(async () => {
-      installed.length = 0;
-      env.delete("amap");
+    marketUninstall: vi.fn(async (_kind: string, name: string) => {
+      gate("marketUninstall");
+      installed.splice(0, installed.length, ...installed.filter((x) => x.name !== name));
+      env.delete(name);
     }),
-    marketInstalledList: vi.fn(async () => [...installed]),
-    marketEnvGet: vi.fn(async (name: string) => ({ ...(env.get(name) ?? {}) })),
+    marketInstalledList: vi.fn(async () => {
+      gate("marketInstalledList");
+      const list = installed.map((i) => ({ ...i }));
+      // 薄壳的 orphans：目录不在、mcp.json 里还有指向它的条目
+      const e = servers(text).amap;
+      if (!record("amap") && typeof e?.args?.[0] === "string" && e.args[0].startsWith(`${DIR}\\`))
+        list.push(
+          inst({ version: "", sha256: "", broken: true, missing: true, command: undefined }),
+        );
+      return list;
+    }),
+    marketEnvGet: vi.fn(async (name: string) => {
+      gate("marketEnvGet");
+      return { ...(env.get(name) ?? {}) };
+    }),
     marketEnvSet: vi.fn(async (name: string, values: Record<string, string>) => {
+      gate("marketEnvSet");
       if (Object.keys(values).length) env.set(name, values);
       else env.delete(name);
+    }),
+    marketConfigMark: vi.fn(async (name: string, sha256: string, pending: boolean) => {
+      gate("marketConfigMark");
+      const i = record(name);
+      if (!i || i.missing || i.sha256 !== sha256) throw new Error("安装已变化，请刷新后重试");
+      if (pending) i.configPending = true;
+      else {
+        delete i.configPending;
+        delete i.previousDirs;
+      }
+      return { ...i };
     }),
     mcpList: vi.fn(async () => ({
       code: 0,
@@ -331,7 +404,11 @@ function fakePlatform(initial: string | null, opts: { conflictOnce?: boolean } =
       timedOut: false,
     })),
   };
-  return { platform, text: () => text, installed, env };
+  const inject = (at: string | null, mode: "fail" | "crash") => {
+    Object.assign(fault, { at, mode, dead: false });
+    seen.clear();
+  };
+  return { platform, text: () => text, installed, env, inject };
 }
 
 describe("市场 MCP 的安装与卸载流程", () => {
@@ -382,8 +459,9 @@ describe("市场 MCP 的安装与卸载流程", () => {
     expect(fake.platform.marketUninstall).toHaveBeenCalledWith("mcp", "amap");
     expect(fake.installed).toEqual([]);
     expect(fake.env.has("amap")).toBe(false);
-    // 更新失败不卸载（停在已装的文件上，由用户重试）
+    // 更新失败不卸载（停在配置待写的安装上，由用户修复）
     const again = fakePlatform(null);
+    again.installed.push(inst());
     again.platform.mcpConfigWrite.mockRejectedValue(new Error("磁盘已满"));
     await expect(
       installMarketMcp(
@@ -393,8 +471,9 @@ describe("市场 MCP 的安装与卸载流程", () => {
         { AMAP_KEY: "k" },
         inst(),
       ),
-    ).rejects.toThrow();
+    ).rejects.toThrow("磁盘已满");
     expect(again.platform.marketUninstall).not.toHaveBeenCalled();
+    expect(again.installed[0]?.configPending).toBe(true);
   });
 
   it("卸载：先删 mcp.json 条目，再删目录与 env.json", async () => {
@@ -468,45 +547,6 @@ describe("市场 MCP 的安装与卸载流程", () => {
     ).rejects.toThrow("内置运行时");
     expect(fake.platform.marketEnvSet).not.toHaveBeenCalled();
     expect(fake.platform.mcpConfigWrite).not.toHaveBeenCalled();
-  });
-
-  it("保存值或更新时写 mcp.json 失败：env.json 放回原来的值", async () => {
-    const own = applyMarketServer(null, inst(), template, { AMAP_KEY: "old" });
-    const fake = fakePlatform(own);
-    fake.installed.push(inst());
-    fake.env.set("amap", { AMAP_KEY: "old" });
-    fake.platform.mcpConfigWrite.mockRejectedValue(new Error("磁盘已满"));
-    await expect(
-      saveMarketEnv(fake.platform as unknown as Platform, inst(), version, { AMAP_KEY: "new" }),
-    ).rejects.toThrow("磁盘已满");
-    expect(fake.env.get("amap")).toEqual({ AMAP_KEY: "old" });
-    await expect(
-      installMarketMcp(
-        fake.platform as unknown as Platform,
-        entry,
-        version,
-        { AMAP_KEY: "new" },
-        inst(),
-      ),
-    ).rejects.toThrow("磁盘已满");
-    expect(fake.env.get("amap")).toEqual({ AMAP_KEY: "old" });
-  });
-
-  it("修复丢失的目录时写 mcp.json 失败：回滚卸载后放回原来保存的值", async () => {
-    const fake = fakePlatform(null);
-    fake.env.set("amap", { AMAP_KEY: "old" });
-    fake.platform.mcpConfigWrite.mockRejectedValue(new Error("磁盘已满"));
-    await expect(
-      installMarketMcp(
-        fake.platform as unknown as Platform,
-        entry,
-        version,
-        { AMAP_KEY: "new" },
-        inst({ missing: true, broken: true }),
-      ),
-    ).rejects.toThrow("磁盘已满");
-    expect(fake.platform.marketUninstall).toHaveBeenCalled();
-    expect(fake.env.get("amap")).toEqual({ AMAP_KEY: "old" });
   });
 
   it("卸载失败且条目没能放回：错误里说明，并指向市场页修复", async () => {
@@ -615,5 +655,257 @@ describe("市场 MCP 的安装与卸载流程", () => {
     expect(
       await testMarketMcp(out([{ name: "amap", state: "failed", error: "spawn ENOENT" }]), "amap"),
     ).toEqual({ ok: false, state: "failed", error: "spawn ENOENT" });
+  });
+});
+
+// ---------- 状态机（ADR 0024 第 14 节）：每个操作 × 每个故障点 × 失败 / 崩溃，重试后都回到一致的稳定状态 ----------
+
+const template2: MarketMcpTemplate = {
+  transport: "stdio",
+  runtime: "node",
+  entry: "index.mjs",
+  args: ["--v2"],
+  env: { AMAP_KEY: { required: true, secret: true }, NEW_OPT: { required: false } },
+};
+const version2: MarketVersion = {
+  version: "2.0.0",
+  publishTimestamp: 2,
+  packages: { x64: { file: "mcp-amap-2.0.0-x64.zip", size: 1, sha256: "b".repeat(64) } },
+  mcp: template2,
+};
+const entry2: MarketEntry = { ...entry, versions: [version2, version] };
+const OLD_DIR = "D:\\OldPrimus\\data\\users\\S-1\\mcp\\amap";
+const v1sha = "1".padEnd(64, "0");
+
+type Scenario = {
+  name: string;
+  op: "install" | "save";
+  /** 准备初始状态：mcp.json、安装记录、env.json */
+  setup: (f: ReturnType<typeof fakePlatform>) => void;
+  /** 发起操作时界面上的记录 */
+  previous: (f: ReturnType<typeof fakePlatform>) => MarketInstalled | null;
+  /** 稳定后条目上应保留的非启动字段 */
+  keep: Record<string, unknown>;
+};
+
+const v1Entry = (dir: string) => ({
+  command: NODE,
+  args: [`${dir}\\index.mjs`],
+  cwd: dir,
+  env: { AMAP_KEY: "old" },
+  enabled: false,
+});
+const v2Entry = (values: Record<string, string>, keep: Record<string, unknown>) => ({
+  command: NODE,
+  args: [`${DIR}\\index.mjs`, "--v2"],
+  cwd: DIR,
+  env: values,
+  ...keep,
+});
+const docOf = (amap: unknown) =>
+  JSON.stringify({ mcpServers: { mine: { command: "npx" }, ...(amap ? { amap } : {}) } });
+
+const SCENARIOS: Scenario[] = [
+  {
+    name: "全新安装",
+    op: "install",
+    setup: (f) => {
+      f.inject(null, "fail");
+    },
+    previous: () => null,
+    keep: {},
+  },
+  {
+    name: "更新（v2 只多一个选填变量）",
+    op: "install",
+    setup: (f) => {
+      f.installed.push(inst({ sha256: v1sha, installedDir: DIR }));
+      f.env.set("amap", { AMAP_KEY: "old" });
+    },
+    previous: (f) => ({ ...(f.installed[0] as MarketInstalled) }),
+    keep: { enabled: false },
+  },
+  {
+    name: "迁移后的第一次更新",
+    op: "install",
+    setup: (f) => {
+      f.installed.push(inst({ sha256: v1sha, installedDir: OLD_DIR }));
+      f.env.set("amap", { AMAP_KEY: "old" });
+    },
+    previous: (f) => ({ ...(f.installed[0] as MarketInstalled) }),
+    keep: { enabled: false },
+  },
+  {
+    name: "修复丢失的目录",
+    op: "install",
+    setup: (f) => {
+      f.env.set("amap", { AMAP_KEY: "old" });
+    },
+    previous: () =>
+      inst({ version: "", sha256: "", broken: true, missing: true, command: undefined }),
+    keep: { enabled: false },
+  },
+  {
+    name: "保存值",
+    op: "save",
+    setup: (f) => {
+      f.installed.push(inst({ version: "2.0.0", sha256: "2".padEnd(64, "0"), installedDir: DIR }));
+      f.env.set("amap", { AMAP_KEY: "old" });
+    },
+    previous: (f) => ({ ...(f.installed[0] as MarketInstalled) }),
+    keep: { enabled: false },
+  },
+];
+
+const initialText = (sc: Scenario) => {
+  if (sc.name === "全新安装") return docOf(null);
+  if (sc.name === "迁移后的第一次更新") return docOf(v1Entry(OLD_DIR));
+  if (sc.name === "保存值") return docOf({ ...v2Entry({ AMAP_KEY: "old" }, {}), enabled: false });
+  return docOf(v1Entry(DIR));
+};
+
+const POINTS: Record<Scenario["op"], string[]> = {
+  install: ["marketInstall:1", "marketEnvSet:1", "mcpConfigWrite:1", "marketConfigMark:1"],
+  save: ["marketConfigMark:1", "marketEnvSet:1", "mcpConfigWrite:1", "marketConfigMark:2"],
+};
+
+/** 界面在当前状态下给的操作（与市场页一致）：没装就安装；已损坏（含配置待写）就修复；否则继续原来的操作 */
+async function retry(
+  f: ReturnType<typeof fakePlatform>,
+  sc: Scenario,
+  values: Record<string, string>,
+): Promise<void> {
+  const p = f.platform as unknown as Platform;
+  const list = await f.platform.marketInstalledList();
+  const lost = new Set([
+    ...missingServers(f.text(), list),
+    ...staleServers(f.text(), list, (i) => (i.version === "2.0.0" ? template2 : template)),
+  ]);
+  const state = entryState(entry2, new Map(list.map((i) => [i.name, i])), null, {
+    missingServers: lost,
+  });
+  if (sc.op === "save" && state.status === "installed" && state.installed)
+    await saveMarketEnv(p, state.installed, version2, values);
+  else await installMarketMcp(p, entry2, version2, values, state.installed);
+}
+
+describe("市场 MCP 状态机：每个故障点都能由重试回到一致状态", () => {
+  const values = { AMAP_KEY: "k", NEW_OPT: "o" };
+  for (const sc of SCENARIOS) {
+    for (const at of POINTS[sc.op]) {
+      for (const mode of ["fail", "crash"] as const) {
+        it(`${sc.name} · ${at} · ${mode}`, async () => {
+          const f = fakePlatform(initialText(sc));
+          sc.setup(f);
+          const p = f.platform as unknown as Platform;
+          f.inject(at, mode);
+          const run =
+            sc.op === "save"
+              ? saveMarketEnv(p, sc.previous(f) as MarketInstalled, version2, values)
+              : installMarketMcp(p, entry2, version2, values, sc.previous(f));
+          await expect(run).rejects.toThrow();
+          // 失败后：手写服务器原样；安装要么没有、要么在界面上可修复（不会显示成健康的已安装）
+          expect(servers(f.text()).mine).toEqual({ command: "npx" });
+          f.inject(null, "fail");
+          await retry(f, sc, values);
+          // 稳定状态：记录确认、旧目录记录已清，mcp.json 条目与 env.json 都是这次的值
+          const rec = f.installed.find((i) => i.name === "amap");
+          expect(rec?.version).toBe("2.0.0");
+          expect(rec?.configPending).toBeUndefined();
+          expect(rec?.previousDirs).toBeUndefined();
+          expect(servers(f.text()).amap).toEqual(v2Entry(values, sc.keep));
+          expect(f.env.get("amap")).toEqual(values);
+          // 再看一次：界面显示为已安装（不再提供修复），重复对账不改动
+          const list = await f.platform.marketInstalledList();
+          expect(reconcileCommands(f.text(), list)).toBeNull();
+          const state = entryState(entry2, new Map(list.map((i) => [i.name, i])), null, {
+            missingServers: missingServers(f.text(), list),
+          });
+          expect(state.status).toBe("installed");
+        });
+      }
+    }
+  }
+
+  it("同一条 missing 记录排队修复两次：第二次发现已修好，提示刷新，不覆盖、不卸载", async () => {
+    const f = fakePlatform(docOf(v1Entry(DIR)));
+    f.env.set("amap", { AMAP_KEY: "old" });
+    const p = f.platform as unknown as Platform;
+    const missing = inst({ version: "", sha256: "", broken: true, missing: true });
+    const first = installMarketMcp(p, entry2, version2, values, missing);
+    const second = installMarketMcp(p, entry2, version2, values, missing);
+    await first;
+    await expect(second).rejects.toThrow("刷新后重试");
+    expect(f.platform.marketInstall).toHaveBeenCalledTimes(1);
+    expect(f.platform.marketUninstall).not.toHaveBeenCalled();
+    expect(servers(f.text()).amap).toEqual(v2Entry(values, { enabled: false }));
+  });
+
+  it("迁移后更新换了包、写 mcp.json 失败：旧目录随记录落盘，刷新后修复仍认得旧条目", async () => {
+    const f = fakePlatform(docOf(v1Entry(OLD_DIR)));
+    f.installed.push(inst({ sha256: v1sha, installedDir: OLD_DIR }));
+    f.env.set("amap", { AMAP_KEY: "old" });
+    const p = f.platform as unknown as Platform;
+    f.inject("mcpConfigWrite:1", "fail");
+    await expect(
+      installMarketMcp(p, entry2, version2, values, { ...(f.installed[0] as MarketInstalled) }),
+    ).rejects.toThrow();
+    const [rec] = await f.platform.marketInstalledList();
+    expect(rec?.previousDirs).toEqual([OLD_DIR]);
+    expect(rec?.configPending).toBe(true);
+    expect(installConflict(f.text(), "amap", rec ?? null)).toBeNull();
+    // 修复同版本、文件完好：不重新下载
+    await installMarketMcp(p, entry2, version2, null, rec ?? null);
+    expect(f.platform.marketInstall).toHaveBeenCalledTimes(1);
+    expect(servers(f.text()).amap).toEqual(v2Entry(values, { enabled: false }));
+  });
+
+  it("值超过薄壳上限：换文件之前拒绝，已安装的版本与配置都不动", async () => {
+    const f = fakePlatform(docOf(v1Entry(DIR)));
+    f.installed.push(inst({ sha256: v1sha }));
+    f.env.set("amap", { AMAP_KEY: "old" });
+    const before = f.text();
+    const big = { AMAP_KEY: "汉".repeat(11_000) };
+    expect(envProblem(big)).toContain("AMAP_KEY");
+    expect(envProblem({ AMAP_KEY: "a\0b" })).toContain("AMAP_KEY");
+    expect(envProblem({ AMAP_KEY: "x".repeat(32 * 1024) })).toBeNull();
+    const many = Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`K${i}`, "v"]));
+    expect(envProblem(many)).toContain("64");
+    await expect(
+      installMarketMcp(f.platform as unknown as Platform, entry2, version2, big, {
+        ...(f.installed[0] as MarketInstalled),
+      }),
+    ).rejects.toThrow("32 KiB");
+    expect(f.platform.marketInstall).not.toHaveBeenCalled();
+    expect(f.text()).toBe(before);
+    expect(f.env.get("amap")).toEqual({ AMAP_KEY: "old" });
+  });
+
+  it("保存值只改条目的 env：别处改过的 args 等启动字段与平台生成的变量原样保留", async () => {
+    const custom = {
+      ...v2Entry(
+        { AMAP_KEY: "old", PRIMUS_PYTHON_PACKAGES: `${DIR}\\site-packages`, MINE: "1" },
+        {},
+      ),
+      args: [`${DIR}\\index.mjs`, "--v2", "--user-flag"],
+      timeout: 30,
+    };
+    const f = fakePlatform(docOf(custom));
+    const rec = inst({ version: "2.0.0", sha256: "2".padEnd(64, "0") });
+    f.installed.push(rec);
+    await saveMarketEnv(f.platform as unknown as Platform, rec, version2, { AMAP_KEY: "new" });
+    expect(servers(f.text()).amap).toEqual({
+      ...custom,
+      env: { PRIMUS_PYTHON_PACKAGES: `${DIR}\\site-packages`, MINE: "1", AMAP_KEY: "new" },
+    });
+    expect(f.installed[0]?.configPending).toBeUndefined();
+    // 条目已不属于这个安装：不改、不标记
+    expect(() => applyMarketEnv(docOf({ command: "npx" }), rec, template2, {})).toThrow();
+    const g = fakePlatform(docOf({ command: "npx" }));
+    g.installed.push(rec);
+    await expect(
+      saveMarketEnv(g.platform as unknown as Platform, rec, version2, { AMAP_KEY: "new" }),
+    ).rejects.toThrow("刷新后重试");
+    expect(g.platform.marketConfigMark).not.toHaveBeenCalled();
   });
 });

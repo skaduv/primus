@@ -10,7 +10,9 @@
 # - MCP（M2）：mcp 作业在 x64（windows-2025）与 ARM64（windows-11-arm）运行器上构建 Agent Core 与内置运行时
 #   （scripts/build-core.mjs），用 scripts/market-mcp.mjs prepare 按架构预装依赖、smoke 实测能启动并列出工具
 #   （直接按 MCP stdio 协议，再用 Core 命令行 mcp list --json），产物作为工件交给 publish 作业的生成器（--prebuilt）。
-#   源码没变、发布时沿用的已发布安装包（--published）同样下载、核对 SHA-256、解压后做相同的冒烟。
+#   冒烟按与发布同一次的计划（带上已发布索引 --published）：新包解压生成器输出的 ZIP 后冒烟，并把通过的文件名与
+#   SHA-256 记进工件（smoked-<arch>.json），publish 只发布与之一致的字节（--smoked）；沿用的已发布安装包同样下载、
+#   核对 SHA-256、解压后做相同的冒烟。
 #   冒烟失败则不发布。插件的加载检查在 M3 加入。
 name: Market
 
@@ -174,8 +176,9 @@ jobs:
       - name: 生成索引与安装包
         run: |
           set -euo pipefail
+          # --smoked：新 MCP 包必须正是 mcp 作业冒烟过的字节（market-prebuilt/<arch>/smoked-<arch>.json）
           args=(--out dist/market --commit "$GITHUB_SHA" --keep-list market-keep.txt --prebuilt market-prebuilt
-                --generated-at "$(git log -1 --format=%ct "$GITHUB_SHA")")
+                --smoked market-prebuilt --generated-at "$(git log -1 --format=%ct "$GITHUB_SHA")")
           if [[ -f market-old/index.json ]]; then args+=(--previous market-old/index.json); fi
           node scripts/build-market.mjs "${args[@]}"
           # 保留清单里引用、但本次没有输出的附件（旧版本安装包）必须已在 Release 上

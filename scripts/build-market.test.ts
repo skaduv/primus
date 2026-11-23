@@ -450,6 +450,18 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
     expect(readZip(arm?.data as Buffer)).toContainEqual(["node_modules/dep/index.js", "arm64"]);
     expect(v.packages.x64.sha256).not.toBe(v.packages.arm64.sha256);
 
+    // 冒烟记录（publish 作业的 --smoked）：要发布的新包必须正是冒烟过的字节
+    const smoked = {
+      x64: { [v.packages.x64.file]: v.packages.x64.sha256 },
+      arm64: { [v.packages.arm64.file]: v.packages.arm64.sha256 },
+    };
+    expect(buildMarket({ root, generatedAt: 1, prebuilt, smoked }).index).toEqual(result.index);
+    expect(
+      errorsOf(() =>
+        buildMarket({ root, generatedAt: 1, prebuilt, smoked: { ...smoked, arm64: {} } }),
+      ),
+    ).toEqual([expect.stringContaining("没有经过冒烟")]);
+
     // 依赖重装的字节变了、源码没变：同版本沿用已发布的安装包，不再输出
     writeFileSync(join(prebuilt, "arm64/deps/node_modules/dep/index.js"), "arm64 rebuilt");
     const again = buildMarket({ root, generatedAt: 2, prebuilt, previous: result.index });
@@ -460,6 +472,17 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
     expect(again.keep).toEqual(
       expect.arrayContaining([v.packages.x64.file, v.packages.arm64.file]),
     );
+    // 只打一个架构（冒烟的发布计划）：按清单声明的全部架构判断能否沿用，与发布时同一结论；沿用时不要求冒烟记录
+    const one = buildMarket({
+      root,
+      generatedAt: 2,
+      prebuilt,
+      previous: result.index,
+      onlyArch: "x64",
+      smoked: { x64: {}, arm64: {} },
+    });
+    expect(one.index.entries[0].versions[0].packages).toEqual(v.packages);
+    expect(one.files.some((f) => f.name.startsWith("mcp-deps-"))).toBe(false);
 
     // 源码变了而版本没升：失败
     writeFileSync(join(root, "mcp/deps/server/index.mjs"), "changed\n");

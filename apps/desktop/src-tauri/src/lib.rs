@@ -180,10 +180,10 @@ pub fn run() {
                 }
                 // 能力市场启动对账（文件层面）：恢复替换中断前的旧版本、清理残留的临时目录与暂存
                 let reconciled = market::reconcile(&market_dirs);
-                if reconciled.restored + reconciled.cleaned > 0 {
+                if reconciled != market::Reconciled::default() {
                     eprintln!(
-                        "[market] 启动对账：恢复 {} 个中断替换前的版本，清理 {} 个临时目录",
-                        reconciled.restored, reconciled.cleaned
+                        "[market] 启动对账：恢复 {} 个中断替换前的版本，补完 {} 个中断的操作，清理 {} 个临时目录",
+                        reconciled.restored, reconciled.finished, reconciled.cleaned
                     );
                 }
                 if fetch_builtin_models {
@@ -324,6 +324,7 @@ pub fn run() {
             commands::market_installed_list,
             commands::market_env_get,
             commands::market_env_set,
+            commands::market_config_mark,
             commands::mcp_config_read,
             commands::mcp_config_write,
             commands::mcp_list,

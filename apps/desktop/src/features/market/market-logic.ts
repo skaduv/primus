@@ -196,7 +196,8 @@ export function entryState(
   const mine = installed.get(entry.name);
   const inst = mine && mine.kind === entry.kind ? mine : null;
   if (inst) {
-    if (inst.broken || inst.missing || options.missingServers?.has(inst.name))
+    // 配置待写（安装、更新或保存值没走完）同样按已损坏处理：修复即从中断处补完
+    if (inst.broken || inst.missing || inst.configPending || options.missingServers?.has(inst.name))
       return { status: "broken", target, installed: inst };
     if (target && compareSemVer(target.version, inst.version) > 0)
       return { status: "update", target, installed: inst };

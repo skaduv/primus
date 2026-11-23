@@ -114,35 +114,38 @@ fn now_secs() -> u64 {
 
 /// 暂存目录（`<用户根>/tmp/market-stage`）。
 const STAGE_DIR: &str = "market-stage";
-/// 替换旧版本时旧目录的临时名：`.<名>.replaced-<编号>`（`.` 开头，Core 不加载、列表不显示）。
-const REPLACED_MARK: &str = ".replaced-";
-/// 卸载时先改成的临时名：`.<名>.removed-<时间>`。
-const REMOVED_MARK: &str = ".removed-";
-/// 替换成功后、删除旧版本前先改成的名字：`.<名>.discarded-<编号>`（已被新版本取代，对账只删不恢复）。
-const DISCARDED_MARK: &str = ".discarded-";
-/// 改不成 `.discarded-` 名字时写进旧版本目录的标记文件：替换已经完成，对账只删不恢复。
-const DISCARDED_FILE: &str = ".primus-discarded";
+/// 替换或卸载时正式目录先改成的临时名：`.<名>.old-<操作编号>`（`.` 开头，Core 不加载、列表不显示）。
+/// 是恢复还是删除只看 `<缓存>/ops/` 里的操作记录（ADR 0024 第 14 节状态机）；没有记录的就是待删的残留。
+const OLD_MARK: &str = ".old-";
+/// 进行中的替换 / 卸载记录所在目录（`<缓存>/ops/<类>-<名>.json`）。
+const OPS_DIR: &str = "ops";
 
-/// 单测注入的故障：目标文件名含其中任一片段的改名、写入失败（与进程权限无关，结果确定）。
+/// 单测注入的故障：在命名的步骤上返回错误（`FAIL`），或模拟进程在这一步之前崩溃（`CRASH`，panic 后由测试接住）。
 #[cfg(test)]
 pub(super) mod fault {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     thread_local! {
         pub(crate) static FAIL: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+        pub(crate) static CRASH: Cell<Option<&'static str>> = const { Cell::new(None) };
     }
-    pub(crate) fn hit(path: &std::path::Path) -> bool {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        FAIL.with(|f| f.borrow().iter().any(|m| name.contains(m)))
+    pub(crate) fn step(point: &str) -> std::io::Result<()> {
+        if CRASH.with(Cell::get) == Some(point) {
+            CRASH.with(|c| c.set(None));
+            panic!("模拟崩溃：{point}");
+        }
+        if FAIL.with(|f| f.borrow().contains(&point)) {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        Ok(())
     }
 }
 
-/// 市场目录的改名（单测可注入失败）。
-fn rename(from: &Path, to: &Path) -> io::Result<()> {
+/// 状态机里一个可能失败或中断的步骤（单测按名字注入故障；正式构建什么也不做）。
+fn step(point: &str) -> io::Result<()> {
     #[cfg(test)]
-    if fault::hit(to) {
-        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-    }
-    fs::rename(from, to)
+    fault::step(point)?;
+    let _ = point;
+    Ok(())
 }
 
 /// 市场用到的目录与内置运行时（目录都在 `users/<SID>/` 之下，同一卷）。
@@ -362,6 +365,24 @@ fn write_atomic(file: &Path, data: &[u8]) -> io::Result<()> {
     result
 }
 
+/// 先落盘再改名的写入：操作记录与安装记录用它，断电后要么是旧内容、要么是完整的新内容。
+fn write_durable(file: &Path, data: &[u8]) -> io::Result<()> {
+    let dir = file.parent().ok_or_else(|| io::Error::other("路径无效"))?;
+    fs::create_dir_all(dir)?;
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut f = fs::File::create(&tmp)?;
+        io::Write::write_all(&mut f, data)?;
+        f.sync_all()?;
+        fs::rename(&tmp, file)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 fn write_cache(file: &Path, data: &[u8], meta: &CacheMeta) -> io::Result<()> {
     write_atomic(file, data)?;
     write_atomic(
@@ -495,10 +516,10 @@ mod install;
 mod mcp;
 
 pub(crate) use install::{
-    InstalledEntry, cached_index, check_kind, current_arch, download, find_package, install,
-    installed, uninstall,
+    InstalledEntry, cached_index, check_kind, config_mark, current_arch, download, find_package,
+    install, installed, uninstall,
 };
-pub(crate) use mcp::{env_get, env_set, reconcile};
+pub(crate) use mcp::{Reconciled, env_get, env_set, reconcile};
 
 #[cfg(test)]
 mod tests;
