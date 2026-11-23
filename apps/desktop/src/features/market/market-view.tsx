@@ -2,10 +2,13 @@
 
 import {
   localized,
+  type MarketArch,
   type MarketEntry,
   type MarketIndex,
   type MarketVersion,
+  missingRequiredEnv,
   parseMarketIndex,
+  versionPackages,
 } from "@primus/protocol";
 import MarkdownIt from "markdown-it";
 import { Dialog } from "radix-ui";
@@ -26,6 +29,7 @@ import {
   MARKET_INTEGRITY,
   type MarketIndexFetch,
   type MarketInstalled,
+  type Platform,
 } from "@/lib/platform";
 import { strings } from "@/lib/strings";
 import { cn } from "@/lib/utils";
@@ -50,12 +54,32 @@ import {
   type MarketSort,
   usedCategories,
 } from "./market-logic";
+import { McpEnvForm } from "./mcp-env-form";
+import {
+  archOf,
+  installMarketMcp,
+  type McpTestResult,
+  missingServers,
+  reconcileCommands,
+  saveMarketEnv,
+  serverName,
+  testMarketMcp,
+  uninstallMarketMcp,
+  updateMcpJson,
+} from "./mcp-install";
 
 // 能力中心·市场（ADR 0024 第 9 节）：拉取官方索引（薄壳缓存，断网时显示缓存）→ 用 @primus/protocol 校验 →
 // 搜索 / 类别 / 分类 / 排序在内存中完成 → 卡片显示安装状态，点开详情看 README（markdown-it，禁用原始 HTML 与图片）。
 // 安装直接进行、对所有工作区生效，不弹信任或范围确认；薄壳只校验安装包的大小与 SHA-256。
+// MCP（M2）：详情抽屉里填写环境变量（明文保存在本机，界面注明），安装后由 mcp-install.ts 合成并写入 mcp.json、
+// 测试连接；必填项没填时点卡片上的“安装”先打开详情。读取市场时顺带对账 mcp.json（运行时路径变化时改写 command，
+// 条目被删掉的标为“已损坏”）。
 
 const t = strings.settings.market;
+const tm = t.mcp;
+
+/** 连接测试：进行中、或结果 */
+type TestState = "testing" | McpTestResult;
 const KINDS: KindFilter[] = ["all", "skill", "mcp", "plugin"];
 const SORTS: MarketSort[] = ["recommended", "newest", "updated"];
 
@@ -96,12 +120,31 @@ export function MarketView() {
   const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<{ title: string; message: string } | null>(null);
   const [detail, setDetail] = useState<string | null>(null);
+  const [arch, setArch] = useState<MarketArch | null>(null);
+  const [lostServers, setLostServers] = useState<ReadonlySet<string>>(new Set());
+  const [tests, setTests] = useState<Record<string, TestState>>({});
   const searchId = useId();
   const seq = useRef(0);
 
-  const refreshInstalled = async () => {
-    const list = await (await getPlatform()).marketInstalledList();
+  /** 已安装列表与 mcp.json 对账：运行时路径变了就改写 command；没有服务器条目的 MCP 记下来标为已损坏 */
+  const syncInstalled = async (platform: Platform, list: MarketInstalled[]) => {
     setInstalled(new Map(list.map((e) => [e.name, e])));
+    if (!list.some((e) => e.kind === "mcp")) {
+      setLostServers(new Set());
+      return;
+    }
+    try {
+      await updateMcpJson(platform, (text) => reconcileCommands(text, list));
+    } catch (e) {
+      console.warn(fill(tm.reconcileFailed, { message: errorText(e, "") }));
+    }
+    const file = await platform.mcpConfigRead().catch(() => null);
+    setLostServers(file ? missingServers(file.text, list) : new Set());
+  };
+
+  const refreshInstalled = async () => {
+    const platform = await getPlatform();
+    await syncInstalled(platform, await platform.marketInstalledList());
   };
 
   const load = async (force: boolean) => {
@@ -117,7 +160,8 @@ export function MarketView() {
       if (mine !== seq.current) return;
       // 浏览器预览的版本号不是真实版本：兼容性只看范围是否合法
       setAppVersion(app && app.runtime === "tauri" ? app.appVersion : null);
-      setInstalled(new Map(list.map((e) => [e.name, e])));
+      setArch(archOf(app?.arch));
+      await syncInstalled(platform, list);
       let raw: unknown;
       try {
         raw = JSON.parse(fetched.text);
@@ -144,10 +188,50 @@ export function MarketView() {
     };
   }, []);
 
-  const install = async (entry: MarketEntry, version: MarketVersion) => {
-    setBusy(entry.name);
+  const install = async (
+    entry: MarketEntry,
+    version: MarketVersion,
+    values?: Record<string, string>,
+  ) => {
     setActionError(null);
     setNotice(null);
+    const previous = installed.get(entry.name);
+    const prev = previous && previous.kind === entry.kind ? previous : null;
+    if (entry.kind === "mcp") {
+      // 从卡片安装：用已保存的值；必填项没填时先打开详情让用户填写
+      const platform = await getPlatform();
+      const saved = values ?? (await platform.marketEnvGet(entry.name).catch(() => ({})));
+      if (version.mcp && missingRequiredEnv(version.mcp, saved).length) {
+        setDetail(entry.name);
+        setNotice(fill(tm.fillFirst, { name: localized(entry.title) }));
+        return;
+      }
+      setBusy(entry.name);
+      try {
+        const { installed: inst, test } = await installMarketMcp(
+          platform,
+          entry,
+          version,
+          saved,
+          prev,
+        );
+        await refreshInstalled();
+        if (test) setTests((m) => ({ ...m, [inst.name]: test }));
+        const done = prev && !prev.missing ? tm.updated : tm.installed;
+        setNotice(fill(done, { name: localized(entry.title), version: version.version }));
+      } catch (e) {
+        const integrity = (e as { code?: string })?.code === MARKET_INTEGRITY;
+        setActionError({
+          title: t.installFailed,
+          message: integrity ? t.integrity : errorText(e, t.installFailed),
+        });
+        await refreshInstalled().catch(() => {});
+      } finally {
+        setBusy(null);
+      }
+      return;
+    }
+    setBusy(entry.name);
     try {
       await (await getPlatform()).marketInstall(entry.kind, entry.name, version.version);
       await refreshInstalled();
@@ -168,11 +252,53 @@ export function MarketView() {
     setActionError(null);
     setNotice(null);
     try {
-      await (await getPlatform()).marketUninstall(entry.kind, entry.name);
+      const platform = await getPlatform();
+      const inst = installed.get(entry.name);
+      if (entry.kind === "mcp" && inst?.kind === "mcp") {
+        await uninstallMarketMcp(platform, inst);
+        setTests(({ [entry.name]: _, ...rest }) => rest);
+        setNotice(fill(tm.uninstalled, { name: localized(entry.title) }));
+      } else {
+        await platform.marketUninstall(entry.kind, entry.name);
+        setNotice(fill(t.uninstalled, { name: localized(entry.title) }));
+      }
       await refreshInstalled();
-      setNotice(fill(t.uninstalled, { name: localized(entry.title) }));
     } catch (e) {
       setActionError({ title: t.uninstallFailed, message: errorText(e, t.uninstallFailed) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const testConnection = async (inst: MarketInstalled) => {
+    setTests((m) => ({ ...m, [inst.name]: "testing" }));
+    try {
+      const result = await testMarketMcp(await getPlatform(), serverName(inst));
+      setTests((m) => ({ ...m, [inst.name]: result }));
+    } catch (e) {
+      setTests((m) => ({
+        ...m,
+        [inst.name]: { ok: false, state: "error", error: errorText(e, tm.testError) },
+      }));
+    }
+  };
+
+  const saveEnv = async (
+    entry: MarketEntry,
+    inst: MarketInstalled,
+    values: Record<string, string>,
+  ) => {
+    const version = entry.versions.find((v) => v.version === inst.version) ?? entry.versions[0];
+    if (!version) return;
+    setBusy(entry.name);
+    setActionError(null);
+    setNotice(null);
+    try {
+      await saveMarketEnv(await getPlatform(), inst, version, values);
+      setNotice(fill(tm.saved, { name: localized(entry.title) }));
+      await testConnection(inst);
+    } catch (e) {
+      setActionError({ title: tm.saveFailed, message: errorText(e, tm.saveFailed) });
     } finally {
       setBusy(null);
     }
@@ -187,7 +313,8 @@ export function MarketView() {
   );
   const categories = index ? usedCategories(index, filter.kind) : [];
   const detailEntry = index?.entries.find((e) => e.name === detail) ?? null;
-  const stateOf = (entry: MarketEntry) => entryState(entry, installed, appVersion);
+  const stateOf = (entry: MarketEntry) =>
+    entryState(entry, installed, appVersion, { arch, missingServers: lostServers });
   const patch = (p: Partial<MarketFilter>) => setFilter((f) => ({ ...f, ...p }));
 
   const cardProps = (entry: MarketEntry) => ({
@@ -336,8 +463,11 @@ export function MarketView() {
         busy={detailEntry !== null && busy === detailEntry.name}
         disabled={busy !== null}
         onClose={() => setDetail(null)}
-        onInstall={(v) => detailEntry && void install(detailEntry, v)}
+        onInstall={(v, values) => detailEntry && void install(detailEntry, v, values)}
         onUninstall={() => detailEntry && void uninstall(detailEntry)}
+        test={detailEntry ? tests[detailEntry.name] : undefined}
+        onTest={(inst) => void testConnection(inst)}
+        onSaveEnv={(inst, values) => detailEntry && void saveEnv(detailEntry, inst, values)}
       />
     </div>
   );
@@ -563,6 +693,29 @@ function Readme({ path }: { path: string | undefined }) {
   );
 }
 
+/** 连接测试的结果行 */
+function TestLine({ test }: { test: TestState | undefined }) {
+  if (!test) return null;
+  if (test === "testing")
+    return (
+      <p role="status" className="flex items-center gap-1.5 text-xs text-muted">
+        <Icon name="loader" size="xs" className="animate-spin" />
+        {tm.testing}
+      </p>
+    );
+  return test.ok ? (
+    <p role="status" className="flex items-center gap-1.5 text-xs text-success">
+      <Icon name="check-circle" size="xs" />
+      {fill(tm.testOk, { n: test.tools.length })}
+    </p>
+  ) : (
+    <p role="status" className="flex items-start gap-1.5 text-xs text-danger">
+      <Icon name="x-circle" size="xs" className="mt-0.5 shrink-0" />
+      <span className="break-words">{fill(tm.testFailed, { message: test.error })}</span>
+    </p>
+  );
+}
+
 function EntryDetail({
   index,
   entry,
@@ -572,6 +725,9 @@ function EntryDetail({
   onClose,
   onInstall,
   onUninstall,
+  test,
+  onTest,
+  onSaveEnv,
 }: {
   index: MarketIndex | null;
   entry: MarketEntry | null;
@@ -579,11 +735,37 @@ function EntryDetail({
   busy: boolean;
   disabled: boolean;
   onClose: () => void;
-  onInstall: (v: MarketVersion) => void;
+  onInstall: (v: MarketVersion, values?: Record<string, string>) => void;
   onUninstall: () => void;
+  test: TestState | undefined;
+  onTest: (inst: MarketInstalled) => void;
+  onSaveEnv: (inst: MarketInstalled, values: Record<string, string>) => void;
 }) {
   const open = entry !== null && state !== null && index !== null;
-  const env = entry?.versions[0]?.mcp?.env ?? {};
+  const isMcp = entry?.kind === "mcp";
+  const template = (state?.target ?? entry?.versions[0])?.mcp;
+  const env = template?.env ?? {};
+  // 表单的值：打开详情时读出已保存的值（安装、更新、修复时回填）
+  const [values, setValues] = useState<{ name: string; values: Record<string, string> } | null>(
+    null,
+  );
+  const entryName = open && isMcp ? entry.name : null;
+  useEffect(() => {
+    if (!entryName) return;
+    let active = true;
+    getPlatform()
+      .then((p) => p.marketEnvGet(entryName))
+      .catch(() => ({}))
+      .then((saved) => {
+        if (active) setValues({ name: entryName, values: saved });
+      });
+    return () => {
+      active = false;
+    };
+  }, [entryName]);
+  const formValues = values && values.name === entryName ? values.values : {};
+  const inst = state?.installed ?? null;
+  const usable = inst && !inst.missing && !inst.broken && state?.status !== "broken";
   return (
     <Dialog.Root open={open} onOpenChange={(o) => !o && onClose()}>
       <Dialog.Portal>
@@ -629,23 +811,52 @@ function EntryDetail({
                     entry={entry}
                     state={state}
                     busy={busy}
-                    disabled={disabled}
-                    onInstall={onInstall}
+                    disabled={
+                      disabled ||
+                      (isMcp &&
+                        template !== undefined &&
+                        missingRequiredEnv(template, formValues).length > 0)
+                    }
+                    onInstall={(v) => onInstall(v, isMcp ? formValues : undefined)}
                   />
                 </div>
               </div>
               <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 pb-6">
                 <p className="text-2xs text-muted">{t.detail.source}</p>
-                {Object.keys(env).length > 0 && (
-                  <section>
-                    <h4 className="mb-1 text-xs font-medium text-muted">{t.detail.env}</h4>
-                    <ul className="list-disc pl-5 text-xs">
-                      {Object.entries(env).map(([k, v]) => (
-                        <li key={k}>
-                          <code>{k}</code> {localized(v.label)}
-                        </li>
-                      ))}
-                    </ul>
+                {isMcp && template && Object.keys(env).length > 0 && (
+                  <div className="flex flex-col gap-3">
+                    <McpEnvForm
+                      template={template}
+                      values={formValues}
+                      onChange={(v) => entryName && setValues({ name: entryName, values: v })}
+                      disabled={disabled}
+                    />
+                    {usable && (
+                      <div>
+                        <button
+                          type="button"
+                          disabled={disabled || missingRequiredEnv(template, formValues).length > 0}
+                          onClick={() => onSaveEnv(inst, formValues)}
+                          className={settingsButtonClass}
+                        >
+                          {tm.save}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+                {isMcp && usable && (
+                  <section className="flex flex-col items-start gap-2">
+                    <button
+                      type="button"
+                      disabled={disabled || test === "testing"}
+                      onClick={() => onTest(inst)}
+                      className={settingsButtonClass}
+                    >
+                      <Icon name="activity" size="xs" />
+                      {tm.test}
+                    </button>
+                    <TestLine test={test} />
                   </section>
                 )}
                 <section>
@@ -663,7 +874,11 @@ function EntryDetail({
                             {fill(t.detail.published, { date: formatDate(v.publishTimestamp) })}
                           </span>
                           <span className="text-muted">
-                            {fill(t.detail.size, { size: formatSize(v.package.size) })}
+                            {fill(t.detail.size, {
+                              size: formatSize(
+                                Math.max(0, ...versionPackages(v).map((p) => p.size)),
+                              ),
+                            })}
                           </span>
                           {v.engines?.primus && (
                             <span className="text-muted">

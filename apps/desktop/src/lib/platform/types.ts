@@ -8,6 +8,8 @@ export interface AppInfo {
   coreVersion: string;
   dataDir: string;
   platform: string;
+  /** 处理器架构（`x64` / `arm64`，能力市场按它选 MCP 安装包）；旧版薄壳或 mock 可能没有 */
+  arch?: string;
   /** 运行环境：真实薄壳或浏览器预览用的 mock */
   runtime: "tauri" | "mock";
 }
@@ -486,14 +488,22 @@ export interface Platform {
   /** 读取市场附件（索引里的 `icon` / `readme`）：图标返回 `data:` URL，README 返回 Markdown 原文 */
   marketAsset(path: string): Promise<string>;
   /**
-   * 安装条目的指定版本到 `<用户根>` 下对应目录（当前只支持技能），新会话生效。安装包大小或 SHA-256 与索引不符时以
-   * code `integrity` 拒绝；同名目录不是市场安装的以 code `exists` 拒绝；尚不支持的类别以 code `unsupported` 拒绝
+   * 安装条目的指定版本到 `<用户根>` 下对应目录（技能与 MCP；MCP 取本机架构的包），技能新会话生效；MCP 的 `mcp.json`
+   * 条目由前端用返回的 `command` 与 `dir` 合成后写入。安装包大小或 SHA-256 与索引不符时以 code `integrity` 拒绝；
+   * 同名目录不是市场安装的以 code `exists` 拒绝；尚不支持的类别或本机架构没有包以 code `unsupported` 拒绝
    */
   marketInstall(kind: MarketKind, name: string, version: string): Promise<MarketInstalled>;
-  /** 卸载市场安装的条目 */
+  /**
+   * 卸载市场安装的条目：删目录；MCP 同时删掉 env.json 里它的值（`mcp.json` 条目由前端先删）。
+   * MCP 的目录已不在时只清 env.json，视为成功
+   */
   marketUninstall(kind: MarketKind, name: string): Promise<void>;
-  /** 市场安装的条目 */
+  /** 市场安装的条目（含 `mcp.json` 里目录已丢失的 MCP，`missing`） */
   marketInstalledList(): Promise<MarketInstalled[]>;
+  /** 市场 MCP 保存的环境变量（`<用户根>\app\market\env.json`，明文）；没有时为空对象 */
+  marketEnvGet(name: string): Promise<Record<string, string>>;
+  /** 整体替换市场 MCP 保存的环境变量（明文保存在本机）；空对象删除记录 */
+  marketEnvSet(name: string, values: Record<string, string>): Promise<void>;
   storageUsage(): Promise<Record<string, number>>;
   storageClean(category: string): Promise<void>;
   diagnosticsExport(options?: Record<string, unknown>): Promise<string>;
@@ -615,8 +625,18 @@ export interface MarketInstalled {
   installedAt: number;
   source: string;
   dir: string;
-  /** 目录里缺了技能文件（被手动改动过） */
+  /** 目录里缺了必需的文件（技能的 SKILL.md、MCP 的入口文件或内置运行时），或目录已丢失 */
   broken: boolean;
+  /** MCP：运行时（`node` / `python`） */
+  runtime?: string;
+  /** MCP：入口文件（安装目录内的相对路径） */
+  entry?: string;
+  /** MCP：写进 `mcp.json` 的服务器名 */
+  server?: string;
+  /** MCP：内置运行时的绝对路径（`mcp.json` 的 `command`）；运行时缺失时没有 */
+  command?: string;
+  /** MCP：目录已不在、只剩 `mcp.json` 里指向它的条目（启动对账发现），只能移除或重新安装 */
+  missing?: boolean;
 }
 
 /** 市场命令错误码：安装包大小或 SHA-256 与索引不符 */
@@ -773,6 +793,8 @@ export const COMMANDS = {
   marketInstall: "market_install",
   marketUninstall: "market_uninstall",
   marketInstalledList: "market_installed_list",
+  marketEnvGet: "market_env_get",
+  marketEnvSet: "market_env_set",
   storageUsage: "storage_usage",
   storageClean: "storage_clean",
   diagnosticsExport: "diagnostics_export",

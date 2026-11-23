@@ -41,7 +41,7 @@ describe("市场搜索（中文双字模糊匹配）", () => {
     expect(names({ query: "周抱" })).toEqual([]); // 两个字的查询只有一个双字，错了就不匹配
     expect(names({ query: "纪要会议" })).toContain("meeting-minutes");
     expect(names({ query: "校对" })).toEqual(["zh-proofread"]);
-    expect(names({ query: "天气地图" })).toEqual(["amap"]);
+    expect(names({ query: "天气预报" })).toEqual(["amap-weather"]);
     expect(names({ query: "火箭发射" })).toEqual([]);
   });
 
@@ -64,7 +64,7 @@ describe("市场搜索（中文双字模糊匹配）", () => {
 
 describe("筛选与排序", () => {
   it("类别与分类", () => {
-    expect(names({ kind: "mcp" })).toEqual(["amap"]);
+    expect(names({ kind: "mcp" })).toEqual(["amap-weather", "datetime"]);
     expect(names({ kind: "plugin" })).toEqual([]);
     expect(names({ category: "writing" })).toEqual(["zh-proofread"]);
     expect(usedCategories(index(), "skill")).toEqual(["office", "writing", "dev"]);
@@ -118,9 +118,33 @@ describe("条目状态与兼容性", () => {
       target: null,
       installed: null,
     });
-    expect(entryState(find("amap"), none, "0.1.6").status).toBe("unsupported");
     // 同名但类别不同的已安装记录不算
-    const other = new Map([["amap", installed("amap", "1.2.0")]]);
-    expect(entryState(find("amap"), other, "0.1.6").status).toBe("unsupported");
+    const other = new Map([["datetime", installed("datetime", "1.0.0")]]);
+    expect(entryState(find("datetime"), other, "0.1.6").status).toBe("install");
+  });
+
+  it("MCP：按本机架构选版本，mcp.json 条目丢失或目录丢失为已损坏", () => {
+    const none = new Map<string, MarketInstalled>();
+    const amap = find("amap-weather");
+    expect(entryState(amap, none, "0.1.7", { arch: "arm64" })).toMatchObject({
+      status: "install",
+      target: { version: "1.0.0" },
+    });
+    const x64Only = {
+      ...amap,
+      versions: amap.versions.map((v) => ({ ...v, packages: { x64: v.packages?.x64 } })),
+    };
+    expect(entryState(x64Only, none, "0.1.7", { arch: "arm64" }).status).toBe("incompatible");
+    expect(entryState(x64Only, none, "0.1.7", { arch: null }).status).toBe("install");
+    const mcp = { ...installed("amap-weather", "1.0.0"), kind: "mcp" as const };
+    const have = new Map([["amap-weather", mcp]]);
+    expect(entryState(amap, have, "0.1.7").status).toBe("installed");
+    expect(
+      entryState(amap, have, "0.1.7", { missingServers: new Set(["amap-weather"]) }).status,
+    ).toBe("broken");
+    const lost = new Map([["amap-weather", { ...mcp, missing: true }]]);
+    expect(entryState(amap, lost, "0.1.7").status).toBe("broken");
+    // 插件仍未支持
+    expect(entryState({ ...amap, kind: "plugin" }, none, "0.1.7").status).toBe("unsupported");
   });
 });

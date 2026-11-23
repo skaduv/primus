@@ -4,12 +4,13 @@
 //   双字落空）与词序变化。
 //   命中比例越高越靠前，命中在标题里的再加分；同分保持索引顺序。
 // - 排序：推荐 = 索引顺序；最新上架 = 首个版本的发布时间；最近更新 = 最新版本的发布时间（都按时间倒序）。
-// - 状态：M1 只能安装技能（MCP / 插件显示“即将支持”）；已安装时比较推荐版本给出“有更新”，目录损坏为“已损坏”；
-//   没有兼容当前 App 的版本为“不兼容”。
+// - 状态：能安装技能与 MCP（插件显示“即将支持”，本机架构没有包的 MCP 版本不参与推荐）；已安装时比较推荐版本
+//   给出“有更新”，目录损坏、目录已丢失或 MCP 在 mcp.json 里的条目没了为“已损坏”；没有兼容当前 App 的版本为“不兼容”。
 
 import {
   compareSemVer,
   localized,
+  type MarketArch,
   type MarketEntry,
   type MarketIndex,
   type MarketKind,
@@ -22,7 +23,7 @@ export type KindFilter = "all" | MarketKind;
 export type MarketSort = "recommended" | "newest" | "updated";
 
 /** 当前版本可以从市场安装的类别 */
-export const INSTALLABLE_KINDS: readonly MarketKind[] = ["skill"];
+export const INSTALLABLE_KINDS: readonly MarketKind[] = ["skill", "mcp"];
 /** 首屏“精选”使用的标签键 */
 export const FEATURED_LABEL = "featured";
 
@@ -165,17 +166,38 @@ export interface EntryState {
   installed: MarketInstalled | null;
 }
 
+/** 条目状态的额外依据 */
+export interface EntryStateOptions {
+  /** 本机架构：MCP 只推荐有本机架构安装包的版本；null 为未知 */
+  arch?: MarketArch | null;
+  /** 已安装、却在 mcp.json 里没有服务器条目的 MCP 名字 */
+  missingServers?: ReadonlySet<string>;
+}
+
+/** 这个版本在本机架构上有没有安装包（架构未知时只要有包就算有） */
+function hasPackageFor(v: MarketVersion, arch: MarketArch | null | undefined): boolean {
+  if (v.package) return true;
+  if (!arch) return Object.keys(v.packages ?? {}).length > 0;
+  return v.packages?.[arch] !== undefined;
+}
+
 /** 条目的状态：`appVersion` 为 null（版本未知）时只看范围是否合法 */
 export function entryState(
   entry: MarketEntry,
   installed: ReadonlyMap<string, MarketInstalled>,
   appVersion: string | null,
+  options: EntryStateOptions = {},
 ): EntryState {
-  const target = recommendedVersion(entry, appVersion);
+  const usable = {
+    ...entry,
+    versions: entry.versions.filter((v) => hasPackageFor(v, options.arch)),
+  };
+  const target = recommendedVersion(usable, appVersion);
   const mine = installed.get(entry.name);
   const inst = mine && mine.kind === entry.kind ? mine : null;
   if (inst) {
-    if (inst.broken) return { status: "broken", target, installed: inst };
+    if (inst.broken || inst.missing || options.missingServers?.has(inst.name))
+      return { status: "broken", target, installed: inst };
     if (target && compareSemVer(target.version, inst.version) > 0)
       return { status: "update", target, installed: inst };
     return { status: "installed", target, installed: inst };

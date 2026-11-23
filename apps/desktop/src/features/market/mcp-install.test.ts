@@ -1,0 +1,313 @@
+import type { MarketEntry, MarketMcpTemplate, MarketVersion } from "@primus/protocol";
+import { describe, expect, it, vi } from "vitest";
+import { type MarketInstalled, MCP_CONFLICT, type Platform, PlatformError } from "@/lib/platform";
+import {
+  applyMarketServer,
+  archOf,
+  envValues,
+  installConflict,
+  installMarketMcp,
+  isMarketServer,
+  marketRecords,
+  missingServers,
+  reconcileCommands,
+  removeMarketServer,
+  testMarketMcp,
+  uninstallMarketMcp,
+  updateMcpJson,
+} from "./mcp-install";
+
+const DIR = "C:\\Primus\\data\\users\\S-1\\mcp\\amap";
+const NODE = "C:\\Primus\\resources\\runtime\\node.exe";
+
+const inst = (patch: Partial<MarketInstalled> = {}): MarketInstalled => ({
+  kind: "mcp",
+  name: "amap",
+  version: "1.0.0",
+  sha256: "a".repeat(64),
+  installedAt: 1,
+  source: "official",
+  dir: DIR,
+  broken: false,
+  runtime: "node",
+  entry: "index.mjs",
+  server: "amap",
+  command: NODE,
+  ...patch,
+});
+
+const template: MarketMcpTemplate = {
+  transport: "stdio",
+  runtime: "node",
+  entry: "index.mjs",
+  env: { AMAP_KEY: { required: true, secret: true }, REGION: { required: false } },
+};
+
+const version: MarketVersion = {
+  version: "1.0.0",
+  publishTimestamp: 1,
+  packages: { x64: { file: "mcp-amap-1.0.0-x64.zip", size: 1, sha256: "a".repeat(64) } },
+  mcp: template,
+};
+
+const entry: MarketEntry = {
+  name: "amap",
+  kind: "mcp",
+  title: { zh: "高德" },
+  metadata: { labels: [] },
+  versions: [version],
+};
+
+const servers = (text: string | null) => JSON.parse(text ?? "{}").mcpServers ?? {};
+
+describe("市场 MCP 的 mcp.json 合成与合并", () => {
+  it("架构与路径判断", () => {
+    expect([archOf("x64"), archOf("x86_64"), archOf("aarch64"), archOf(undefined)]).toEqual([
+      "x64",
+      "x64",
+      "arm64",
+      null,
+    ]);
+    expect(isMarketServer({ command: NODE, args: [`${DIR}\\index.mjs`] }, DIR)).toBe(true);
+    // 大小写与分隔符不同也算（Windows 路径）
+    expect(isMarketServer({ args: ["c:/primus/data/users/s-1/mcp/amap/x.js"] }, DIR)).toBe(true);
+    expect(isMarketServer({ args: [`${DIR}2\\index.mjs`] }, DIR)).toBe(false);
+    expect(isMarketServer({ args: [DIR] }, DIR)).toBe(false);
+    expect(isMarketServer({ url: "https://x" }, DIR)).toBe(false);
+  });
+
+  it("只保存声明过且非空的值", () => {
+    expect(envValues(template, { AMAP_KEY: " k ", REGION: "", OTHER: "x" })).toEqual({
+      AMAP_KEY: " k ",
+    });
+  });
+
+  it("写入新条目、保留其他服务器与格式；更新时保留用户改过的非启动字段", () => {
+    const original =
+      '{\n    "mcpServers": {\n        "mine": { "command": "npx" }\n    },\n    "x": 1\n}\n';
+    const text = applyMarketServer(original, inst(), template, { AMAP_KEY: "k1" });
+    expect(text.startsWith('{\n    "mcpServers"')).toBe(true);
+    const doc = JSON.parse(text);
+    expect(Object.keys(doc.mcpServers)).toEqual(["mine", "amap"]);
+    expect(doc.x).toBe(1);
+    expect(doc.mcpServers.amap).toEqual({
+      command: NODE,
+      args: [`${DIR}\\index.mjs`],
+      cwd: DIR,
+      env: { AMAP_KEY: "k1" },
+    });
+    // 用户停用了它、改了暴露方式与超时：更新只换启动相关字段
+    const edited = JSON.parse(text);
+    Object.assign(edited.mcpServers.amap, {
+      enabled: false,
+      exposure: "direct",
+      timeout: 60,
+      env: { AMAP_KEY: "old", EXTRA: "user" },
+    });
+    const next = applyMarketServer(
+      JSON.stringify(edited),
+      inst({ command: "D:\\new\\node.exe" }),
+      { ...template, args: ["--v2"], exposure: "codemode" },
+      { AMAP_KEY: "k2" },
+    );
+    expect(servers(next).amap).toEqual({
+      command: "D:\\new\\node.exe",
+      args: [`${DIR}\\index.mjs`, "--v2"],
+      cwd: DIR,
+      env: { AMAP_KEY: "k2" },
+      exposure: "direct",
+      enabled: false,
+      timeout: 60,
+    });
+  });
+
+  it("同名（或只差 - 与 _）的手写服务器：拒绝，不改动", () => {
+    const mine = JSON.stringify({ mcpServers: { amap: { command: "npx", args: ["amap"] } } });
+    expect(installConflict(mine, "amap", DIR)).toContain("mcp.json 中已有服务器“amap”");
+    expect(() => applyMarketServer(mine, inst(), template, { AMAP_KEY: "k" })).toThrow(
+      "mcp.json 中已有服务器",
+    );
+    const clash = JSON.stringify({ mcpServers: { amap_x: { command: "npx" } } });
+    expect(installConflict(clash, "amap-x", DIR)).not.toBeNull();
+    // 自己的条目不算冲突
+    const own = applyMarketServer(null, inst(), template, { AMAP_KEY: "k" });
+    expect(installConflict(own, "amap", DIR)).toBeNull();
+    expect(() => applyMarketServer(null, inst({ command: undefined }), template, {})).toThrow(
+      "内置运行时",
+    );
+  });
+
+  it("删除只删自己的条目；对账只改 command；缺少条目的标出来", () => {
+    const own = applyMarketServer(
+      JSON.stringify({ mcpServers: { mine: { command: "npx" } } }),
+      inst(),
+      template,
+      { AMAP_KEY: "k" },
+    );
+    expect(Object.keys(servers(removeMarketServer(own, inst())))).toEqual(["mine"]);
+    expect(
+      removeMarketServer(JSON.stringify({ mcpServers: { amap: { command: "npx" } } }), inst()),
+    ).toBeNull();
+    expect(removeMarketServer(null, inst())).toBeNull();
+
+    expect(reconcileCommands(own, [inst()])).toBeNull();
+    const moved = reconcileCommands(own, [inst({ command: "E:\\Primus\\node.exe" })]);
+    expect(servers(moved).amap.command).toBe("E:\\Primus\\node.exe");
+    expect(servers(moved).amap.env).toEqual({ AMAP_KEY: "k" });
+    // 目录已丢失、运行时缺失、技能：不碰
+    expect(reconcileCommands(own, [inst({ command: "x", missing: true })])).toBeNull();
+    expect(reconcileCommands(own, [inst({ command: undefined })])).toBeNull();
+
+    expect([...missingServers(own, [inst()])]).toEqual([]);
+    expect([
+      ...missingServers("{}", [inst(), inst({ name: "b", server: "b", missing: true })]),
+    ]).toEqual(["amap"]);
+    expect([...missingServers("{", [inst()])]).toEqual([]);
+    const records = marketRecords(own, [inst()]);
+    expect([...records.keys()]).toEqual(["amap"]);
+  });
+});
+
+/** 内存里的 mcp.json，带版本冲突检查；`conflictOnce` 时第一次写入以冲突拒绝 */
+function fakePlatform(initial: string | null, opts: { conflictOnce?: boolean } = {}) {
+  let text = initial;
+  let version = 0;
+  let conflict = opts.conflictOnce ?? false;
+  const installed: MarketInstalled[] = [];
+  const env = new Map<string, Record<string, string>>();
+  const platform = {
+    mcpConfigRead: vi.fn(async () => ({ path: "mcp.json", text, version: String(version) })),
+    mcpConfigWrite: vi.fn(async (next: string, v: string) => {
+      if (conflict || v !== String(version)) {
+        conflict = false;
+        version++;
+        throw new PlatformError("mcp.json 已在别处被修改", MCP_CONFLICT);
+      }
+      text = next;
+      version++;
+      return String(version);
+    }),
+    marketInstall: vi.fn(async () => {
+      const i = inst();
+      installed.push(i);
+      return i;
+    }),
+    marketUninstall: vi.fn(async () => {
+      installed.length = 0;
+      env.delete("amap");
+    }),
+    marketEnvSet: vi.fn(async (name: string, values: Record<string, string>) => {
+      if (Object.keys(values).length) env.set(name, values);
+      else env.delete(name);
+    }),
+    mcpList: vi.fn(async () => ({
+      code: 0,
+      stdout: JSON.stringify({
+        servers: [{ name: "amap", state: "connected", tools: ["weather_now"] }],
+        errors: [],
+      }),
+      stderr: "",
+      timedOut: false,
+    })),
+  };
+  return { platform, text: () => text, installed, env };
+}
+
+describe("市场 MCP 的安装与卸载流程", () => {
+  it("版本冲突时重读重试一次", async () => {
+    const fake = fakePlatform("{}", { conflictOnce: true });
+    expect(await updateMcpJson(fake.platform, () => '{"mcpServers":{}}')).toBe(true);
+    expect(fake.platform.mcpConfigWrite).toHaveBeenCalledTimes(2);
+    expect(await updateMcpJson(fake.platform, () => null)).toBe(false);
+  });
+
+  it("安装：装文件 → 保存值 → 写 mcp.json → 测试连接", async () => {
+    const fake = fakePlatform(null);
+    const { installed, test } = await installMarketMcp(
+      fake.platform as unknown as Platform,
+      entry,
+      version,
+      { AMAP_KEY: "k" },
+      null,
+    );
+    expect(installed.name).toBe("amap");
+    expect(fake.env.get("amap")).toEqual({ AMAP_KEY: "k" });
+    expect(servers(fake.text()).amap.env).toEqual({ AMAP_KEY: "k" });
+    expect(test).toEqual({ ok: true, tools: ["weather_now"] });
+  });
+
+  it("必填项没填、或已有同名手写服务器：什么也不装", async () => {
+    const fake = fakePlatform(JSON.stringify({ mcpServers: { amap: { command: "npx" } } }));
+    const p = fake.platform as unknown as Platform;
+    await expect(installMarketMcp(p, entry, version, {}, null)).rejects.toThrow("AMAP_KEY");
+    await expect(installMarketMcp(p, entry, version, { AMAP_KEY: "k" }, null)).rejects.toThrow(
+      "mcp.json 中已有服务器",
+    );
+    expect(fake.platform.marketInstall).not.toHaveBeenCalled();
+  });
+
+  it("全新安装写 mcp.json 失败：卸载回滚，不留目录与保存的值", async () => {
+    const fake = fakePlatform(null);
+    fake.platform.mcpConfigWrite.mockRejectedValue(new Error("磁盘已满"));
+    await expect(
+      installMarketMcp(
+        fake.platform as unknown as Platform,
+        entry,
+        version,
+        { AMAP_KEY: "k" },
+        null,
+      ),
+    ).rejects.toThrow("磁盘已满");
+    expect(fake.platform.marketUninstall).toHaveBeenCalledWith("mcp", "amap");
+    expect(fake.installed).toEqual([]);
+    expect(fake.env.has("amap")).toBe(false);
+    // 更新失败不卸载（停在已装的文件上，由用户重试）
+    const again = fakePlatform(null);
+    again.platform.mcpConfigWrite.mockRejectedValue(new Error("磁盘已满"));
+    await expect(
+      installMarketMcp(
+        again.platform as unknown as Platform,
+        entry,
+        version,
+        { AMAP_KEY: "k" },
+        inst(),
+      ),
+    ).rejects.toThrow();
+    expect(again.platform.marketUninstall).not.toHaveBeenCalled();
+  });
+
+  it("卸载：先删 mcp.json 条目，再删目录与 env.json", async () => {
+    const own = applyMarketServer(
+      JSON.stringify({ mcpServers: { mine: { command: "npx" } } }),
+      inst(),
+      template,
+      { AMAP_KEY: "k" },
+    );
+    const fake = fakePlatform(own);
+    fake.env.set("amap", { AMAP_KEY: "k" });
+    await uninstallMarketMcp(fake.platform as unknown as Platform, inst());
+    expect(Object.keys(servers(fake.text()))).toEqual(["mine"]);
+    expect(fake.platform.marketUninstall).toHaveBeenCalledWith("mcp", "amap");
+    expect(fake.env.has("amap")).toBe(false);
+    const order = [
+      fake.platform.mcpConfigWrite.mock.invocationCallOrder[0],
+      fake.platform.marketUninstall.mock.invocationCallOrder[0],
+    ];
+    expect(order[0]).toBeLessThan(order[1] ?? 0);
+  });
+
+  it("连接测试：未列出、失败与已连接", async () => {
+    const out = (servers: unknown[], errors: string[] = []) => ({
+      mcpList: async () => ({
+        code: 1,
+        stdout: JSON.stringify({ servers, errors }),
+        stderr: "",
+        timedOut: false,
+      }),
+    });
+    expect(await testMarketMcp(out([]), "amap")).toMatchObject({ ok: false, state: "missing" });
+    expect(
+      await testMarketMcp(out([{ name: "amap", state: "failed", error: "spawn ENOENT" }]), "amap"),
+    ).toEqual({ ok: false, state: "failed", error: "spawn ENOENT" });
+  });
+});

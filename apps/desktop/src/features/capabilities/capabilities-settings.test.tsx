@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type Platform, setPlatformForTesting } from "@/lib/platform";
 import { createMockPlatform } from "@/lib/platform/mock";
+import { createMockMarket, MOCK_NODE_EXE } from "@/lib/platform/mock/market";
 import { strings } from "@/lib/strings";
 import { CapabilitiesSettings } from "./capabilities-settings";
 import { entryFromForm } from "./mcp-settings";
@@ -666,5 +667,78 @@ describe("设置·能力中心·联网（ADR 0020）", () => {
     const toggle = await screen.findByRole("switch", { name: tw.enabled });
     await waitFor(() => expect((toggle as HTMLInputElement).disabled).toBe(false));
     expect((toggle as HTMLInputElement).checked).toBe(true);
+  });
+});
+
+describe("设置·能力中心·MCP：来自市场的服务器（ADR 0024 M2）", () => {
+  afterEach(() => setPlatformForTesting(undefined));
+
+  const tmk = strings.settings.market.mcp;
+  const DIR = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock\\mcp\\amap-weather";
+
+  it("标出来源与版本，可更新到推荐版本（沿用保存的值）与卸载（不留残余）", async () => {
+    const market = createMockMarket({
+      installed: [
+        {
+          kind: "mcp",
+          name: "amap-weather",
+          version: "0.9.0",
+          sha256: "a".repeat(64),
+          installedAt: 1,
+          source: "official",
+          dir: DIR,
+          broken: false,
+          runtime: "node",
+          entry: "index.mjs",
+          server: "amap-weather",
+          command: MOCK_NODE_EXE,
+        },
+      ],
+      env: { "amap-weather": { AMAP_KEY: "saved-key" } },
+    });
+    const base = createMockPlatform();
+    const platform = { ...base, ...market };
+    const file = await platform.mcpConfigRead();
+    const doc = JSON.parse(file.text ?? "{}");
+    doc.mcpServers["amap-weather"] = {
+      command: MOCK_NODE_EXE,
+      args: [`${DIR}\\index.mjs`],
+      cwd: DIR,
+      env: { AMAP_KEY: "saved-key" },
+    };
+    await platform.mcpConfigWrite(JSON.stringify(doc, null, 2), file.version);
+    setPlatformForTesting(platform);
+    render(<CapabilitiesSettings />);
+    openMcp();
+    const li = await row(tm.title, "amap-weather");
+    expect(await within(li).findByText("来自市场 · v0.9.0")).toBeTruthy();
+    expect(li.textContent).not.toContain("filesystem");
+
+    const install = vi.spyOn(platform, "marketInstall");
+    fireEvent.click(
+      await within(li).findByRole("button", { name: "把 amap-weather 更新到 v1.0.0" }),
+    );
+    await waitFor(() => expect(install).toHaveBeenCalledWith("mcp", "amap-weather", "1.0.0"));
+    expect(await screen.findByText(/已把“高德天气”更新到 v1\.0\.0/)).toBeTruthy();
+    const after = JSON.parse((await platform.mcpConfigRead()).text ?? "{}").mcpServers;
+    expect(after["amap-weather"].env).toEqual({ AMAP_KEY: "saved-key" });
+
+    const updated = await row(tm.title, "amap-weather");
+    fireEvent.click(
+      within(updated).getByRole("button", {
+        name: tmk.uninstallLabel.replace("{name}", "amap-weather"),
+      }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain("会删除 mcp.json 中的条目");
+    fireEvent.click(within(dialog).getByRole("button", { name: t.deleteConfirm }));
+    await waitFor(async () =>
+      expect(
+        JSON.parse((await platform.mcpConfigRead()).text ?? "{}").mcpServers["amap-weather"],
+      ).toBeUndefined(),
+    );
+    expect(await platform.marketInstalledList()).toEqual([]);
+    expect(await platform.marketEnvGet("amap-weather")).toEqual({});
+    expect(screen.queryByText(/工作区|信任/)).toBeNull();
   });
 });
