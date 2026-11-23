@@ -24,8 +24,8 @@
 //   或新版本号低于已发布的最高版本，构建失败。重新构建未改动的条目沿用原来的发布时间。
 // - 输出目录先清空；写出 index.json、`<类>-<名>-<版本>.zip`、`icon-<名>.<svg|png>`、`readme-<名>.md`。GitHub Release
 //   的附件没有目录，所以图标与 README 是平铺的附件名，相对索引所在的 Release 解析。
-// - --smoked：`<目录>/<arch>/smoked-<arch>.json` 是 mcp 作业冒烟过的新 MCP 安装包（文件名 → SHA-256）；给出时要发布的
-//   新 MCP 包必须与之逐个一致（冒烟的就是最终上传的字节），否则失败。沿用的已发布包不受影响。
+// - --smoked：`<目录>/<arch>/smoked-<arch>.json` 是 mcp 作业冒烟过的 MCP 安装包（文件名 → SHA-256）；给出时要发布的
+//   新包与要沿用的已发布包都必须与之逐个一致（冒烟的就是最终发布的字节），否则失败。
 // - --keep-list：写出发布后 Release 应有的全部附件名（本次输出 + 索引引用的旧版本安装包），工作流据此删除其余附件。
 // 单测：scripts/build-market.test.ts。
 
@@ -848,6 +848,19 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
         }
       }
       versions.push(...old.versions.filter((v) => v.version !== ver));
+    }
+    // 给出冒烟记录时，沿用的已发布包也必须正是 mcp 作业冒烟过的那个（两个作业之间 Release 上的索引变了也不放过）
+    const unsmokedReuse =
+      reuse && smoked
+        ? Object.entries(reuse.packages ?? {}).find(
+            ([arch, p]) => smoked[arch]?.[p.file] !== p.sha256,
+          )
+        : undefined;
+    if (unsmokedReuse) {
+      errors.push(
+        `${where}：沿用的已发布安装包 ${unsmokedReuse[1].file} 没有经过本次冒烟，或与冒烟时的字节不同，不发布`,
+      );
+      continue;
     }
     if (reuse) versions.push({ ...fresh, packages: reuse.packages, publishTimestamp });
     else {

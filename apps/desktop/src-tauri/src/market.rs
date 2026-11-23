@@ -519,7 +519,7 @@ pub(crate) use install::{
     InstalledEntry, cached_index, check_kind, config_mark, current_arch, download, find_package,
     install, installed, uninstall,
 };
-pub(crate) use mcp::{Reconciled, env_get, env_set, reconcile};
+pub(crate) use mcp::{Reconciled, env_check, env_get, env_set, reconcile};
 
 #[cfg(test)]
 mod tests;

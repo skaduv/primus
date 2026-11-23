@@ -479,10 +479,25 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
       prebuilt,
       previous: result.index,
       onlyArch: "x64",
-      smoked: { x64: {}, arm64: {} },
     });
     expect(one.index.entries[0].versions[0].packages).toEqual(v.packages);
     expect(one.files.some((f) => f.name.startsWith("mcp-deps-"))).toBe(false);
+    // 沿用时冒烟记录同样要覆盖被沿用的包：没冒烟过（或字节不同）就不发布
+    expect(
+      buildMarket({ root, generatedAt: 2, prebuilt, previous: result.index, smoked }).index
+        .entries[0].versions[0].packages,
+    ).toEqual(v.packages);
+    expect(
+      errorsOf(() =>
+        buildMarket({
+          root,
+          generatedAt: 2,
+          prebuilt,
+          previous: result.index,
+          smoked: { x64: {} },
+        }),
+      ),
+    ).toEqual([expect.stringContaining("沿用的已发布安装包")]);
 
     // 源码变了而版本没升：失败
     writeFileSync(join(root, "mcp/deps/server/index.mjs"), "changed\n");

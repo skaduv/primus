@@ -504,6 +504,8 @@ export interface Platform {
   marketEnvGet(name: string): Promise<Record<string, string>>;
   /** 整体替换市场 MCP 保存的环境变量（明文保存在本机）；空对象删除记录 */
   marketEnvSet(name: string, values: Record<string, string>): Promise<void>;
+  /** 只校验一组值现在能否存进 env.json（名字、个数、单个值与整个文件的上限），不写入；换文件之前调用 */
+  marketEnvCheck(name: string, values: Record<string, string>): Promise<void>;
   /**
    * 市场 MCP 的 `mcp.json` 条目写好（`pending = false`，同时清掉 `previousDirs`）或开始改写（`true`）时更新安装记录的
    * `configPending`；`sha256` 须与当前安装一致，否则拒绝（安装已变化）
@@ -813,6 +815,7 @@ export const COMMANDS = {
   marketEnvGet: "market_env_get",
   marketEnvSet: "market_env_set",
   marketConfigMark: "market_config_mark",
+  marketEnvCheck: "market_env_check",
   storageUsage: "storage_usage",
   storageClean: "storage_clean",
   diagnosticsExport: "diagnostics_export",

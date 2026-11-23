@@ -325,6 +325,7 @@ pub fn run() {
             commands::market_env_get,
             commands::market_env_set,
             commands::market_config_mark,
+            commands::market_env_check,
             commands::mcp_config_read,
             commands::mcp_config_write,
             commands::mcp_list,

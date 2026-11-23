@@ -23,6 +23,7 @@ type MarketMethods = Pick<
   | "marketEnvGet"
   | "marketEnvSet"
   | "marketConfigMark"
+  | "marketEnvCheck"
 >;
 
 const USER_ROOT = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock";
@@ -307,6 +308,13 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
         if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(k)) throw new PlatformError(`环境变量名无效：${k}`);
       if (Object.keys(values).length) env.set(name, structuredClone(values));
       else env.delete(name);
+    },
+    marketEnvCheck: async (_name, values) => {
+      for (const [k, v] of Object.entries(values)) {
+        if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(k)) throw new PlatformError(`环境变量名无效：${k}`);
+        if (new TextEncoder().encode(v).length > 32 * 1024 || v.includes("\0"))
+          throw new PlatformError(`环境变量 ${k} 的值过长或含有空字符`);
+      }
     },
     marketConfigMark: async (name, sha256, pending) => {
       const had = installed.get(name);

@@ -79,6 +79,30 @@ pub(crate) fn env_set(
     name: &str,
     values: &BTreeMap<String, String>,
 ) -> Result<(), MarketError> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(text) = next_env_file(dirs, name, values)? {
+        write_atomic(&env_path(dirs), &text)?;
+    }
+    Ok(())
+}
+
+/// 只校验（`market_env_check`）：这组值现在能不能存进 `env.json`（名字、个数、单个值与整个文件的上限），不写入。
+/// 前端在换文件之前调用，免得装好新版本才发现值存不进去。
+pub(crate) fn env_check(
+    dirs: &MarketDirs,
+    name: &str,
+    values: &BTreeMap<String, String>,
+) -> Result<(), MarketError> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    next_env_file(dirs, name, values).map(|_| ())
+}
+
+/// 校验并算出替换后的 `env.json` 全文；内容不变时为 None。调用方持有 [`ENV_LOCK`]。
+fn next_env_file(
+    dirs: &MarketDirs,
+    name: &str,
+    values: &BTreeMap<String, String>,
+) -> Result<Option<Vec<u8>>, MarketError> {
     if !valid_name(name) {
         return Err(invalid(format!("条目名无效：{name}")));
     }
@@ -93,7 +117,6 @@ pub(crate) fn env_set(
             return Err(invalid(format!("环境变量 {k} 的值过长或含有空字符")));
         }
     }
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut all = read_env_file(dirs)?;
     let changed = if values.is_empty() {
         all.remove(name).is_some()
@@ -101,7 +124,7 @@ pub(crate) fn env_set(
         all.insert(name.to_owned(), values.clone()).as_ref() != Some(values)
     };
     if !changed {
-        return Ok(());
+        return Ok(None);
     }
     let mut text = serde_json::to_vec_pretty(&all).map_err(io::Error::other)?;
     text.push(b'\n');
@@ -113,8 +136,7 @@ pub(crate) fn env_set(
             ENV_MAX_FILE / 1024 / 1024
         )));
     }
-    write_atomic(&env_path(dirs), &text)?;
-    Ok(())
+    Ok(Some(text))
 }
 
 /// 启动对账的结果（只记日志）。

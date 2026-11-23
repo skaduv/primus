@@ -1095,8 +1095,6 @@ export const strings = {
         helpLabel: "打开 {name} 的获取指引",
         fillFirst: "请先在详情里填写“{name}”需要的环境变量，再安装",
         missingEnv: "请填写：{names}",
-        envTooMany: "环境变量最多 {n} 个",
-        envTooLong: "环境变量 {name} 的值超过 32 KiB 或含有空字符，未安装、未保存",
         save: "保存并重新连接",
         saved: "已保存“{name}”的环境变量",
         saveFailed: "保存失败",

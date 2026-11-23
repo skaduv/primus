@@ -7,12 +7,14 @@
 // - 状态机（ADR 0024 第 14 节）：薄壳装好文件时安装记录带 `configPending`，前端写好 `mcp.json` 后 marketConfigMark
 //   清掉；没清掉（任何一步失败或中断）的在列表里标为已损坏，修复即从中断处往前补（同版本不重新下载）。env.json 是
 //   “要写进配置的值”，失败时不回退，修复用它补写；
-// - 安装 / 更新 / 修复：锁内重读安装记录确认没变 → 校验值（含薄壳的长度上限，换文件前）与同名冲突 → marketInstall
+// - 安装 / 更新 / 修复：锁内重读安装记录确认没变 → 校验值（marketEnvCheck，换文件前）与同名冲突 → marketInstall
 //   （修复同版本的待写安装时跳过）→ 保存值（env.json，明文）→ 写 `mcp.json`（版本冲突时重读重试一次）→
 //   marketConfigMark → `mcp list` 测试连接。全新安装失败时按卸载回滚（卸载本身也可重试）；更新保留用户在条目上改过的
 //   非启动字段（enabled、exposure、description、timeout 等），启动相关的 command / args / cwd / env 以市场模板为准；
-// - 保存值：锁内确认安装没变且配置已写好 → 标记待写 → 保存 env.json → 只改写条目的 env（其余启动字段不动）→ 清标记；
-// - 卸载：先删 `mcp.json` 条目，再让薄壳删目录与 env.json 里的值，两处都不留残余；
+// - 保存值：锁内确认安装没变且配置已写好 → 校验值 → 标记待写 → 保存 env.json → 只改写条目的 env（其余启动字段不动）
+//   → 清标记；
+// - 卸载：锁内确认安装没变 → 先删 `mcp.json` 条目，再让薄壳删目录与 env.json 里的值（目录已丢失的反过来：先清值再删
+//   条目，清值失败时条目还在、可以再卸载）；
 // - 对账：已安装的市场条目在 `mcp.json` 里的 command 与当前内置运行时路径不一致（安装目录变了）时改写；
 //   启动字段（args、cwd、env 的值）指向旧安装目录的，一并改到当前安装目录；
 //   缺少服务器条目的标为“已损坏”，由界面提供修复。
@@ -152,23 +154,6 @@ export function envValues(
     if (typeof v === "string" && v.trim()) out[name] = v;
   }
   return out;
-}
-
-/** 薄壳 `env.json` 的单条目上限（与 market/mcp.rs 一致）：在换文件之前检查，免得装好新版本才发现值存不进去 */
-const ENV_MAX_VARS = 64;
-const ENV_MAX_VALUE_BYTES = 32 * 1024;
-
-/** 要保存的值超出薄壳的上限（个数、单个值的 UTF-8 字节数、空字符）时返回说明，否则为 null */
-export function envProblem(values: Record<string, string>): string | null {
-  const names = Object.keys(values);
-  if (names.length > ENV_MAX_VARS) return fill(t.envTooMany, { n: String(ENV_MAX_VARS) });
-  const encoder = new TextEncoder();
-  for (const name of names) {
-    const v = values[name] ?? "";
-    if (v.includes("\0") || encoder.encode(v).length > ENV_MAX_VALUE_BYTES)
-      return fill(t.envTooLong, { name });
-  }
-  return null;
 }
 
 /**
@@ -311,6 +296,17 @@ export function staleServers(
   return out;
 }
 
+/** 条目的 command、args、cwd 已与安装记录按模板合成的一致（补写配置时据此只改 env） */
+function launchMatches(entry: Obj, inst: MarketInstalled, tpl: MarketMcpTemplate): boolean {
+  if (!inst.command) return false;
+  const expected = marketMcpServerEntry(tpl, inst.dir, inst.command, {});
+  return (
+    samePath(entry.command, expected.command) &&
+    sameLaunchArgs(entry.args, expected.args) &&
+    samePath(entry.cwd, expected.cwd)
+  );
+}
+
 /** 两个路径（或都没有）按 Windows 的路径语义相同：不区分大小写、`\` 与 `/` 等价 */
 function samePath(a: unknown, b: unknown): boolean {
   if (typeof a === "string" && typeof b === "string") return pathKey(a) === pathKey(b);
@@ -404,6 +400,7 @@ type InstallPlatform = Pick<
   | "marketEnvGet"
   | "marketEnvSet"
   | "marketConfigMark"
+  | "marketEnvCheck"
   | "mcpConfigRead"
   | "mcpConfigWrite"
   | "mcpList"
@@ -459,9 +456,8 @@ async function installLocked(
   const missing = missingRequiredEnv(template, values);
   if (missing.length) throw new Error(fill(t.missingEnv, { names: missing.join("、") }));
   const saved = envValues(template, values);
-  // 值的上限在换文件之前检查：装好新版本才被 env.json 拒绝会让更新停在半路
-  const problem = envProblem(saved);
-  if (problem) throw new Error(problem);
+  // 值能否存进 env.json（含整个文件的上限）由薄壳在换文件之前校验：装好新版本才被拒绝会让更新停在半路
+  await platform.marketEnvCheck(entry.name, saved);
   // 先确认没有同名的手写服务器，免得装好文件才发现写不进 mcp.json（missing 记录的条目也算自己的）
   const before = await platform.mcpConfigRead();
   const conflict = installConflict(before.text, cur ? serverName(cur) : entry.name, cur);
@@ -479,7 +475,14 @@ async function installLocked(
     resume && cur ? cur : await platform.marketInstall("mcp", entry.name, version.version);
   try {
     await platform.marketEnvSet(entry.name, saved);
-    await updateMcpJson(platform, (text) => applyMarketServer(text, installed, template, saved));
+    // 补写（修复同版本的待写安装）时条目的启动字段已与模板一致（如只差保存值那一步）：只改 env，保留用户自加的变量；
+    // 否则按模板整体重写启动字段
+    await updateMcpJson(platform, (text) => {
+      const current = resume ? marketServerEntry(text, installed) : null;
+      return current && launchMatches(current, installed, template)
+        ? applyMarketEnv(text, installed, template, saved)
+        : applyMarketServer(text, installed, template, saved);
+    });
     const done = await platform.marketConfigMark(entry.name, installed.sha256, false);
     let test: McpTestResult | null = null;
     try {
@@ -501,7 +504,7 @@ type UninstallPlatform = Pick<
 >;
 
 /**
- * 卸载：先删 mcp.json 里的条目，再删目录与 env.json 里的值（目录已丢失的 missing 条目同样清理）。
+ * 卸载：先删 mcp.json 里的条目，再删目录与 env.json 里的值；目录已丢失的 missing 条目先清值再删条目。
  * 薄壳卸载失败（如文件被占用、目录改名失败）而安装仍在时，放回删掉的条目，不让一次失败的卸载停用这个 MCP
  */
 export async function uninstallMarketMcp(
@@ -512,8 +515,16 @@ export async function uninstallMarketMcp(
 }
 
 async function uninstallLocked(platform: UninstallPlatform, inst: MarketInstalled): Promise<void> {
-  // 认领条目用锁内读到的记录（排队期间的更新可能带来新的 previousDirs）；读不到就用传入的
-  const owner = (await currentRecord(platform, inst.name).catch(() => undefined)) ?? inst;
+  // 排队期间被更新、修复或换了状态：不替用户卸载没确认过的那个安装，提示刷新；已经不在时照常清理（幂等）
+  const now = await currentRecord(platform, inst.name);
+  if (now && !sameInstall(now, inst)) throw new Error(t.changed);
+  const owner = now ?? inst;
+  if (owner.missing) {
+    // 目录已丢失：先让薄壳清 env.json，再删条目——清值失败时条目还在，列表里仍有这条可以再次卸载
+    await platform.marketUninstall("mcp", inst.name);
+    await updateMcpJson(platform, (text) => removeMarketServer(text, owner));
+    return;
+  }
   const removed: { entry: Obj | null } = { entry: null };
   await updateMcpJson(platform, (text) => {
     removed.entry = marketServerEntry(text, owner);
@@ -552,7 +563,12 @@ async function uninstallLocked(platform: UninstallPlatform, inst: MarketInstalle
 export async function saveMarketEnv(
   platform: Pick<
     Platform,
-    "marketEnvSet" | "marketInstalledList" | "marketConfigMark" | "mcpConfigRead" | "mcpConfigWrite"
+    | "marketEnvSet"
+    | "marketEnvCheck"
+    | "marketInstalledList"
+    | "marketConfigMark"
+    | "mcpConfigRead"
+    | "mcpConfigWrite"
   >,
   inst: MarketInstalled,
   version: MarketVersion,
@@ -562,8 +578,6 @@ export async function saveMarketEnv(
   const missing = missingRequiredEnv(template, values);
   if (missing.length) throw new Error(fill(t.missingEnv, { names: missing.join("、") }));
   const saved = envValues(template, values);
-  const problem = envProblem(saved);
-  if (problem) throw new Error(problem);
   await withMarketLock(inst.name, async () => {
     // 排队期间可能已被卸载、更新或停在配置待写：变了就不保存（免得重建已删除的条目或用错版本的模板）
     const now = await currentRecord(platform, inst.name);
@@ -571,14 +585,10 @@ export async function saveMarketEnv(
       throw new Error(t.changed);
     // 条目必须仍属于这个安装（否则请修复），确认后才开始改
     if (!marketServerEntry((await platform.mcpConfigRead()).text, now)) throw new Error(t.changed);
+    // 值能否存进 env.json 先校验（不标记、不改任何东西）
+    await platform.marketEnvCheck(inst.name, saved);
     await platform.marketConfigMark(inst.name, now.sha256, true);
-    try {
-      await platform.marketEnvSet(inst.name, saved);
-    } catch (e) {
-      // env.json 是整体原子替换：没写成就什么也没变，撤掉标记（撤不掉时停在可修复的状态）
-      await platform.marketConfigMark(inst.name, now.sha256, false).catch(() => {});
-      throw e;
-    }
+    await platform.marketEnvSet(inst.name, saved);
     await updateMcpJson(platform, (text) => applyMarketEnv(text, now, template, saved));
     await platform.marketConfigMark(inst.name, now.sha256, false);
   });

@@ -491,7 +491,8 @@ pub(super) enum Settled {
 /// - 替换、未提交、正式目录不在：新版本没就位，把旧目录改回正式目录；
 /// - 替换、未提交、正式目录在却不是市场安装：归属说不清，什么也不动、报错（下次再看）；
 /// - 替换、已提交或正式目录是市场安装：新版本已就位，先记“已提交”再删旧目录（删不完的留作残留，对账只删不恢复）；
-/// - 卸载：正式目录还在就改名移走，MCP 清掉 `env.json` 里的值，再删旧目录。
+/// - 卸载、正式目录还在：卸载还没移走它，视为没有发生（只删记录）；
+/// - 卸载、正式目录已移走：MCP 清掉 `env.json` 里的值，再删旧目录。
 ///
 /// 记录只在这些都做完后删除；任何一步失败都保留记录并报错，下次重试或启动时从头再走一遍。
 pub(super) fn recover(dirs: &MarketDirs, kind: &str, name: &str) -> Result<Settled, MarketError> {
@@ -535,12 +536,9 @@ pub(super) fn recover(dirs: &MarketDirs, kind: &str, name: &str) -> Result<Settl
             }
         }
         PendingOp::Replace => {}
+        // 正式目录还在：卸载没来得及把它移走（崩溃在改名前，或改名失败而记录没撤掉），视为没有发生，只删记录
+        PendingOp::Remove if present(&target)? => settled = Settled::RolledBack,
         PendingOp::Remove => {
-            if present(&target)? && owned_record(&target, kind, name).is_some() {
-                step("remove.old")
-                    .and_then(|()| fs::rename(&target, &old))
-                    .map_err(busy)?;
-            }
             if kind == "mcp" {
                 step("remove.env")?;
                 super::mcp::env_set(dirs, name, &Default::default())?;
@@ -570,8 +568,14 @@ pub(super) fn sweep_old(dirs: &MarketDirs, kind: &str, name: &str) -> usize {
     let Ok(read) = fs::read_dir(parent) else {
         return 0;
     };
-    if pending_path(dirs, kind, name).exists() {
-        return 0;
+    // 读不出操作记录在不在（如没有权限）时不当作没有：旧目录可能还要恢复
+    match present(&pending_path(dirs, kind, name)) {
+        Ok(false) => {}
+        Ok(true) => return 0,
+        Err(e) => {
+            eprintln!("[market] 读取 {name} 的操作记录失败，保留旧目录：{e}");
+            return 0;
+        }
     }
     let mut cleaned = 0;
     for item in read.flatten() {
@@ -670,7 +674,9 @@ pub(super) fn remove_record_last(dir: &Path) -> io::Result<()> {
 ///
 /// 先收尾同名上一次中断的操作（替换中断时旧版本先恢复，再按正常卸载走；收不了尾就报错，值原样保留）。正式目录
 /// 不在（MCP 目录被手动删掉、只剩 `mcp.json` 条目）时只幂等地清 `env.json`。否则落盘卸载记录 → 正式目录整体改名
-/// （失败说明文件正被使用：撤掉记录，安装与值都原样保留）→ 其余（清值、删目录、删记录）交给 [`recover`]。
+/// （失败说明文件正被使用：安装与值都原样保留）→ 其余（清值、删目录、删记录）交给 [`recover`]。
+///
+/// 操作记录先于目录改名落盘（`fsync` 后改名）：NTFS 的元数据日志按顺序恢复，断电后不会出现“目录已改名、记录却丢了”。
 pub(crate) fn uninstall(dirs: &MarketDirs, kind: &str, name: &str) -> Result<(), MarketError> {
     check_kind(kind, name)?;
     let _ops = OPS.lock().unwrap_or_else(|p| p.into_inner());
@@ -699,6 +705,7 @@ pub(crate) fn uninstall(dirs: &MarketDirs, kind: &str, name: &str) -> Result<(),
     if let Err(e) =
         step("remove.old").and_then(|()| fs::rename(&target, old_dir(parent, name, &pending.id)))
     {
+        // 撤不掉记录也无妨：正式目录还在，收尾只会把这次卸载当作没有发生
         let _ = remove_pending(&journal, "remove.unjournal");
         return Err(busy(e));
     }

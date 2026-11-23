@@ -686,8 +686,8 @@ fn uninstall_recovers_from_every_failure_and_crash_point() {
                     Fault::Crash => (vec![], Some(point)),
                 };
                 let result = faulted(&fail, crash, || uninstall(&d, "mcp", "demo"));
-                // 改名之前失败：什么也没动；改名之后的失败只是清理没完成（删旧目录失败不算失败）
-                let kept = fault == Fault::Fail && i < 2;
+                // 改名之前失败或崩溃：卸载没有发生；改名之后的失败只是清理没完成（删旧目录失败不算失败）
+                let kept = i < 2;
                 match (fault, &result) {
                     (Fault::Crash, r) => assert!(r.is_none(), "{case}"),
                     (Fault::Fail, Some(r)) => {
@@ -695,7 +695,7 @@ fn uninstall_recovers_from_every_failure_and_crash_point() {
                     }
                     (Fault::Fail, None) => panic!("{case}: 不该崩溃"),
                 }
-                if kept {
+                if kept && fault == Fault::Fail {
                     assert_eq!(
                         settled_version(&d, "demo").as_deref(),
                         Some("1.0.0"),
@@ -703,8 +703,8 @@ fn uninstall_recovers_from_every_failure_and_crash_point() {
                     );
                     assert_eq!(env_get(&d, "demo").unwrap(), values, "{case}");
                 }
-                // 卸载记录一旦落盘就往前滚：要么整个没发生（安装与值都在），要么整个完成（目录与值都没了）
-                let gone = !kept && !(fault == Fault::Crash && point == "remove.journal");
+                // 正式目录移走之前中断：整个没发生（安装与值都在）；移走之后：往前滚到整个完成（目录与值都没了）
+                let gone = !kept;
                 if settle == Settle::Reconcile {
                     reconcile(&d);
                     let version = settled_version(&d, "demo");
@@ -725,6 +725,50 @@ fn uninstall_recovers_from_every_failure_and_crash_point() {
             }
         }
     }
+}
+
+#[test]
+fn uninstall_whose_rename_and_unjournal_both_fail_is_treated_as_never_started() {
+    let (root, d) = dirs("uninstall-double");
+    let values = std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]);
+    let v1 = versioned_zip("1.0.0");
+    install(&d, "mcp", "demo", "1.0.0", &mcp_located(&v1), &v1).unwrap();
+    env_set(&d, "demo", &values).unwrap();
+    let r = faulted(&["remove.old", "remove.unjournal"], None, || {
+        uninstall(&d, "mcp", "demo")
+    });
+    assert!(r.unwrap().is_err());
+    assert!(journal(&d, "demo").exists(), "记录没撤掉");
+    // 之后收尾不会在文件解除占用后悄悄卸载（前端已放回 mcp.json 条目）
+    let done = reconcile(&d);
+    assert_eq!(done.restored, 1);
+    assert_eq!(settled_version(&d, "demo").as_deref(), Some("1.0.0"));
+    assert_eq!(env_get(&d, "demo").unwrap(), values);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn env_check_validates_without_writing() {
+    let (root, d) = dirs("env-check");
+    let small = std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]);
+    env_set(&d, "keep", &small).unwrap();
+    let before = fs::read(d.cache.join("env.json")).unwrap();
+    super::mcp::env_check(&d, "demo", &small).unwrap();
+    assert_eq!(
+        fs::read(d.cache.join("env.json")).unwrap(),
+        before,
+        "只校验不写"
+    );
+    let long = std::collections::BTreeMap::from([("K".to_owned(), "x".repeat(32 * 1024 + 1))]);
+    assert!(super::mcp::env_check(&d, "demo", &long).is_err());
+    // 单个值合法、整个文件会超过上限：同样在换文件之前就能发现
+    let big: std::collections::BTreeMap<_, _> = (0..22)
+        .map(|i| (format!("K{i}"), "\u{1}".repeat(32 * 1024)))
+        .collect();
+    let err = super::mcp::env_check(&d, "big", &big).unwrap_err();
+    assert!(err.to_string().contains("4 MiB"), "{err}");
+    assert_eq!(fs::read(d.cache.join("env.json")).unwrap(), before);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

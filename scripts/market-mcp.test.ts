@@ -234,9 +234,19 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
       download: async (file: string) => assets.get(file) ?? null,
     });
     expect(ok).toEqual([
-      { name: "clock", reused: true, tools: ["current_time", "format_time", "date_diff"] },
+      {
+        name: "clock",
+        reused: true,
+        tools: ["current_time", "format_time", "date_diff"],
+        file: published.index.entries[0].versions[0].packages.x64.file,
+        sha256: published.index.entries[0].versions[0].packages.x64.sha256,
+      },
     ]);
-    expect(smokedRecord(ok)).toEqual({});
+    // 沿用的包同样记进冒烟记录（publish 只沿用冒烟过的字节）
+    expect(smokedRecord(ok)).toEqual({
+      [published.index.entries[0].versions[0].packages.x64.file]:
+        published.index.entries[0].versions[0].packages.x64.sha256,
+    });
 
     // 已发布的旧包（源码 SHA-256 与仓库相同、会被沿用）已经启动不了：失败
     const brokenRoot = temp();
@@ -356,6 +366,23 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
     await expect(
       smokeStdio({ command: process.execPath, args: ["-e", reply({})] }, 5000),
     ).rejects.toThrow("protocolVersion");
+    // 握手期间服务器先发 ping（与 initialize 同一个 id 也行）：回空结果，等到真正的响应再继续
+    const pinging = `
+      const out = (m) => console.log(JSON.stringify({ jsonrpc: "2.0", ...m }));
+      let buf = "";
+      process.stdin.on("data", (d) => {
+        buf += d;
+        for (const line of buf.split("\\n").slice(0, -1)) {
+          const m = JSON.parse(line);
+          if (m.method === "initialize") out({ id: 1, method: "ping" });
+          else if (m.id === 1 && m.result) out({ id: 1, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } } });
+          else if (m.method === "tools/list") out({ id: m.id, result: { tools: [{ name: "t" }] } });
+        }
+        buf = buf.slice(buf.lastIndexOf("\\n") + 1);
+      });`;
+    await expect(
+      smokeStdio({ command: process.execPath, args: ["-e", pinging] }, 5000),
+    ).resolves.toEqual(["t"]);
     await expect(
       smokeStdio(
         {

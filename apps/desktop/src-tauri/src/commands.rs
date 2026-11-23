@@ -1548,6 +1548,17 @@ pub(crate) fn market_env_set(
     Ok(crate::market::env_set(&dirs, &name, &values)?)
 }
 
+/// 只校验一组环境变量现在能否存进 `env.json`（名字、个数、单个值与整个文件的上限），不写入；换文件之前调用。
+#[tauri::command(async)]
+pub(crate) fn market_env_check(
+    paths: State<'_, DataPaths>,
+    name: String,
+    values: std::collections::BTreeMap<String, String>,
+) -> Result<(), CapabilityError> {
+    let dirs = crate::market::MarketDirs::new(&paths);
+    Ok(crate::market::env_check(&dirs, &name, &values)?)
+}
+
 /// 前端写好（`pending = false`）或开始改写（`true`）市场 MCP 的 `mcp.json` 条目时更新安装记录的 `configPending`
 /// （ADR 0024 第 14 节）；`sha256` 须与当前安装一致。
 #[tauri::command(async)]

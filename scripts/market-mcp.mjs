@@ -239,13 +239,23 @@ export function smokeStdio(entry, timeoutMs = SMOKE_TIMEOUT_MS) {
     let buf = "";
     let stderr = "";
     let settled = false;
+    let closed = false;
+    child.on("close", () => {
+      closed = true;
+    });
     const finish = (err, value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      const done = () => (err ? reject(err) : resolvePromise(value));
+      if (closed) return done();
+      // 等进程真正退出、释放文件后再交回结果（Windows 上解压目录随后要删除）；最多等 5 秒
+      const wait = setTimeout(done, 5000);
+      child.once("close", () => {
+        clearTimeout(wait);
+        done();
+      });
       child.kill();
-      if (err) reject(err);
-      else resolvePromise(value);
     };
     const timer = setTimeout(
       () => finish(new Error(`${timeoutMs / 1000} 秒内没有完成握手与 tools/list`)),
@@ -253,9 +263,10 @@ export function smokeStdio(entry, timeoutMs = SMOKE_TIMEOUT_MS) {
     );
     const send = (msg) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
     child.on("error", (e) => finish(new Error(`无法启动：${e.message}`)));
-    child.on("exit", (code) =>
-      finish(new Error(`进程提前退出（${code}）${stderr ? `：${stderr.trim().slice(-500)}` : ""}`)),
-    );
+    child.on("exit", (code) => {
+      closed = true;
+      finish(new Error(`进程提前退出（${code}）${stderr ? `：${stderr.trim().slice(-500)}` : ""}`));
+    });
     child.stderr.on("data", (d) => {
       stderr += d;
     });
@@ -273,6 +284,16 @@ export function smokeStdio(entry, timeoutMs = SMOKE_TIMEOUT_MS) {
         } catch {
           finish(new Error(`stdout 出现非 JSON-RPC 内容：${line.slice(0, 200)}`));
           return;
+        }
+        // 服务器发来的请求或通知（有 method）：握手期间可能 ping，按规范回空结果；别的请求回“不支持”，通知忽略
+        if (typeof msg.method === "string") {
+          if (msg.id !== undefined && msg.id !== null)
+            send(
+              msg.method === "ping"
+                ? { id: msg.id, result: {} }
+                : { id: msg.id, error: { code: -32601, message: "Method not found" } },
+            );
+          continue;
         }
         if (msg.error) {
           finish(
@@ -361,7 +382,7 @@ function smokeCore(name, entry, { node, core }) {
       return `Core 命令行以 ${r.status ?? r.signal} 退出${r.stderr ? `：${String(r.stderr).trim().slice(-500)}` : ""}`;
     return checkCoreList(r.stdout ?? "", name);
   } finally {
-    rmSync(agentDir, { recursive: true, force: true });
+    removeQuietly(agentDir);
   }
 }
 
@@ -411,11 +432,13 @@ export async function smoke({
         const dir = join(work, name);
         extractPackage(data, dir);
         const tools = await smokeOne(name, template, dir, { runtimeDir, core, command });
-        results.push(
-          reused
-            ? { name, reused: true, tools }
-            : { name, tools, file: pkg.file, sha256: pkg.sha256 },
-        );
+        results.push({
+          name,
+          ...(reused ? { reused: true } : {}),
+          tools,
+          file: pkg.file,
+          sha256: pkg.sha256,
+        });
       } catch (e) {
         results.push(
           reused
@@ -425,16 +448,28 @@ export async function smoke({
       }
     }
   } finally {
-    rmSync(work, { recursive: true, force: true });
+    removeQuietly(work);
   }
   return results;
 }
 
-/** 冒烟记录：通过冒烟的新包 → SHA-256（publish 作业的生成器只发布与之一致的字节） */
+/**
+ * 冒烟记录：通过冒烟的安装包（新包与沿用的已发布包）→ SHA-256。publish 作业的生成器只发布、只沿用与之一致的字节，
+ * 两个作业之间 Release 上的索引即使变了也不会带出没冒烟过的包
+ */
 export function smokedRecord(results) {
   return Object.fromEntries(
-    results.filter((r) => !r.reused && !r.error && r.file).map((r) => [r.file, r.sha256]),
+    results.filter((r) => !r.error && r.file).map((r) => [r.file, r.sha256]),
   );
+}
+
+/** 删除临时目录：Windows 上刚退出的进程可能还占着文件，重试几次；仍删不掉只告警，不让已通过的冒烟失败 */
+function removeQuietly(dir) {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  } catch (e) {
+    console.warn(`临时目录 ${dir} 没能删除：${errorMessage(e)}`);
+  }
 }
 
 /**
