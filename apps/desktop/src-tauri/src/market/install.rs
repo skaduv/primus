@@ -333,6 +333,11 @@ fn place(
         }
         Some(m) => {
             skill_archive::extract_zip_with(data, &root, &MCP_LIMITS)?;
+            for item in fs::read_dir(&root)? {
+                if item?.file_name().eq_ignore_ascii_case(INSTALL_FILE) {
+                    return Err(invalid("安装包根目录的 install.json 为安装记录保留"));
+                }
+            }
             if !join_relative(&root, &m.entry).is_file() {
                 return Err(invalid(format!("安装包里没有入口文件 {}", m.entry)));
             }
@@ -384,6 +389,7 @@ fn place(
     let mut pending = Pending {
         op: PendingOp::Replace,
         id: id.into_owned(),
+        old_record,
         committed: false,
     };
     write_pending(&journal, &pending, "replace.journal")?;
@@ -440,7 +446,7 @@ fn present(path: &Path) -> io::Result<bool> {
 
 /// 目录是这个条目的市场安装（不是链接、有类别与名字都对的 `install.json`）时返回它的记录。
 pub(super) fn owned_record(dir: &Path, kind: &str, name: &str) -> Option<InstallRecord> {
-    if crate::skills::is_link(dir) {
+    if crate::skills::is_link(dir) || crate::skills::is_link(&dir.join(INSTALL_FILE)) {
         return None;
     }
     read_record(dir).filter(|r| r.kind == kind && r.name == name)
@@ -463,6 +469,9 @@ struct Pending {
     op: PendingOp,
     /// 正式目录改成的临时名 `.<名>.old-<id>`
     id: String,
+    /// 改名前的安装记录；包含安装编号，也能识别没有编号的旧版技能记录。
+    #[serde(default)]
+    old_record: Option<InstallRecord>,
     /// 替换：新版本已就位（旧目录只删不恢复）；卸载：原安装已移走（不再把正式路径视为未开始卸载）
     #[serde(default)]
     committed: bool,
@@ -470,6 +479,21 @@ struct Pending {
 
 pub(super) fn pending_path(dirs: &MarketDirs, kind: &str, name: &str) -> PathBuf {
     dirs.cache.join(OPS_DIR).join(format!("{kind}-{name}.json"))
+}
+
+/// 与 stage_name 的 PID-十六进制纳秒-计数格式一致，只允许一个路径分量。
+fn valid_operation_id(id: &str) -> bool {
+    let mut parts = id.split('-');
+    let decimal =
+        |p: &str, max| !p.is_empty() && p.len() <= max && p.bytes().all(|b| b.is_ascii_digit());
+    parts.next().is_some_and(|p| decimal(p, 10))
+        && parts.next().is_some_and(|p| {
+            !p.is_empty()
+                && p.len() <= 32
+                && p.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        && parts.next().is_some_and(|p| decimal(p, 20))
+        && parts.next().is_none()
 }
 
 fn old_dir(parent: &Path, name: &str, id: &str) -> PathBuf {
@@ -518,6 +542,9 @@ pub(super) enum Settled {
 pub(super) fn recover(dirs: &MarketDirs, kind: &str, name: &str) -> Result<Settled, MarketError> {
     let journal = pending_path(dirs, kind, name);
     let parent = kind_dir(dirs, kind);
+    if crate::skills::is_link(&journal) {
+        return Err(invalid(format!("{name} 的操作记录是链接，暂不收尾")));
+    }
     let mut pending: Pending = match fs::read(&journal) {
         Ok(raw) => serde_json::from_slice(&raw).map_err(|_| {
             invalid(format!(
@@ -532,14 +559,27 @@ pub(super) fn recover(dirs: &MarketDirs, kind: &str, name: &str) -> Result<Settl
         }
         Err(e) => return Err(e.into()),
     };
+    if !valid_operation_id(&pending.id) {
+        return Err(invalid(format!(
+            "{name} 的操作编号无效，保留操作记录与目录"
+        )));
+    }
     let target = parent.join(name);
     let old = old_dir(parent, name, &pending.id);
+    let has_old = present(&old)?;
+    if has_old
+        && (pending.old_record.is_none() || owned_record(&old, kind, name) != pending.old_record)
+    {
+        return Err(invalid(format!(
+            "{name} 的旧目录无法确认归属，保留操作记录与目录"
+        )));
+    }
     let mut settled = match pending.op {
         PendingOp::Replace => Settled::Replaced,
         PendingOp::Remove => Settled::Removed,
     };
     match pending.op {
-        PendingOp::Replace if present(&old)? => {
+        PendingOp::Replace if has_old => {
             if !pending.committed && !present(&target)? {
                 step("replace.restore")
                     .and_then(|()| fs::rename(&old, &target))
@@ -547,7 +587,9 @@ pub(super) fn recover(dirs: &MarketDirs, kind: &str, name: &str) -> Result<Settl
                 settled = Settled::RolledBack;
             } else {
                 if !pending.committed {
-                    if owned_record(&target, kind, name).is_none() {
+                    if !owned_record(&target, kind, name)
+                        .is_some_and(|r| r.install_id == pending.id)
+                    {
                         return Err(invalid(format!(
                             "{name} 的正式目录无法确认归属，保留旧版本 {}",
                             old.display()
@@ -562,7 +604,7 @@ pub(super) fn recover(dirs: &MarketDirs, kind: &str, name: &str) -> Result<Settl
         PendingOp::Replace => {}
         // 尚未确认移走且正式目录仍在、旧目录不在：卸载没来得及移走原安装，视为没有发生，只删记录；
         // 一旦旧目录已在或已持久记下 committed，原安装已移走（即使原路径出现用户新建目录），清值删旧目录，不动原路径
-        PendingOp::Remove if !pending.committed && !present(&old)? && present(&target)? => {
+        PendingOp::Remove if !pending.committed && !has_old && present(&target)? => {
             settled = Settled::RolledBack
         }
         PendingOp::Remove => {
@@ -574,7 +616,7 @@ pub(super) fn recover(dirs: &MarketDirs, kind: &str, name: &str) -> Result<Settl
                 step("remove.env")?;
                 super::mcp::env_set(dirs, name, &Default::default())?;
             }
-            if present(&old)? {
+            if has_old {
                 delete_old(&old, "remove.delete");
             }
         }
@@ -722,16 +764,17 @@ pub(crate) fn uninstall(dirs: &MarketDirs, kind: &str, name: &str) -> Result<(),
         }
         return Err(invalid(format!("{name} 没有安装")));
     }
-    if owned_record(&target, kind, name).is_none() {
-        return Err(invalid(format!(
+    let old_record = owned_record(&target, kind, name).ok_or_else(|| {
+        invalid(format!(
             "{name} 不是从市场安装的，请在{}页签中管理",
             if kind == "mcp" { " MCP " } else { "技能" }
-        )));
-    }
+        ))
+    })?;
     let journal = pending_path(dirs, kind, name);
     let pending = Pending {
         op: PendingOp::Remove,
         id: unique_id(),
+        old_record: Some(old_record),
         committed: false,
     };
     write_pending(&journal, &pending, "remove.journal")?;

@@ -28,6 +28,7 @@ mcp/
     （只装轮子，**不解析依赖**：`requirements.txt` 必须逐行列出并锁定全部直接与传递依赖，如只写 `requests==2.32.3`
     而漏掉 `urllib3`、`idna`、`certifi`、`charset-normalizer` 时服务器导入失败，冒烟不通过、不发布）。安装时 `mcp.json` 条目会带 `PRIMUS_PYTHON_PACKAGES=<安装目录>\site-packages`，内置 Python 的
     `sitecustomize.py` 据此把随包依赖加入 `sys.path`（ADR 0010），字节码缓存在安装目录的 `pycache\`。
+- 包根的 `install.json`（不区分大小写）为乾元安装记录保留，不能作为文件或目录随包发布；子目录里的同名文件不受影响。
 - 不要提交 `node_modules/`、`site-packages/`、`__pycache__/`；`.` 开头的文件不打包。
 - 每个声明的架构出一个包：`mcp-<名>-<版本>-<x64|arm64>.zip`（确定性 zip）。没有依赖的条目两个包内容相同。
 - 冒烟：CI 用与用户机器相同的方式合成 `mcp.json` 条目（声明的环境变量填占位值），先直接按 MCP stdio 协议

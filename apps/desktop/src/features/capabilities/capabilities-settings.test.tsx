@@ -5,7 +5,7 @@ import { createMockPlatform } from "@/lib/platform/mock";
 import { createMockMarket, MOCK_NODE_EXE } from "@/lib/platform/mock/market";
 import { strings } from "@/lib/strings";
 import { CapabilitiesSettings } from "./capabilities-settings";
-import { entryFromForm } from "./mcp-settings";
+import { entryFromForm, McpSettings } from "./mcp-settings";
 
 const t = strings.settings.capabilities;
 const ts = t.skills;
@@ -675,6 +675,54 @@ describe("设置·能力中心·MCP：来自市场的服务器（ADR 0024 M2）"
 
   const tmk = strings.settings.market.mcp;
   const DIR = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock\\mcp\\amap-weather";
+
+  it("不打开市场页也会在显示 MCP 配置前迁移启动路径与保存值", async () => {
+    const old = "D:\\OldPrimus\\mcp\\amap-weather";
+    const base = createMockPlatform();
+    const platform = {
+      ...base,
+      ...createMockMarket({
+        installed: [
+          {
+            kind: "mcp",
+            name: "amap-weather",
+            version: "1.0.0",
+            sha256: "a".repeat(64),
+            installedAt: 1,
+            source: "official",
+            dir: DIR,
+            installedDir: old,
+            broken: false,
+            command: MOCK_NODE_EXE,
+            runtime: "node",
+            entry: "index.mjs",
+          },
+        ],
+        env: { "amap-weather": { CONFIG: `${old}\\data` } },
+      }),
+    };
+    const f = await platform.mcpConfigRead();
+    const doc = JSON.parse(f.text ?? "{}");
+    doc.mcpServers["amap-weather"] = {
+      command: "D:\\OldPrimus\\node.exe",
+      args: [`${old}\\index.mjs`],
+      cwd: old,
+      env: { CONFIG: `${old}\\data` },
+    };
+    await platform.mcpConfigWrite(JSON.stringify(doc), f.version);
+    setPlatformForTesting(platform);
+    render(<McpSettings />);
+    await row(tm.title, "amap-weather");
+    expect(
+      JSON.parse((await platform.mcpConfigRead()).text ?? "{}").mcpServers["amap-weather"],
+    ).toEqual({
+      command: MOCK_NODE_EXE,
+      args: [`${DIR}\\index.mjs`],
+      cwd: DIR,
+      env: { CONFIG: `${DIR}\\data` },
+    });
+    expect(await platform.marketEnvGet("amap-weather")).toEqual({ CONFIG: `${DIR}\\data` });
+  });
 
   it("标出来源与版本，可更新到推荐版本（沿用保存的值）与卸载（不留残余）", async () => {
     const market = createMockMarket({

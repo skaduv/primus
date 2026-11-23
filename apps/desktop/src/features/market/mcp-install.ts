@@ -411,12 +411,7 @@ export async function reconcileMarketMcp(
 /** 已安装、却在 `mcp.json` 里没有服务器条目的市场 MCP（被手动删掉）：界面标为“已损坏”，提供修复 */
 export function missingServers(text: string | null, installed: MarketInstalled[]): Set<string> {
   const out = new Set<string>();
-  let servers: Obj;
-  try {
-    servers = serversOf(text);
-  } catch {
-    return out;
-  }
+  const servers = serversOf(text);
   for (const inst of installed) {
     if (inst.kind !== "mcp" || inst.missing) continue;
     const entry = servers[serverName(inst)];
@@ -437,15 +432,12 @@ export function staleServers(
   templateFor: (inst: MarketInstalled) => MarketMcpTemplate | null | undefined,
 ): Set<string> {
   const out = new Set<string>();
+  const servers = serversOf(text);
   for (const inst of installed) {
     if (inst.kind !== "mcp" || inst.missing || !inst.command) continue;
-    let entry: Obj | null;
-    try {
-      entry = marketServerEntry(text, inst);
-    } catch {
-      return out;
-    }
-    if (!entry) continue;
+    const name = serverName(inst);
+    const entry = Object.hasOwn(servers, name) ? servers[name] : null;
+    if (!isRecord(entry) || !isMarketServer(entry, inst)) continue;
     if (!samePath(entry.command, inst.command)) {
       out.add(inst.name);
       continue;

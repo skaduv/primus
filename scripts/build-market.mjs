@@ -650,6 +650,8 @@ function readMcp(root, name, errors) {
   const runtimeOk = runtime === "node" || runtime === "python";
   if (source && runtimeOk) {
     for (const f of source) {
+      if (f.path.split("/", 1)[0].toLowerCase() === "install.json")
+        fail(`server/${f.path}：安装包根目录的 install.json 为安装记录保留`);
       if (
         f.path
           .split("/")

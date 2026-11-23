@@ -893,6 +893,24 @@ fn config_mark_and_previous_dirs_follow_the_mcp_json_state() {
 }
 
 #[test]
+fn reserved_mcp_record_never_overwrites_package_data_or_the_previous_install() {
+    let (root, d) = dirs("reserved-record");
+    let ok = mcp_zip(&[("data/install.json", b"mine")]);
+    let first = install(&d, "mcp", "demo", "1.0.0", &mcp_located(&ok), &ok).unwrap();
+    for path in ["install.json", "INSTALL.JSON", "Install.Json/child"] {
+        let bad = mcp_zip(&[(path, b"mine")]);
+        let err = install(&d, "mcp", "demo", "2.0.0", &mcp_located(&bad), &bad).unwrap_err();
+        assert!(err.to_string().contains("install.json 为安装记录保留"));
+        assert_eq!(read_record(&d.mcp.join("demo")).unwrap(), first.record);
+        assert_eq!(
+            fs::read(d.mcp.join("demo/data/install.json")).unwrap(),
+            b"mine"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn reconcile_only_deletes_leftovers_it_owns_and_keeps_unreadable_records() {
     let (root, d) = dirs("reconcile-leftovers");
     let v1 = versioned_zip("1.0.0");
@@ -931,6 +949,41 @@ fn reconcile_only_deletes_leftovers_it_owns_and_keeps_unreadable_records() {
     assert!(d.mcp.join(".bad.old-6").exists(), "损坏日志期间保留旧目录");
     assert_eq!(reconcile(&d), super::mcp::Reconciled::default());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recovery_preserves_unverified_directories_and_env() {
+    for op in ["replace", "remove"] {
+        let (root, d) = dirs("recover-owner");
+        let zip = versioned_zip("1.0.0");
+        let install_demo = || install(&d, "mcp", "demo", "1.0.0", &mcp_located(&zip), &zip);
+        install_demo().unwrap();
+        let values = std::collections::BTreeMap::from([("K".into(), "keep".into())]);
+        env_set(&d, "demo", &values).unwrap();
+        if op == "replace" {
+            assert!(faulted(&[], Some("replace.new"), install_demo).is_none());
+        } else {
+            assert!(faulted(&[], Some("remove.env"), || uninstall(&d, "mcp", "demo")).is_none());
+        }
+        let old = old_dirs(&d, "demo").pop().unwrap();
+        let log = journal(&d, "demo");
+        let raw = fs::read(&log).unwrap();
+        let mut bad: Value = serde_json::from_slice(&raw).unwrap();
+        bad["id"] = Value::from("invalid");
+        fs::write(&log, bad.to_string()).unwrap();
+        assert!(super::install::recover(&d, "mcp", "demo").is_err());
+        assert!(log.is_file() && old.is_dir());
+        fs::write(&log, raw).unwrap();
+        // 即使同名同类别，也不能认领另一份安装记录。
+        write_record(&old, "mcp", "demo");
+        fs::write(old.join("mine.txt"), b"keep").unwrap();
+        assert!(super::install::recover(&d, "mcp", "demo").is_err());
+        reconcile(&d);
+        assert!(log.is_file() && !d.mcp.join("demo").exists());
+        assert_eq!(fs::read(old.join("mine.txt")).unwrap(), b"keep");
+        assert_eq!(env_get(&d, "demo").unwrap(), values);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]

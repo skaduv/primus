@@ -24,7 +24,13 @@ import {
 import { strings } from "@/lib/strings";
 import { cn } from "@/lib/utils";
 import { entryState } from "../market/market-logic";
-import { archOf, installMarketMcp, marketRecords, uninstallMarketMcp } from "../market/mcp-install";
+import {
+  archOf,
+  installMarketMcp,
+  marketRecords,
+  reconcileMarketMcp,
+  uninstallMarketMcp,
+} from "../market/mcp-install";
 import { Badge, errorText } from "../settings/account-models";
 import {
   DEFAULT_EXPOSURE,
@@ -123,11 +129,11 @@ export function McpSettings() {
   };
 
   /** 市场安装记录与缓存的索引；读不到时只是不显示市场信息，不影响编辑 mcp.json */
-  const loadMarket = async () => {
+  const loadMarket = async (records?: Promise<MarketInstalled[]>) => {
     try {
       const platform = await getPlatform();
       const [installed, fetched, app] = await Promise.all([
-        platform.marketInstalledList(),
+        records ?? platform.marketInstalledList(),
         platform.marketIndexFetch(false).catch(() => null),
         platform.appInfo().catch(() => null),
       ]);
@@ -151,8 +157,22 @@ export function McpSettings() {
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: 只在挂载时读取一次
   useEffect(() => {
-    void reload();
-    void loadMarket();
+    let active = true;
+    const platform = getPlatform();
+    const records = platform.then((p) => p.marketInstalledList());
+    void loadMarket(records);
+    // 首次展示与测试使用对账后的本地配置；不等待联网索引。离开页签则停止排队中的改写。
+    void (async () => {
+      try {
+        await reconcileMarketMcp(await platform, await records, () => !active);
+      } catch {
+        if (active) setActionError({ title: tmk.configCheckFailed, message: tmk.configCheckHint });
+      }
+      if (active) await reload();
+    })();
+    return () => {
+      active = false;
+    };
   }, []);
 
   let parseError: string | null = null;

@@ -378,6 +378,17 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
     ).toEqual(["arm64"]);
   });
 
+  it("包根保留 install.json（含大小写变体与同名目录），子目录不受限", () => {
+    for (const path of ["install.json", "INSTALL.JSON", "Install.Json/child"]) {
+      const root = repo(mcp("demo", { files: { [`server/${path}`]: "{}" } }));
+      expect(errorsOf(() => buildMarket({ root, generatedAt: 1 })).join("；")).toContain(
+        "install.json 为安装记录保留",
+      );
+    }
+    const root = repo(mcp("demo", { files: { "server/data/install.json": "{}" } }));
+    expect(buildMarket({ root, generatedAt: 1 }).index.entries).toHaveLength(1);
+  });
+
   it("校验 MCP 的 market.yaml、环境变量声明与目录结构", () => {
     const root = repo({
       ...mcp("unknown", { yaml: mcpYaml("command: node\n") }),

@@ -175,7 +175,8 @@ describe("市场 MCP 的 mcp.json 合成与合并", () => {
     expect([
       ...missingServers("{}", [inst(), inst({ name: "b", server: "b", missing: true })]),
     ]).toEqual(["amap"]);
-    expect([...missingServers("{", [inst()])]).toEqual([]);
+    expect(() => missingServers("{", [inst()])).toThrow();
+    expect(() => staleServers("{", [inst()], () => null)).toThrow();
     const records = marketRecords(own, [inst()]);
     expect([...records.keys()]).toEqual(["amap"]);
   });

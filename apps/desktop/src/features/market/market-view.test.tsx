@@ -399,51 +399,58 @@ describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {
     expect(alert.textContent).not.toContain(strings.settings.market.mcp.saveFailed);
   });
 
-  it("配置读取失败时保留仍对应同一次安装的已损坏状态，并提示重试", async () => {
-    const dir = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock\\mcp\\datetime";
-    const market = createMockMarket({
-      installed: [
-        {
-          kind: "mcp",
-          name: "datetime",
-          version: "1.0.0",
-          sha256: "a".repeat(64),
-          installedAt: 1,
-          source: "official",
-          dir,
-          broken: false,
-          runtime: "node",
-          entry: "index.mjs",
-          server: "datetime",
-          command: MOCK_NODE_EXE,
-          installId: "inst-dt-1",
+  it.each(["读取", "解析"])(
+    "配置%s失败时保留同次安装的已损坏状态，并安全提示重试",
+    async (mode) => {
+      const dir = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock\\mcp\\datetime";
+      const market = createMockMarket({
+        installed: [
+          {
+            kind: "mcp",
+            name: "datetime",
+            version: "1.0.0",
+            sha256: "a".repeat(64),
+            installedAt: 1,
+            source: "official",
+            dir,
+            broken: false,
+            runtime: "node",
+            entry: "index.mjs",
+            server: "datetime",
+            command: MOCK_NODE_EXE,
+            installId: "inst-dt-1",
+          },
+        ],
+      });
+      let failConfigRead = false;
+      const base = createMockPlatform();
+      setup({
+        ...market,
+        mcpConfigRead: async () => {
+          const file = await base.mcpConfigRead();
+          if (!failConfigRead) return file;
+          if (mode === "读取") throw new Error("test-private-marker");
+          return { ...file, text: "test-private-marker, not JSON" };
         },
-      ],
-    });
-    let failConfigRead = false;
-    const base = createMockPlatform();
-    const platform = setup({
-      ...market,
-      mcpConfigRead: async () => {
-        if (failConfigRead) throw new Error("io-denied");
-        return base.mcpConfigRead();
-      },
-    });
-    // 初始加载：mcp.json 里没有 datetime，卡片标为已损坏（重新安装）
-    expect(
-      await (await card("日期时间")).findByRole("button", { name: `${t.repair} 日期时间` }),
-    ).toBeTruthy();
-    // 后续刷新遇到 mcpConfigRead 失败：保留已损坏状态并弹出错误提示，不误恢复为已安装
-    failConfigRead = true;
-    fireEvent.click(screen.getByRole("button", { name: t.refresh }));
-    const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain(strings.settings.market.mcp.configCheckFailed);
-    expect(
-      (await card("日期时间")).getByRole("button", { name: `${t.repair} 日期时间` }),
-    ).toBeTruthy();
-    // 确认未使用失效平台变量
-    expect(platform).toBeTruthy();
-  });
+      });
+      // 初始加载：mcp.json 里没有 datetime，卡片标为已损坏（重新安装）
+      expect(
+        await (await card("日期时间")).findByRole("button", { name: `${t.repair} 日期时间` }),
+      ).toBeTruthy();
+      // 后续刷新遇到 mcpConfigRead 失败：保留已损坏状态并弹出错误提示，不误恢复为已安装
+      failConfigRead = true;
+      fireEvent.click(screen.getByRole("button", { name: t.refresh }));
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toContain(strings.settings.market.mcp.configCheckFailed);
+      expect(
+        (await card("日期时间")).getByRole("button", { name: `${t.repair} 日期时间` }),
+      ).toBeTruthy();
+      expect(alert.textContent).not.toContain("test-private-marker");
+      failConfigRead = false;
+      fireEvent.click(screen.getByRole("button", { name: t.refresh }));
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    },
+  );
 });
 
 describe("设置·能力中心页签", () => {

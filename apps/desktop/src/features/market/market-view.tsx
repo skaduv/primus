@@ -157,10 +157,19 @@ export function MarketView() {
       // 只记错误类型：解析 mcp.json 的错误说明可能带出原文片段（其中有明文保存的 Key）
       console.warn(fill(tm.reconcileFailed, { message: e instanceof Error ? e.name : "" }));
     }
-    let file: Awaited<ReturnType<Platform["mcpConfigRead"]>>;
     try {
-      file = await platform.mcpConfigRead();
-    } catch (e) {
+      const file = await platform.mcpConfigRead();
+      if (stale()) return;
+      const lost = missingServers(file.text, list);
+      const index = indexRef.current;
+      const templateFor = (inst: MarketInstalled) =>
+        index?.entries
+          .find((e) => e.kind === "mcp" && e.name === inst.name)
+          ?.versions.find((v) => v.version === inst.version)?.mcp;
+      for (const name of staleServers(file.text, list, templateFor)) lost.add(name);
+      setLostServers(lost);
+      setActionError((prev) => (prev?.title === tm.configCheckFailed ? null : prev));
+    } catch {
       if (stale()) return;
       // 配置读取失败不能证明条目已恢复：保留仍对应同一次安装的已知损坏状态，并提示用户重试
       setLostServers((prev) => {
@@ -184,19 +193,9 @@ export function MarketView() {
       });
       setActionError({
         title: tm.configCheckFailed,
-        message: errorText(e, tm.configCheckFailed),
+        message: tm.configCheckHint,
       });
-      return;
     }
-    if (stale()) return;
-    const lost = missingServers(file.text, list);
-    const index = indexRef.current;
-    const templateFor = (inst: MarketInstalled) =>
-      index?.entries
-        .find((e) => e.kind === "mcp" && e.name === inst.name)
-        ?.versions.find((v) => v.version === inst.version)?.mcp;
-    for (const name of staleServers(file.text, list, templateFor)) lost.add(name);
-    setLostServers(lost);
   };
 
   const refreshInstalled = async () => {
