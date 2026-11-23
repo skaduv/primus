@@ -345,17 +345,6 @@ export function staleServers(
   return out;
 }
 
-/** 条目的 command、args、cwd 已与安装记录按模板合成的一致（补写配置时据此只改 env） */
-function launchMatches(entry: Obj, inst: MarketInstalled, tpl: MarketMcpTemplate): boolean {
-  if (!inst.command) return false;
-  const expected = marketMcpServerEntry(tpl, inst.dir, inst.command, {});
-  return (
-    samePath(entry.command, expected.command) &&
-    sameLaunchArgs(entry.args, expected.args) &&
-    samePath(entry.cwd, expected.cwd)
-  );
-}
-
 /** 两个路径（或都没有）按 Windows 的路径语义相同：不区分大小写、`\` 与 `/` 等价 */
 function samePath(a: unknown, b: unknown): boolean {
   if (typeof a === "string" && typeof b === "string") return pathKey(a) === pathKey(b);
@@ -547,14 +536,14 @@ async function installLocked(
     resume && cur ? cur : await platform.marketInstall("mcp", entry.name, version.version);
   try {
     await platform.marketEnvSet(entry.name, saved);
-    // 补写（修复同版本的待写安装）时条目的启动字段已与模板一致（如只差保存值那一步）：只改 env，保留用户自加的变量；
-    // 否则按模板整体重写启动字段
+    // 补写的是中断的保存值（configEnvOnly）：只改 env，保留用户自加的变量；补写中断的安装或更新：按新模板整体重写
+    // 启动字段（旧版本声明、新版本不再要的变量随之去掉）
     await updateMcpJson(platform, (text, file) => {
       // 排队之外（如别的工具）在共享文件里加了同名服务器：同样不写
       const shared = sharedConflict(file.agents?.text, serverName(installed));
       if (shared) throw new Error(shared);
-      const current = resume ? marketServerEntry(text, installed) : null;
-      return current && launchMatches(current, installed, template)
+      const envOnly = resume && installed.configEnvOnly === true;
+      return envOnly && marketServerEntry(text, installed)
         ? applyMarketEnv(text, installed, template, saved)
         : applyMarketServer(text, installed, template, saved);
     });
@@ -616,12 +605,10 @@ async function uninstallLocked(platform: UninstallPlatform, inst: MarketInstalle
         .then((list) => list.some((i) => i.kind === "mcp" && i.name === inst.name && !i.missing))
         .catch(() => false);
       if (still) {
+        // 已有同名条目（排队之外刚建的手写服务器）时不覆盖，也不算放回
         const restored = await updateMcpJson(platform, (text) =>
           Object.hasOwn(serversOf(text), name) ? null : setServer(text, name, entry, name),
-        ).then(
-          () => true,
-          () => false,
-        );
+        ).catch(() => false);
         // 放不回去时明说：MCP 页签里已看不到它，要到市场页修复或再次卸载
         if (!restored)
           throw new Error(`${e instanceof Error ? e.message : String(e)}；${t.restoreFailed}`);

@@ -255,7 +255,9 @@ pub(super) fn servers_in_mcp_root(text: &str, mcp_root: &Path) -> Vec<(String, S
             .and_then(|s| first.get(s..s + name.len()))
             .filter(|o| o.eq_ignore_ascii_case(name))
             .unwrap_or(name);
-        if valid_name(original) && rest.len() > name.len() {
+        // 与前端的归属判断一致：`.` / `..` 段可能跳出安装目录，不认作市场条目
+        let dotted = first.split(['/', '\\']).any(|p| p == "." || p == "..");
+        if valid_name(original) && rest.len() > name.len() && !dotted {
             out.push((server.clone(), original.to_owned()));
         }
     }
@@ -293,6 +295,7 @@ pub(super) fn orphans(dirs: &MarketDirs) -> Vec<InstalledEntry> {
                 installed_dir: None,
                 install_id: String::new(),
                 config_pending: false,
+                config_env_only: false,
                 previous_dirs: Vec::new(),
                 name,
             },

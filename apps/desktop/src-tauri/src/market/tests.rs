@@ -290,6 +290,13 @@ fn finds_mcp_packages_by_arch() {
         Some("unsupported"),
         "远程 MCP 留给 M3"
     );
+    // 未知架构的写法（如新版索引的 null）不影响本机架构的安装
+    let future = serde_json::json!({ "entries": [{ "name": "demo", "kind": "mcp", "versions": [
+        { "version": "1.0.0", "packages": { "x64": pkg("x64"), "future": null },
+          "mcp": { "transport": "stdio", "runtime": "node", "entry": "server/index.mjs" } } ] }] });
+    let future = serde_json::to_vec(&future).unwrap();
+    assert!(find_package(&future, "mcp", "demo", "1.0.0", "x64").is_ok());
+    assert!(find_package(&future, "mcp", "demo", "1.0.0", "future").is_err());
     let any = find_package(&raw, "mcp", "demo", "0.7.0", "arm64").unwrap();
     assert_eq!(any.pkg.file, "mcp-demo-1.0.0-any.zip");
     assert!(matches!(current_arch(), "x64" | "arm64") || !current_arch().is_empty());
@@ -468,6 +475,7 @@ fn write_record(dir: &Path, kind: &str, name: &str) {
         installed_dir: None,
         install_id: String::new(),
         config_pending: false,
+        config_env_only: false,
         previous_dirs: Vec::new(),
     };
     fs::write(dir.join(INSTALL_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
@@ -855,13 +863,12 @@ fn config_mark_and_previous_dirs_follow_the_mcp_json_state() {
     assert!(done.record.previous_dirs.is_empty());
     let json = serde_json::to_value(&done).unwrap();
     assert!(json.get("configPending").is_none() && json.get("previousDirs").is_none());
-    // 开始改写（保存值）时可以重新标记为待写
-    assert!(
-        config_mark(&d, "demo", &done.record.install_id, true)
-            .unwrap()
-            .record
-            .config_pending
-    );
+    // 开始改写（保存值）时可以重新标记为待写，并记下只差 env；装好文件后的待写不是只差 env
+    assert!(!again.record.config_env_only);
+    let saving = config_mark(&d, "demo", &done.record.install_id, true).unwrap();
+    assert!(saving.record.config_pending && saving.record.config_env_only);
+    let cleared = config_mark(&d, "demo", &done.record.install_id, false).unwrap();
+    assert!(!cleared.record.config_pending && !cleared.record.config_env_only);
     assert!(config_mark(&d, "nope", &done.record.install_id, false).is_err());
     fs::remove_dir_all(root).unwrap();
 }
@@ -943,7 +950,8 @@ fn lists_mcp_json_servers_whose_install_dir_is_gone() {
         "http": { "url": "https://x.example/mcp" },
         "remote": { "url": "https://x.example/mcp", "args": [arg("remote")] },
         "typed": { "type": "sse", "args": [arg("typed")] },
-        "root": { "command": "node", "args": [d.mcp.to_string_lossy()] } } })
+        "root": { "command": "node", "args": [d.mcp.to_string_lossy()] },
+        "dotted": { "command": "node", "args": [format!("{}/../Other/x.mjs", d.mcp.join("Dot").to_string_lossy())] } } })
     .to_string();
     let found = servers_in_mcp_root(&text, &d.mcp);
     assert_eq!(

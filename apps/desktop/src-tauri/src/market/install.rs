@@ -59,8 +59,9 @@ struct EntryLite {
 struct VersionLite {
     version: String,
     package: Option<PackageRef>,
+    /// 架构 → 安装包：只解析本机架构那一项，未知架构的写法（新版索引）不影响安装
     #[serde(default)]
-    packages: std::collections::BTreeMap<String, PackageRef>,
+    packages: std::collections::BTreeMap<String, serde_json::Value>,
     mcp: Option<McpLite>,
 }
 #[derive(Deserialize)]
@@ -109,11 +110,14 @@ pub(crate) fn find_package(
     } = v;
     let pkg = match package {
         Some(p) => p,
-        None if kind == "mcp" => packages.remove(arch).ok_or_else(|| {
-            MarketError::Unsupported(format!(
-                "{name} {version} 没有适用于本机架构（{arch}）的安装包"
-            ))
-        })?,
+        None if kind == "mcp" => {
+            let raw = packages.remove(arch).ok_or_else(|| {
+                MarketError::Unsupported(format!(
+                    "{name} {version} 没有适用于本机架构（{arch}）的安装包"
+                ))
+            })?;
+            serde_json::from_value(raw).map_err(|_| invalid("索引中的安装包信息无效"))?
+        }
         None => return Err(invalid("索引中的安装包信息无效")),
     };
     let hex = pkg.sha256.len() == 64
@@ -205,6 +209,10 @@ pub(crate) struct InstallRecord {
     /// MCP：`mcp.json` 还没确认与这个安装一致（安装 / 更新后、保存值的过程中）。列表标为待修复，修复即补写配置
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) config_pending: bool,
+    /// MCP：待写的只是保存值（[`config_mark`] 标记的；启动字段已是这个安装的），补写时只改 `env`。装好文件后的待写
+    /// 为 false，补写按模板重建启动字段
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) config_env_only: bool,
     /// MCP：被这次安装取代的记录里的旧目录（迁移前的安装位置）；`mcp.json` 写好之前仍可能指向它们，
     /// 前端据此认领旧条目，确认写好（[`config_mark`]）时清空
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -357,6 +365,7 @@ fn place(
             .to_string_lossy()
             .into_owned(),
         config_pending: located.mcp.is_some(),
+        config_env_only: false,
         previous_dirs: old_record
             .as_ref()
             .map(|r| carried_dirs(r, &target))
@@ -743,7 +752,9 @@ pub(crate) fn config_mark(
     let mut record = owned_record(&target, "mcp", name)
         .filter(|r| !install_id.is_empty() && r.install_id == install_id)
         .ok_or_else(|| invalid(format!("{name} 的安装已变化，请刷新后重试")))?;
+    // 标记待写只来自保存值（启动字段不动）；清除时连同迁移前的旧目录一起清
     record.config_pending = pending;
+    record.config_env_only = pending;
     if !pending {
         record.previous_dirs.clear();
     }

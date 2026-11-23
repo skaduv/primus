@@ -322,8 +322,15 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
       const had = installed.get(name);
       if (!had || had.missing || had.kind !== "mcp" || !installId || had.installId !== installId)
         throw new PlatformError(`${name} 的安装已变化，请刷新后重试`);
-      const { configPending: _pending, previousDirs: _dirs, ...rest } = had;
-      const next: MarketInstalled = pending ? { ...had, configPending: true } : rest;
+      const {
+        configPending: _pending,
+        configEnvOnly: _envOnly,
+        previousDirs: _dirs,
+        ...rest
+      } = had;
+      const next: MarketInstalled = pending
+        ? { ...had, configPending: true, configEnvOnly: true }
+        : rest;
       installed.set(name, next);
       return structuredClone(next);
     },

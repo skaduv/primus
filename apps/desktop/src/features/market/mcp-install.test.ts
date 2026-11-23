@@ -398,9 +398,10 @@ function fakePlatform(initial: string | null, opts: { conflictOnce?: boolean } =
       const i = record(name);
       if (!i || i.missing || !installId || i.installId !== installId)
         throw new Error("安装已变化，请刷新后重试");
-      if (pending) i.configPending = true;
+      if (pending) Object.assign(i, { configPending: true, configEnvOnly: true });
       else {
         delete i.configPending;
+        delete i.configEnvOnly;
         delete i.previousDirs;
       }
       return { ...i };
@@ -810,11 +811,17 @@ async function retry(
     ...staleServers(f.text(), list, (i) => (i.version === "2.0.0" ? template2 : template)),
   ]);
   const state = entryState(entry2, new Map(list.map((i) => [i.name, i])), null, {
+    arch: "x64",
     missingServers: lost,
   });
   if (sc.op === "save" && state.status === "installed" && state.installed)
     await saveMarketEnv(p, state.installed, version2, values);
-  else await installMarketMcp(p, entry2, version2, values, state.installed);
+  else {
+    // 只用界面实际提供的入口：安装、更新或修复，目标是界面给的推荐版本
+    expect(["install", "update", "broken"]).toContain(state.status);
+    expect(state.target?.version).toBe("2.0.0");
+    await installMarketMcp(p, entry2, state.target as MarketVersion, values, state.installed);
+  }
 }
 
 describe("市场 MCP 状态机：每个故障点都能由重试回到一致状态", () => {
@@ -847,6 +854,7 @@ describe("市场 MCP 状态机：每个故障点都能由重试回到一致状�
           const list = await f.platform.marketInstalledList();
           expect(reconcileCommands(f.text(), list)).toBeNull();
           const state = entryState(entry2, new Map(list.map((i) => [i.name, i])), null, {
+            arch: "x64",
             missingServers: missingServers(f.text(), list),
           });
           expect(state.status).toBe("installed");
@@ -1027,5 +1035,31 @@ describe("市场 MCP 状态机：每个故障点都能由重试回到一致状�
     // 最新记录：改写 command
     expect(await reconcileMarketMcp(p, [...f.installed])).toBe(true);
     expect(servers(f.text()).amap.command).toBe(NODE);
+  });
+
+  it("中断的更新（v2 不再声明旧变量、启动参数不变）：修复按新模板重建 env，旧变量随之去掉", async () => {
+    const dropTpl: MarketMcpTemplate = { ...template, env: { AMAP_KEY: { required: true } } };
+    const dropV: MarketVersion = { ...version, version: "1.1.0", mcp: dropTpl };
+    const dropEntry: MarketEntry = { ...entry, versions: [dropV, version] };
+    const f = fakePlatform(docOf({ ...v1Entry(DIR), env: { AMAP_KEY: "k", REGION: "r" } }));
+    f.installed.push(inst({ sha256: v1sha }));
+    f.env.set("amap", { AMAP_KEY: "k", REGION: "r" });
+    const p = f.platform as unknown as Platform;
+    f.inject("mcpConfigWrite:1", "fail");
+    await expect(
+      installMarketMcp(
+        p,
+        dropEntry,
+        dropV,
+        { AMAP_KEY: "k" },
+        { ...(f.installed[0] as MarketInstalled) },
+      ),
+    ).rejects.toThrow();
+    f.inject(null, "fail");
+    const [now] = await f.platform.marketInstalledList();
+    expect(now?.configPending).toBe(true);
+    expect(now?.configEnvOnly).toBeUndefined();
+    await installMarketMcp(p, dropEntry, dropV, null, now ?? null);
+    expect(servers(f.text()).amap.env).toEqual({ AMAP_KEY: "k" });
   });
 });

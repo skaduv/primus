@@ -652,6 +652,8 @@ export interface MarketInstalled {
    * 修复即补写配置（ADR 0024 第 14 节）
    */
   configPending?: boolean;
+  /** MCP：待写的只是保存值（启动字段已是这个安装的），修复时只补写 env；装好文件后的待写为 false，修复按模板重建 */
+  configEnvOnly?: boolean;
   /** MCP：被这次安装取代的记录里的旧目录（迁移前的安装位置）：配置写好之前，`mcp.json` 里指向它们的条目仍认作这个安装 */
   previousDirs?: string[];
   /** MCP：内置运行时的绝对路径（`mcp.json` 的 `command`）；运行时缺失时没有 */

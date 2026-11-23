@@ -199,6 +199,8 @@ export function MarketView() {
       // 索引写入之后再取代次、重读已安装列表并对账：等索引期间的安装 / 卸载已推进过代次也不会漏掉
       // 按新索引的检查（如已安装版本的模板只在新索引里），列表也是写入之后的
       await refreshInstalled();
+      // 等列表期间又发起了新的读取：这次的索引已过时，不提交
+      if (mine !== seq.current) return;
       if (!parsed.ok) throw new Error(fill(t.invalid, { message: parsed.errors[0] ?? "" }));
       if (parsed.warnings.length) console.warn("[market] 跳过不合格的条目：", parsed.warnings);
       setLoaded({ index: parsed.index, skipped: parsed.warnings.length, fetch: fetched });
@@ -281,7 +283,11 @@ export function MarketView() {
           prev,
         );
         await refreshInstalled();
-        if (test) setTests((m) => ({ ...m, [inst.name]: test }));
+        // 新安装的测试结果；测试本身失败时清掉旧安装的结果，不把它显示在新版本上
+        setTests((m) => {
+          const { [inst.name]: _, ...rest } = m;
+          return test ? { ...rest, [inst.name]: test } : rest;
+        });
         const done = prev && !prev.missing ? tm.updated : tm.installed;
         setNotice(fill(done, { name: localized(entry.title), version: version.version }));
       } catch (e) {
@@ -367,6 +373,8 @@ export function MarketView() {
         await testConnection(inst);
       } catch (e) {
         setActionError({ title: tm.saveFailed, message: errorText(e, tm.saveFailed) });
+        // 可能已停在“配置待写”：重读列表，界面改为提供修复（校验失败、什么也没改时照常可继续编辑）
+        await refreshInstalled().catch(() => {});
       }
     });
 

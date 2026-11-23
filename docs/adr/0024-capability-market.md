@@ -366,7 +366,7 @@ primus/                      （skaduv/primus，私有）
 
 | 状态 | 位置 | 含义 |
 |---|---|---|
-| 正式目录 | `mcp\<名>\`（带 `install.json`） | 当前安装。`install.json` 记版本、SHA-256、运行时、入口、`installedDir`（安装时的目录）、`installId`（每次安装新生成的编号，同一个包重装也不同），另有 `configPending`（`mcp.json` 还没确认与它一致）与 `previousDirs`（被取代记录里的旧目录，配置写好前用于认领迁移前的条目） |
+| 正式目录 | `mcp\<名>\`（带 `install.json`） | 当前安装。`install.json` 记版本、SHA-256、运行时、入口、`installedDir`（安装时的目录）、`installId`（每次安装新生成的编号，同一个包重装也不同），另有 `configPending`（`mcp.json` 还没确认与它一致；`configEnvOnly` 表示待写的只是保存值）与 `previousDirs`（被取代记录里的旧目录，配置写好前用于认领迁移前的条目） |
 | 旧目录 | `mcp\.<名>.old-<编号>\` | 替换或卸载时正式目录整体改名后的名字；恢复还是删除只看操作记录，没有记录的就是待删残留（从不恢复） |
 | 操作记录 | `app\market\ops\<类>-<名>.json` | `{op: replace\|remove, id, committed}`，先落盘（写临时文件、`fsync`、改名）再动目录；同名同时最多一份 |
 | 保存的值 | `app\market\env.json` | “要写进配置的值”，整体原子替换；失败时不回退，修复按它补写 |
@@ -380,7 +380,7 @@ primus/                      （skaduv/primus，私有）
 交给收尾（往前滚）。操作记录先写临时文件并 `fsync`、改名，再落盘所在目录（Unix 上 `fsync` 目录；Windows 上 NTFS
 元数据日志按顺序提交，另尽力刷新目录句柄），然后才动安装目录。
 **`market_config_mark`**：收尾后按 `installId` 确认还是发起配置的那次安装（排队期间重装过就拒绝，旧确认清不掉新安装的
-标记），再改 `configPending`（清除时一并清 `previousDirs`），`install.json` 同样先落盘再改名。
+标记），再改 `configPending`（标记待写只来自保存值，同时置 `configEnvOnly`；清除时一并清 `configEnvOnly` 与 `previousDirs`），`install.json` 同样先落盘再改名。
 
 **收尾 `recover`**（启动对账、同名的每个操作开头、替换与卸载自己的后半段，同一段代码）：
 
@@ -404,7 +404,8 @@ primus/                      （skaduv/primus，私有）
   missing）→ 校验必填项、`market_env_check`（薄壳按写入时同一段代码校验名字、个数、单值 32 KiB 与整个 `env.json`
   4 MiB 上限，不写入）、同名冲突（用户级 `mcp.json` 与只读的共享 `~/.agents/mcp.json`：用户级同名条目会覆盖共享的）
   与写入后 `mcp.json` 不超过 1 MiB（按最长路径估算），**都在换文件之前** → `market_install`（修复同版本、文件完好的待写安装时跳过，不重新下载）→ 保存值 →
-  写 `mcp.json`（补写时条目的 command / args / cwd 已与模板一致就只改 `env`，否则按模板合成并保留非启动字段）→
+  写 `mcp.json`（补写中断的保存值——记录带 `configEnvOnly`——只改 `env`；补写中断的安装或更新按新模板合成启动字段，
+  旧版本声明、新版本不再要的变量随之去掉，保留非启动字段）→
   `market_config_mark(false)` → 测试连接。全新安装在保存值之后失败时按卸载回滚（卸载本身也可重试）；其余情况停在
   “配置待写”。
 - 保存值：锁内确认安装没变、配置不是待写、条目仍属于它 → `market_env_check` → `market_config_mark(true)` → 保存
