@@ -690,6 +690,12 @@ fn replacement_marks_the_old_version_before_deleting_it() {
         install(&d, "mcp", "demo", "1.3.0", &mcp_located(&zip), &zip).unwrap()
     });
     assert_eq!(leftovers(&d.mcp, ".demo.replaced-").len(), 1);
+    // 再次替换前也先标记更早的旧版本，标记不了就不替换（当前版本原样保留）
+    let again = failing(&[DISCARDED_MARK, DISCARDED_FILE], || {
+        install(&d, "mcp", "demo", "1.4.0", &mcp_located(&zip), &zip)
+    });
+    assert!(again.is_err());
+    assert_eq!(read_record(&d.mcp.join("demo")).unwrap().version, "1.3.0");
     let err = failing(&[DISCARDED_MARK, DISCARDED_FILE], || {
         uninstall(&d, "mcp", "demo")
     });
@@ -766,6 +772,8 @@ fn lists_mcp_json_servers_whose_install_dir_is_gone() {
         "Gone": { "command": "node", "args": [arg("Gone")] },
         "mine": { "command": "npx", "args": ["-y", "pkg"] },
         "http": { "url": "https://x.example/mcp" },
+        "remote": { "url": "https://x.example/mcp", "args": [arg("remote")] },
+        "typed": { "type": "sse", "args": [arg("typed")] },
         "root": { "command": "node", "args": [d.mcp.to_string_lossy()] } } })
     .to_string();
     let found = servers_in_mcp_root(&text, &d.mcp);

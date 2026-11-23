@@ -339,6 +339,8 @@ fn place(
     let stage_id = stage.file_name().unwrap_or_default().to_string_lossy();
     let old = parent.join(format!(".{name}{REPLACED_MARK}{stage_id}"));
     if exists {
+        // 更早的替换留下、没能标记的旧版本先标记：替换中断时只有当前版本可被恢复；标记不了就不替换
+        discard_superseded(parent, kind, name).map_err(busy)?;
         // Windows 上正在运行的 MCP 占用着目录里的文件时改名会失败：什么也没动，原样报错
         rename(&target, &old).map_err(busy)?;
     }

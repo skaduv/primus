@@ -192,7 +192,19 @@ pub(crate) fn reconcile(dirs: &MarketDirs) -> Reconciled {
         items.sort();
         for (which, name, path) in &items {
             let target = parent.join(name);
-            let present = fs::symlink_metadata(&target).is_ok();
+            // 读不出正式目录的信息（如没有权限）不等于它不在：这一项保留原样，下次启动再看
+            let present = match fs::symlink_metadata(&target) {
+                Ok(_) => true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    eprintln!(
+                        "[market] 读取 {} 失败，保留 {}：{e}",
+                        target.display(),
+                        path.display()
+                    );
+                    continue;
+                }
+            };
             let mut doomed = path.clone();
             match which {
                 Leftover::Replaced if !present => {
@@ -281,6 +293,14 @@ pub(super) fn servers_in_mcp_root(text: &str, mcp_root: &Path) -> Vec<(String, S
     }
     let mut out = Vec::new();
     for (server, entry) in servers {
+        // 与前端的归属判断一致：带 url 或声明了别的传输方式的不是市场写的 stdio 条目
+        if entry.get("url").is_some()
+            || entry
+                .get("type")
+                .is_some_and(|t| t.as_str() != Some("stdio"))
+        {
+            continue;
+        }
         let Some(first) = entry
             .get("args")
             .and_then(Value::as_array)

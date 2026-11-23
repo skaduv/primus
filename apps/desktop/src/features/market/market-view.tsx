@@ -271,11 +271,14 @@ export function MarketView() {
       }
       setBusy(entry.name);
       try {
+        // 从卡片安装（沿用已保存的值）时传 null：进入同名操作锁后再读，排队期间 MCP 页签保存的新值不会被这里
+        // 先读到的旧值覆盖；没有要填的变量时值无关紧要。详情里提交的值照用
+        const declared = Object.keys(version.mcp?.env ?? {}).length > 0;
         const { installed: inst, test } = await installMarketMcp(
           platform,
           entry,
           version,
-          saved,
+          values ?? (declared ? null : saved),
           prev,
         );
         await refreshInstalled();

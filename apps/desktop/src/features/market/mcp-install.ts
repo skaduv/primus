@@ -356,6 +356,7 @@ export async function withMarketLock<T>(name: string, fn: () => Promise<T>): Pro
 type InstallPlatform = Pick<
   Platform,
   | "marketInstall"
+  | "marketInstalledList"
   | "marketUninstall"
   | "marketEnvGet"
   | "marketEnvSet"
@@ -391,7 +392,16 @@ async function installLocked(
   // 修复或更新前保存的值（目录已丢失的 missing 记录也可能有）：写 mcp.json 失败时放回；读不出就不动任何东西
   const old = previous ? await platform.marketEnvGet(entry.name) : null;
   // 没给值（沿用已保存的）：用锁内读到的，排队期间别处保存的新值不会被旧值覆盖
-  const values = given ?? old ?? {};
+  const values = given ?? old ?? (await platform.marketEnvGet(entry.name));
+  // 排队期间同名条目可能已被卸载或换了版本：按锁内读到的安装记录确认 previous 仍有效，免得把全新安装当作更新
+  // （跳过失败时的回滚）或用错归属
+  if (previous && !previous.missing) {
+    const now = (await platform.marketInstalledList()).find(
+      (i) => i.kind === "mcp" && i.name === entry.name && !i.missing,
+    );
+    if (!now || now.version !== previous.version || now.dir !== previous.dir)
+      throw new Error(t.changed);
+  }
   const missing = missingRequiredEnv(template, values);
   if (missing.length) throw new Error(fill(t.missingEnv, { names: missing.join("、") }));
   // 先确认没有同名的手写服务器，免得装好文件才发现写不进 mcp.json

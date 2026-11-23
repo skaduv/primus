@@ -223,6 +223,7 @@ describe("安装根目录变了（App 换了安装位置）", () => {
 
   it("迁移后直接更新：按更新前记录的 installedDir 认领旧条目，写成新目录的启动字段", async () => {
     const fake = fakePlatform(doc(oldEntry()));
+    fake.installed.push(moved());
     fake.env.set("amap", { AMAP_KEY: "k" });
     // 薄壳换包后返回的新记录只记当前目录
     fake.platform.marketInstall.mockResolvedValueOnce(inst({ installedDir: DIR }));
@@ -440,6 +441,7 @@ describe("市场 MCP 的安装与卸载流程", () => {
     const ok = fakePlatform(own);
     ok.env.set("amap", { AMAP_KEY: "k" });
     const prev = inst({ command: undefined, broken: true });
+    ok.installed.push(prev);
     await installMarketMcp(
       ok.platform as unknown as Platform,
       entry,
@@ -450,6 +452,7 @@ describe("市场 MCP 的安装与卸载流程", () => {
     expect(ok.platform.marketInstall).toHaveBeenCalled();
     // 目标版本的运行时缺失：薄壳拒绝，env.json 与 mcp.json 都不动
     const fake = fakePlatform(own);
+    fake.installed.push(inst());
     fake.env.set("amap", { AMAP_KEY: "k" });
     fake.platform.marketInstall.mockRejectedValueOnce(
       new Error("这个版本需要的内置运行时（python）缺失"),
@@ -521,6 +524,16 @@ describe("市场 MCP 的安装与卸载流程", () => {
     await expect(uninstallMarketMcp(fake.platform as unknown as Platform, inst())).rejects.toThrow(
       /文件正被使用.*市场页/,
     );
+  });
+
+  it("排队期间已被卸载：更新不再当作更新（拒绝，提示刷新）", async () => {
+    const own = applyMarketServer(null, inst(), template, { AMAP_KEY: "k" });
+    const fake = fakePlatform(own);
+    fake.env.set("amap", { AMAP_KEY: "k" });
+    await expect(
+      installMarketMcp(fake.platform as unknown as Platform, entry, version, null, inst()),
+    ).rejects.toThrow("刷新后重试");
+    expect(fake.platform.marketInstall).not.toHaveBeenCalled();
   });
 
   it("排队期间已被卸载：保存值不重建条目", async () => {
