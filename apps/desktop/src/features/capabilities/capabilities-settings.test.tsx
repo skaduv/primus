@@ -2,9 +2,10 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type Platform, setPlatformForTesting } from "@/lib/platform";
 import { createMockPlatform } from "@/lib/platform/mock";
+import { createMockMarket, MOCK_NODE_EXE } from "@/lib/platform/mock/market";
 import { strings } from "@/lib/strings";
 import { CapabilitiesSettings } from "./capabilities-settings";
-import { entryFromForm } from "./mcp-settings";
+import { entryFromForm, McpSettings } from "./mcp-settings";
 
 const t = strings.settings.capabilities;
 const ts = t.skills;
@@ -666,5 +667,158 @@ describe("设置·能力中心·联网（ADR 0020）", () => {
     const toggle = await screen.findByRole("switch", { name: tw.enabled });
     await waitFor(() => expect((toggle as HTMLInputElement).disabled).toBe(false));
     expect((toggle as HTMLInputElement).checked).toBe(true);
+  });
+});
+
+describe("设置·能力中心·MCP：来自市场的服务器（ADR 0024 M2）", () => {
+  afterEach(() => setPlatformForTesting(undefined));
+
+  const tmk = strings.settings.market.mcp;
+  const DIR = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock\\mcp\\amap-weather";
+
+  it("不打开市场页也会在显示 MCP 配置前迁移启动路径与保存值", async () => {
+    const old = "D:\\OldPrimus\\mcp\\amap-weather";
+    const base = createMockPlatform();
+    const platform = {
+      ...base,
+      ...createMockMarket({
+        installed: [
+          {
+            kind: "mcp",
+            name: "amap-weather",
+            version: "1.0.0",
+            sha256: "a".repeat(64),
+            installedAt: 1,
+            source: "official",
+            dir: DIR,
+            installedDir: old,
+            broken: false,
+            command: MOCK_NODE_EXE,
+            runtime: "node",
+            entry: "index.mjs",
+          },
+        ],
+        env: { "amap-weather": { CONFIG: `${old}\\data` } },
+      }),
+    };
+    const f = await platform.mcpConfigRead();
+    const doc = JSON.parse(f.text ?? "{}");
+    doc.mcpServers["amap-weather"] = {
+      command: "D:\\OldPrimus\\node.exe",
+      args: [`${old}\\index.mjs`],
+      cwd: old,
+      env: { CONFIG: `${old}\\data` },
+    };
+    await platform.mcpConfigWrite(JSON.stringify(doc), f.version);
+    setPlatformForTesting(platform);
+    render(<McpSettings />);
+    await row(tm.title, "amap-weather");
+    expect(
+      JSON.parse((await platform.mcpConfigRead()).text ?? "{}").mcpServers["amap-weather"],
+    ).toEqual({
+      command: MOCK_NODE_EXE,
+      args: [`${DIR}\\index.mjs`],
+      cwd: DIR,
+      env: { CONFIG: `${DIR}\\data` },
+    });
+    expect(await platform.marketEnvGet("amap-weather")).toEqual({ CONFIG: `${DIR}\\data` });
+  });
+
+  it("标出来源与版本，可更新到推荐版本（沿用保存的值）与卸载（不留残余）", async () => {
+    const market = createMockMarket({
+      installed: [
+        {
+          kind: "mcp",
+          name: "amap-weather",
+          version: "0.9.0",
+          sha256: "a".repeat(64),
+          installedAt: 1,
+          source: "official",
+          dir: DIR,
+          broken: false,
+          runtime: "node",
+          entry: "index.mjs",
+          server: "amap-weather",
+          command: MOCK_NODE_EXE,
+        },
+      ],
+      env: { "amap-weather": { AMAP_KEY: "saved-key" } },
+    });
+    const base = createMockPlatform();
+    const platform = { ...base, ...market };
+    const file = await platform.mcpConfigRead();
+    const doc = JSON.parse(file.text ?? "{}");
+    doc.mcpServers["amap-weather"] = {
+      command: MOCK_NODE_EXE,
+      args: [`${DIR}\\index.mjs`],
+      cwd: DIR,
+      env: { AMAP_KEY: "saved-key" },
+    };
+    await platform.mcpConfigWrite(JSON.stringify(doc, null, 2), file.version);
+    setPlatformForTesting(platform);
+    render(<CapabilitiesSettings />);
+    openMcp();
+    const li = await row(tm.title, "amap-weather");
+    expect(await within(li).findByText("来自市场 · v0.9.0")).toBeTruthy();
+    expect(li.textContent).not.toContain("filesystem");
+
+    const install = vi.spyOn(platform, "marketInstall");
+    fireEvent.click(
+      await within(li).findByRole("button", { name: "把 amap-weather 更新到 v1.0.0" }),
+    );
+    await waitFor(() => expect(install).toHaveBeenCalledWith("mcp", "amap-weather", "1.0.0"));
+    expect(await screen.findByText(/已把“高德天气”更新到 v1\.0\.0/)).toBeTruthy();
+    const after = JSON.parse((await platform.mcpConfigRead()).text ?? "{}").mcpServers;
+    expect(after["amap-weather"].env).toEqual({ AMAP_KEY: "saved-key" });
+
+    const updated = await row(tm.title, "amap-weather");
+    fireEvent.click(
+      within(updated).getByRole("button", {
+        name: tmk.uninstallLabel.replace("{name}", "amap-weather"),
+      }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain("会删除 mcp.json 中的条目");
+    fireEvent.click(within(dialog).getByRole("button", { name: t.deleteConfirm }));
+    await waitFor(async () =>
+      expect(
+        JSON.parse((await platform.mcpConfigRead()).text ?? "{}").mcpServers["amap-weather"],
+      ).toBeUndefined(),
+    );
+    expect(await platform.marketInstalledList()).toEqual([]);
+    expect(await platform.marketEnvGet("amap-weather")).toEqual({});
+    expect(screen.queryByText(/工作区|信任/)).toBeNull();
+  });
+
+  it("MCP 页签已有旧市场快照时，删除新安装的市场条目仍会重新核实来源并提示按卸载确认", async () => {
+    const DIR = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock\\mcp\\datetime";
+    const market = createMockMarket();
+    const base = createMockPlatform();
+    const platform = { ...base, ...market };
+    // 先把 datetime 写进 mcp.json（此时市场已安装列表为空，MCP 页签挂载后拿到非空但未含 datetime 的 market 快照）
+    const f = await platform.mcpConfigRead();
+    const doc = JSON.parse(f.text ?? "{}");
+    doc.mcpServers.datetime = {
+      command: MOCK_NODE_EXE,
+      args: [`${DIR}\\index.mjs`],
+      cwd: DIR,
+    };
+    await platform.mcpConfigWrite(JSON.stringify(doc, null, 2), f.version);
+    setPlatformForTesting(platform);
+    render(<CapabilitiesSettings />);
+    openMcp();
+    const dtRow = await row(tm.title, "datetime");
+    // 随后市场页签安装了 datetime（MCP 页签缓存的 market 快照已非空且仍旧）
+    await platform.marketInstall("mcp", "datetime", "1.0.0");
+    // 点击普通删除按钮：删除前重新核实 marketInstalledList，发现来自市场后阻止普通删除并提示按卸载确认
+    fireEvent.click(within(dtRow).getByRole("button", { name: "删除 datetime" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: t.deleteConfirm }));
+    expect((await screen.findByRole("alert")).textContent).toContain("是从市场安装的");
+    // mcp.json 与安装目录均未被普通删除破坏
+    expect(
+      JSON.parse((await platform.mcpConfigRead()).text ?? "{}").mcpServers.datetime,
+    ).toBeTruthy();
+    expect((await platform.marketInstalledList()).some((i) => i.name === "datetime")).toBe(true);
   });
 });

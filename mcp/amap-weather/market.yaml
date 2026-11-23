@@ -1,0 +1,18 @@
+# 市场元数据与服务器模板（规范见 mcp/README.md）
+title: 高德天气
+description: 用高德开放平台查询国内城市的实况天气与未来几天的预报。
+category: life
+labels: [featured]
+version: 1.0.0
+engines:
+  primus: ">=0.1.7"
+changelog: 首次上架。
+runtime: node
+entry: index.mjs
+env:
+  AMAP_KEY:
+    label: 高德 Web 服务 Key
+    description: 在高德开放平台控制台创建应用并添加“Web 服务”类型的 Key。
+    required: true
+    secret: true
+    helpUrl: https://console.amap.com/dev/key/app

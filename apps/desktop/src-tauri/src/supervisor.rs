@@ -87,6 +87,11 @@ impl CoreLayout {
         }
     }
 
+    /// 内置 Python 可执行文件的路径（不检查是否存在；能力市场的 Python MCP 用它，ADR 0024）。
+    pub(crate) fn python_exe(&self) -> PathBuf {
+        self.python.join(PYTHON_EXE)
+    }
+
     /// 内置 Python 可执行文件存在时返回其目录。
     pub(crate) fn bundled_python(&self) -> Option<&Path> {
         self.python

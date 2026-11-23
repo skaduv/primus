@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type Platform, setPlatformForTesting } from "@/lib/platform";
 import { createMockPlatform } from "@/lib/platform/mock";
-import { createMockMarket } from "@/lib/platform/mock/market";
+import { createMockMarket, MOCK_MARKET_INDEX, MOCK_NODE_EXE } from "@/lib/platform/mock/market";
 import { strings } from "@/lib/strings";
 import { CapabilitySettings, tabFromSearch } from "../settings/capability-settings";
 import { MarketView } from "./market-view";
@@ -36,7 +36,7 @@ describe("设置·能力中心·市场（ADR 0024）", () => {
     expect(screen.getByText(t.allEntries)).toBeTruthy();
     const weekly = await card("周报撰写");
     expect(weekly.getByRole("button", { name: "安装 周报撰写" })).toBeTruthy();
-    expect((await card("高德地图")).getByText(t.status.unsupported)).toBeTruthy();
+    expect((await card("日期时间")).getByRole("button", { name: "安装 日期时间" })).toBeTruthy();
     // 浏览器预览没有真实版本号，兼容性只看范围是否合法（不兼容状态见 market-logic.test.ts）
     expect(
       (await card("未来的技能")).getByRole("button", { name: "安装 未来的技能" }),
@@ -57,7 +57,8 @@ describe("设置·能力中心·市场（ADR 0024）", () => {
       "true",
     );
     expect(screen.getAllByRole("button", { name: /的详情/ }).map((b) => b.textContent)).toEqual([
-      expect.stringContaining("高德地图"),
+      expect.stringContaining("高德天气"),
+      expect.stringContaining("日期时间"),
     ]);
     fireEvent.click(screen.getByRole("button", { name: t.kinds.all }));
     fireEvent.click(screen.getByRole("button", { name: "写作" }));
@@ -113,6 +114,343 @@ describe("设置·能力中心·市场（ADR 0024）", () => {
     });
     expect((await screen.findByRole("alert")).textContent).toContain("市场索引无法读取");
   });
+});
+
+describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {
+  afterEach(() => {
+    setPlatformForTesting(undefined);
+  });
+
+  const mcpJson = async (platform: Platform) => {
+    const text = (await platform.mcpConfigRead()).text;
+    return JSON.parse(text ?? "{}").mcpServers ?? {};
+  };
+
+  it("需要 Key 的 MCP：先在详情里填写（密码框、明文提示），安装后写入 mcp.json 并测试连接；卸载不留残余", async () => {
+    const platform = setup();
+    const install = vi.spyOn(platform, "marketInstall");
+    const amap = await card("高德天气");
+    fireEvent.click(amap.getByRole("button", { name: "安装 高德天气" }));
+    // 必填项没填：不安装，打开详情
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(await screen.findByText(/请先在详情里填写“高德天气”/)).toBeTruthy();
+    expect(install).not.toHaveBeenCalled();
+    expect(dialog.getByRole("note").textContent).toContain("明文");
+    const key = (await dialog.findByLabelText(/^高德 Web 服务 Key/)) as HTMLInputElement;
+    expect(key.type).toBe("password");
+    const installButton = dialog.getByRole("button", {
+      name: "安装 高德天气",
+    }) as HTMLButtonElement;
+    expect(installButton.disabled).toBe(true);
+    fireEvent.change(key, { target: { value: "amap-test-key" } });
+    fireEvent.click(dialog.getByRole("button", { name: "安装 高德天气" }));
+    await waitFor(() => expect(install).toHaveBeenCalledWith("mcp", "amap-weather", "1.0.0"));
+    expect(await screen.findByText(/已安装“高德天气” v1\.0\.0，已写入 mcp\.json/)).toBeTruthy();
+    const server = (await mcpJson(platform))["amap-weather"];
+    expect(server).toMatchObject({
+      command: expect.stringMatching(/node\.exe$/),
+      args: [expect.stringMatching(/\\mcp\\amap-weather\\index\.mjs$/)],
+      env: { AMAP_KEY: "amap-test-key" },
+    });
+    expect(await platform.marketEnvGet("amap-weather")).toEqual({ AMAP_KEY: "amap-test-key" });
+    expect(await dialog.findByText(/已连接 · 2 个工具/)).toBeTruthy();
+
+    fireEvent.click(dialog.getByRole("button", { name: t.uninstall }));
+    expect(await screen.findByText(/已卸载“高德天气”：mcp\.json 条目/)).toBeTruthy();
+    // 详情关闭：表单里刚删除的值不会被再次安装写回
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect((await mcpJson(platform))["amap-weather"]).toBeUndefined();
+    expect(await platform.marketEnvGet("amap-weather")).toEqual({});
+    expect(await platform.marketInstalledList()).toEqual([]);
+  });
+
+  it("没有必填项的 MCP 从卡片直接安装；mcp.json 条目被删掉后显示已损坏并可修复", async () => {
+    const platform = setup();
+    fireEvent.click((await card("日期时间")).getByRole("button", { name: "安装 日期时间" }));
+    expect(await screen.findByText(/已安装“日期时间” v1\.0\.0/)).toBeTruthy();
+    const server = (await mcpJson(platform)).datetime;
+    expect(server.env).toBeUndefined();
+    // 用户手动删掉了 mcp.json 里的条目
+    const file = await platform.mcpConfigRead();
+    const doc = JSON.parse(file.text ?? "{}");
+    delete doc.mcpServers.datetime;
+    await platform.mcpConfigWrite(JSON.stringify(doc), file.version);
+    fireEvent.click(screen.getByRole("button", { name: t.refresh }));
+    const repair = await (await card("日期时间")).findByRole("button", {
+      name: `${t.repair} 日期时间`,
+    });
+    fireEvent.click(repair);
+    await waitFor(async () => expect((await mcpJson(platform)).datetime).toBeTruthy());
+  });
+
+  it("已保存的值读取完成前不能安装；读取失败时不当作空值提交，可重新读取", async () => {
+    let resolveEnv: (v: Record<string, string>) => void = () => {};
+    let fail = true;
+    const platform = setup();
+    const install = vi.spyOn(platform, "marketInstall");
+    const envGet = vi.spyOn(platform, "marketEnvGet").mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          if (fail) {
+            fail = false;
+            resolveEnv = resolve;
+            return;
+          }
+          reject(new Error("磁盘错误"));
+        }),
+    );
+    const [open] = await screen.findAllByRole("button", { name: "查看 日期时间 的详情" });
+    if (!open) throw new Error("没有详情按钮");
+    fireEvent.click(open);
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(await dialog.findByText(strings.settings.market.mcp.envLoading)).toBeTruthy();
+    const button = () => dialog.getByRole("button", { name: "安装 日期时间" }) as HTMLButtonElement;
+    const tz = () => dialog.getByLabelText(/^默认时区/) as HTMLInputElement;
+    expect(button().disabled).toBe(true);
+    expect(tz().disabled).toBe(true);
+    resolveEnv({ DATETIME_DEFAULT_TZ: "Asia/Shanghai" });
+    await waitFor(() => expect(tz().value).toBe("Asia/Shanghai"));
+    expect(button().disabled).toBe(false);
+    expect(install).not.toHaveBeenCalled();
+
+    // 重新打开：读取失败时禁止提交，并提供重新读取
+    fireEvent.click(dialog.getByRole("button", { name: t.detail.close }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(open);
+    const again = within(await screen.findByRole("dialog"));
+    expect((await again.findByRole("alert")).textContent).toContain("磁盘错误");
+    expect(
+      (again.getByRole("button", { name: "安装 日期时间" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    envGet.mockResolvedValue({});
+    fireEvent.click(again.getByRole("button", { name: strings.settings.market.mcp.envRetry }));
+    await waitFor(() =>
+      expect(
+        (again.getByRole("button", { name: "安装 日期时间" }) as HTMLButtonElement).disabled,
+      ).toBe(false),
+    );
+  });
+
+  it("从卡片安装时读不出已保存的值：不安装，打开详情并提示", async () => {
+    const platform = setup({
+      marketEnvGet: async () => {
+        throw new Error("磁盘错误");
+      },
+    });
+    const install = vi.spyOn(platform, "marketInstall");
+    fireEvent.click((await card("日期时间")).getByRole("button", { name: "安装 日期时间" }));
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+    expect(
+      (await screen.findAllByRole("alert")).some((a) => a.textContent?.includes("磁盘错误")),
+    ).toBe(true);
+    expect(install).not.toHaveBeenCalled();
+  });
+
+  it("有更新时表单按目标版本的模板填写，更新一并保存；不提供按旧版本模板的保存", async () => {
+    const index = structuredClone(MOCK_MARKET_INDEX);
+    const datetime = index.entries.find((e) => e.name === "datetime");
+    if (!datetime) throw new Error("datetime");
+    const v1 = structuredClone(datetime.versions[0]) as (typeof datetime.versions)[number] & {
+      mcp: { env: Record<string, unknown> };
+    };
+    v1.mcp.env = { OLD_KEY: { required: false, label: { zh: "旧变量" } } };
+    const v2 = structuredClone(v1);
+    v2.version = "2.0.0";
+    v2.publishTimestamp += 1;
+    v2.mcp.env = { NEW_KEY: { required: true, label: { zh: "新变量" } } };
+    datetime.versions = [v2, v1] as typeof datetime.versions;
+    const dir = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock\\mcp\\datetime";
+    const market = createMockMarket({
+      installed: [
+        {
+          kind: "mcp",
+          name: "datetime",
+          version: "1.0.0",
+          sha256: "a".repeat(64),
+          installedAt: 1,
+          source: "official",
+          dir,
+          broken: false,
+          runtime: "node",
+          entry: "index.mjs",
+          server: "datetime",
+          command: MOCK_NODE_EXE,
+        },
+      ],
+      env: { datetime: { OLD_KEY: "old" } },
+    });
+    const platform = setup({
+      ...market,
+      marketIndexFetch: async () => ({
+        text: JSON.stringify(index),
+        fromCache: false,
+        fetchedAt: 1,
+        error: null,
+      }),
+    });
+    const file = await platform.mcpConfigRead();
+    const doc = JSON.parse(file.text ?? "{}");
+    doc.mcpServers = {
+      ...(doc.mcpServers ?? {}),
+      datetime: { command: MOCK_NODE_EXE, args: [`${dir}\\index.mjs`], cwd: dir },
+    };
+    await platform.mcpConfigWrite(JSON.stringify(doc), file.version);
+    const install = vi.spyOn(platform, "marketInstall");
+    const [open] = await screen.findAllByRole("button", { name: "查看 日期时间 的详情" });
+    if (!open) throw new Error("没有详情按钮");
+    fireEvent.click(open);
+    const dialog = within(await screen.findByRole("dialog"));
+    const key = (await dialog.findByLabelText(/^新变量/)) as HTMLInputElement;
+    expect(dialog.queryByLabelText(/^旧变量/)).toBeNull();
+    expect(dialog.getByText(/以下是 v2\.0\.0 需要的值/)).toBeTruthy();
+    expect(dialog.queryByRole("button", { name: strings.settings.market.mcp.save })).toBeNull();
+    await waitFor(() => expect(key.disabled).toBe(false));
+    fireEvent.change(key, { target: { value: "new" } });
+    fireEvent.click(dialog.getByRole("button", { name: `${t.status.update} 日期时间` }));
+    await waitFor(() => expect(install).toHaveBeenCalledWith("mcp", "datetime", "2.0.0"));
+    await waitFor(async () =>
+      expect(await platform.marketEnvGet("datetime")).toEqual({ NEW_KEY: "new" }),
+    );
+    expect((await mcpJson(platform)).datetime.env).toEqual({ NEW_KEY: "new" });
+  });
+
+  it("mcp.json 已有同名的手写服务器时拒绝安装，不改动任何东西", async () => {
+    const platform = setup();
+    const file = await platform.mcpConfigRead();
+    const doc = JSON.parse(file.text ?? "{}");
+    doc.mcpServers.datetime = { command: "node", args: ["mine.js"] };
+    await platform.mcpConfigWrite(JSON.stringify(doc), file.version);
+    const install = vi.spyOn(platform, "marketInstall");
+    fireEvent.click((await card("日期时间")).getByRole("button", { name: "安装 日期时间" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("mcp.json 中已有服务器");
+    expect(install).not.toHaveBeenCalled();
+    expect((await mcpJson(platform)).datetime).toEqual({ command: "node", args: ["mine.js"] });
+  });
+
+  it("保存环境变量成功后刷新安装记录（清掉并发刷新读到的 configPending），仅刷新失败不报保存失败", async () => {
+    const dir = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock\\mcp\\amap-weather";
+    const market = createMockMarket({
+      installed: [
+        {
+          kind: "mcp",
+          name: "amap-weather",
+          version: "1.0.0",
+          sha256: "a".repeat(64),
+          installedAt: 1,
+          source: "official",
+          dir,
+          broken: false,
+          runtime: "node",
+          entry: "index.mjs",
+          server: "amap-weather",
+          command: MOCK_NODE_EXE,
+          installId: "inst-1",
+        },
+      ],
+      env: { "amap-weather": { AMAP_KEY: "old-key" } },
+    });
+    let failNextList = false;
+    const platform = setup({
+      ...market,
+      marketInstalledList: async () => {
+        if (failNextList) {
+          failNextList = false;
+          throw new Error("list-boom");
+        }
+        return market.marketInstalledList();
+      },
+    });
+    const file = await platform.mcpConfigRead();
+    const doc = JSON.parse(file.text ?? "{}");
+    doc.mcpServers = {
+      ...(doc.mcpServers ?? {}),
+      "amap-weather": {
+        command: MOCK_NODE_EXE,
+        args: [`${dir}\\index.mjs`],
+        cwd: dir,
+        env: { AMAP_KEY: "old-key" },
+      },
+    };
+    await platform.mcpConfigWrite(JSON.stringify(doc), file.version);
+    const listSpy = vi.spyOn(platform, "marketInstalledList");
+    const [open] = await screen.findAllByRole("button", { name: "查看 高德天气 的详情" });
+    if (!open) throw new Error("没有详情按钮");
+    fireEvent.click(open);
+    const dialog = within(await screen.findByRole("dialog"));
+    const input = (await dialog.findByLabelText(/^高德/)) as HTMLInputElement;
+    await waitFor(() => expect(input.disabled).toBe(false));
+    const beforeCalls = listSpy.mock.calls.length;
+    fireEvent.change(input, { target: { value: "new-key" } });
+    fireEvent.click(dialog.getByRole("button", { name: strings.settings.market.mcp.save }));
+    // 保存成功后调用了刷新安装列表，且出现保存成功提示
+    await waitFor(() => expect(listSpy.mock.calls.length).toBeGreaterThan(beforeCalls + 1));
+    await screen.findByText(/已保存.*高德天气/);
+    // 再保存一次，且模拟保存后的状态刷新失败：保留成功提示，提示刷新失败而不是保存失败
+    const origMark = platform.marketConfigMark.bind(platform);
+    vi.spyOn(platform, "marketConfigMark").mockImplementation(async (n, id, pending) => {
+      const res = await origMark(n, id, pending);
+      if (!pending) failNextList = true;
+      return res;
+    });
+    fireEvent.change(input, { target: { value: "new-key-2" } });
+    fireEvent.click(dialog.getByRole("button", { name: strings.settings.market.mcp.save }));
+    const alert = await screen.findByRole("alert", { hidden: true });
+    expect(alert.textContent).toContain(strings.settings.market.mcp.refreshAfterSaveFailed);
+    expect(alert.textContent).not.toContain(strings.settings.market.mcp.saveFailed);
+  });
+
+  it.each(["读取", "解析"])(
+    "配置%s失败时保留同次安装的已损坏状态，并安全提示重试",
+    async (mode) => {
+      const dir = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock\\mcp\\datetime";
+      const market = createMockMarket({
+        installed: [
+          {
+            kind: "mcp",
+            name: "datetime",
+            version: "1.0.0",
+            sha256: "a".repeat(64),
+            installedAt: 1,
+            source: "official",
+            dir,
+            broken: false,
+            runtime: "node",
+            entry: "index.mjs",
+            server: "datetime",
+            command: MOCK_NODE_EXE,
+            installId: "inst-dt-1",
+          },
+        ],
+      });
+      let failConfigRead = false;
+      const base = createMockPlatform();
+      setup({
+        ...market,
+        mcpConfigRead: async () => {
+          const file = await base.mcpConfigRead();
+          if (!failConfigRead) return file;
+          if (mode === "读取") throw new Error("test-private-marker");
+          return { ...file, text: "test-private-marker, not JSON" };
+        },
+      });
+      // 初始加载：mcp.json 里没有 datetime，卡片标为已损坏（重新安装）
+      expect(
+        await (await card("日期时间")).findByRole("button", { name: `${t.repair} 日期时间` }),
+      ).toBeTruthy();
+      // 后续刷新遇到 mcpConfigRead 失败：保留已损坏状态并弹出错误提示，不误恢复为已安装
+      failConfigRead = true;
+      fireEvent.click(screen.getByRole("button", { name: t.refresh }));
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toContain(strings.settings.market.mcp.configCheckFailed);
+      expect(
+        (await card("日期时间")).getByRole("button", { name: `${t.repair} 日期时间` }),
+      ).toBeTruthy();
+      expect(alert.textContent).not.toContain("test-private-marker");
+      failConfigRead = false;
+      fireEvent.click(screen.getByRole("button", { name: t.refresh }));
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    },
+  );
 });
 
 describe("设置·能力中心页签", () => {

@@ -1,5 +1,6 @@
 "use client";
 
+import { localized, type MarketIndex, parseMarketIndex } from "@primus/protocol";
 import { useEffect, useId, useRef, useState } from "react";
 import { Icon } from "@/components/icons";
 import {
@@ -15,12 +16,21 @@ import { Tooltip } from "@/components/ui/tooltip";
 import {
   type CliOutput,
   getPlatform,
+  type MarketInstalled,
   MCP_CONFLICT,
   type McpConfigFile,
   PlatformError,
 } from "@/lib/platform";
 import { strings } from "@/lib/strings";
 import { cn } from "@/lib/utils";
+import { entryState } from "../market/market-logic";
+import {
+  archOf,
+  installMarketMcp,
+  marketRecords,
+  reconcileMarketMcp,
+  uninstallMarketMcp,
+} from "../market/mcp-install";
 import { Badge, errorText } from "../settings/account-models";
 import {
   DEFAULT_EXPOSURE,
@@ -60,9 +70,20 @@ import {
 // 测试连接（Core `mcp list --json`）与 OAuth 登录 / 退出（Core `mcp login` / `logout`，Core 自己打开浏览器）。
 // 每次修改都基于最近读出的原文与版本：文件在别处被改过时薄壳以 `conflict` 拒绝，这里重新读取后请用户再操作一次。
 // `~/.agents/mcp.json`（与其他工具共用，ADR 0022）只读展示：启停写成用户级 mcp.json 里的覆盖项，不改那个文件。
+// 能力市场安装的服务器（ADR 0024 M2）标“来自市场 · v版本”，可更新到推荐版本（沿用已保存的环境变量）或卸载
+// （删 mcp.json 条目、安装目录与保存的值）；删除按钮对它们同样走卸载，不留残余。
 
 const t = strings.settings.capabilities;
 const tm = t.mcp;
+const tmk = strings.settings.market.mcp;
+
+/** 市场相关的状态：已安装列表、缓存的索引（用来判断有没有更新）、本机架构与 App 版本 */
+interface MarketState {
+  installed: MarketInstalled[];
+  index: MarketIndex | null;
+  arch: ReturnType<typeof archOf>;
+  appVersion: string | null;
+}
 const td = tm.dialog;
 
 /** mcp.json 在别处被改过：界面已重新读取，编辑中的内容基于旧文件，需要重新打开 */
@@ -91,6 +112,7 @@ export function McpSettings() {
     base: McpConfigFile;
   } | null>(null);
   const [pendingDelete, setPendingDelete] = useState<McpServerView | null>(null);
+  const [market, setMarket] = useState<MarketState | null>(null);
 
   const apply = (f: McpConfigFile) => {
     fileRef.current = f;
@@ -106,9 +128,51 @@ export function McpSettings() {
     }
   };
 
+  /** 市场安装记录与缓存的索引；读不到时只是不显示市场信息，不影响编辑 mcp.json */
+  const loadMarket = async (records?: Promise<MarketInstalled[]>) => {
+    try {
+      const platform = await getPlatform();
+      const [installed, fetched, app] = await Promise.all([
+        records ?? platform.marketInstalledList(),
+        platform.marketIndexFetch(false).catch(() => null),
+        platform.appInfo().catch(() => null),
+      ]);
+      let index: MarketIndex | null = null;
+      try {
+        const parsed = fetched ? parseMarketIndex(JSON.parse(fetched.text)) : null;
+        index = parsed?.ok ? parsed.index : null;
+      } catch {
+        index = null;
+      }
+      setMarket({
+        installed,
+        index,
+        arch: archOf(app?.arch),
+        appVersion: app && app.runtime === "tauri" ? app.appVersion : null,
+      });
+    } catch {
+      setMarket(null);
+    }
+  };
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: 只在挂载时读取一次
   useEffect(() => {
-    void reload();
+    let active = true;
+    const platform = getPlatform();
+    const records = platform.then((p) => p.marketInstalledList());
+    void loadMarket(records);
+    // 首次展示与测试使用对账后的本地配置；不等待联网索引。离开页签则停止排队中的改写。
+    void (async () => {
+      try {
+        await reconcileMarketMcp(await platform, await records, () => !active);
+      } catch {
+        if (active) setActionError({ title: tmk.configCheckFailed, message: tmk.configCheckHint });
+      }
+      if (active) await reload();
+    })();
+    return () => {
+      active = false;
+    };
   }, []);
 
   let parseError: string | null = null;
@@ -226,10 +290,72 @@ export function McpSettings() {
       setNotice(fill(tm.logoutDone, { name: s.name }));
     });
 
+  // 市场安装的服务器：名字 → 安装记录
+  const records =
+    market && file
+      ? marketRecords(file.text, market.installed)
+      : new Map<string, MarketInstalled>();
+
+  const uninstallMarket = (inst: MarketInstalled) =>
+    run(inst.name, strings.settings.market.uninstallFailed, async () => {
+      await uninstallMarketMcp(await getPlatform(), inst);
+      await Promise.all([reload(), loadMarket()]);
+      setReport(null);
+      setNotice(fill(tmk.uninstalled, { name: inst.name }));
+    });
+
+  const updateMarket = (inst: MarketInstalled) =>
+    run(inst.name, strings.settings.market.installFailed, async () => {
+      const entry = market?.index?.entries.find((e) => e.kind === "mcp" && e.name === inst.name);
+      const target = entry
+        ? entryState(entry, new Map([[inst.name, inst]]), market?.appVersion ?? null, {
+            arch: market?.arch ?? null,
+          }).target
+        : null;
+      if (!entry || !target) throw new Error(strings.settings.market.statusHint.incompatible);
+      const platform = await getPlatform();
+      // 沿用已保存的值：进入同名操作锁之后再读（null），排队期间别处保存的新值不会被旧值写回；
+      // 读不出时报错（不当作空值覆盖），由用户重试
+      await installMarketMcp(platform, entry, target, null, inst);
+      await Promise.all([reload(), loadMarket()]);
+      setReport(null);
+      setNotice(fill(tmk.updated, { name: localized(entry.title), version: target.version }));
+    });
+
+  /** 市场条目可以更新到的版本；没有时为 null */
+  const updateTarget = (inst: MarketInstalled): string | null => {
+    const entry = market?.index?.entries.find((e) => e.kind === "mcp" && e.name === inst.name);
+    if (!entry || inst.missing) return null;
+    const state = entryState(entry, new Map([[inst.name, inst]]), market?.appVersion ?? null, {
+      arch: market?.arch ?? null,
+    });
+    return state.status === "update" && state.target ? state.target.version : null;
+  };
+
   const confirmDelete = () => {
     const s = pendingDelete;
     setPendingDelete(null);
-    if (s) void run(s.name, tm.saveFailed, () => save((text) => removeServer(text, s.name)));
+    if (!s) return;
+    const inst = records.get(s.name);
+    if (inst) {
+      void uninstallMarket(inst);
+      return;
+    }
+    void run(s.name, tm.saveFailed, async () => {
+      // 删除前始终重新核实来源（市场页签刚安装的新条目可能尚未同步到本页签缓存的 market 快照）：
+      // 市场安装的服务器要走卸载（删目录与保存的值），不能只删配置；确认不了来源就报错，由用户重试
+      const platform = await getPlatform();
+      const found = marketRecords(
+        fileRef.current?.text ?? null,
+        await platform.marketInstalledList(),
+      ).get(s.name);
+      if (found) {
+        // 确认框按普通删除显示的说明：不扩大成卸载（会删安装目录与保存的值），读到来源后请用户按卸载的说明再确认
+        await loadMarket();
+        throw new Error(fill(tmk.originChanged, { name: found.name }));
+      }
+      await save((text) => removeServer(text, s.name));
+    });
   };
 
   if (!file && !loadError) return <p className="text-sm text-muted">{tm.loading}</p>;
@@ -286,11 +412,30 @@ export function McpSettings() {
           <ul aria-label={tm.title} className="divide-y divide-border">
             {servers.map((s) => {
               const r = reports.get(s.name);
+              const inst = records.get(s.name);
+              const next = inst ? updateTarget(inst) : null;
               return (
                 <li key={s.name} className="flex items-start gap-3 px-4 py-3">
                   <div className="min-w-0 flex-1">
                     <p className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
                       <span className="truncate font-medium">{s.name}</span>
+                      {inst && (
+                        <Tooltip
+                          content={
+                            inst.missing
+                              ? tmk.missingHint
+                              : fill(tmk.fromMarketHint, { dir: inst.dir })
+                          }
+                        >
+                          <span>
+                            <Badge>
+                              {inst.missing || inst.broken || inst.configPending
+                                ? tmk.brokenBadge
+                                : fill(tmk.fromMarket, { version: inst.version })}
+                            </Badge>
+                          </span>
+                        </Tooltip>
+                      )}
                       {s.transport && <Badge>{tm.transports[s.transport]}</Badge>}
                       <Tooltip content={ownValue(tm.exposureHints, s.exposure) ?? s.exposure}>
                         <span>
@@ -310,6 +455,30 @@ export function McpSettings() {
                       </p>
                     )}
                     {r && <ServerState state={r.state} tools={r.tools.length} error={r.error} />}
+                    {inst && editable && (
+                      <div className="mt-1 flex gap-3 text-xs">
+                        {next && (
+                          <button
+                            type="button"
+                            aria-label={fill(tmk.updateLabel, { name: s.name, version: next })}
+                            disabled={busy !== null}
+                            onClick={() => void updateMarket(inst)}
+                            className="text-accent hover:underline disabled:opacity-50"
+                          >
+                            {fill(tmk.update, { version: next })}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          aria-label={fill(tmk.uninstallLabel, { name: s.name })}
+                          disabled={busy !== null}
+                          onClick={() => setPendingDelete(s)}
+                          className="text-muted hover:underline disabled:opacity-50"
+                        >
+                          {tmk.uninstall}
+                        </button>
+                      </div>
+                    )}
                     {s.transport === "http" && editable && (
                       <div className="mt-1 flex gap-3 text-xs">
                         <button
@@ -496,7 +665,11 @@ export function McpSettings() {
           <GlassDialogTitle>
             {pendingDelete ? fill(tm.deleteTitle, { name: pendingDelete.name }) : null}
           </GlassDialogTitle>
-          <GlassDialogDescription>{tm.deleteDescription}</GlassDialogDescription>
+          <GlassDialogDescription>
+            {pendingDelete && records.has(pendingDelete.name)
+              ? fill(tmk.uninstallConfirm, { name: pendingDelete.name })
+              : tm.deleteDescription}
+          </GlassDialogDescription>
           <div className="mt-5 flex justify-end gap-2 text-sm">
             <GlassDialogClose asChild>
               <button type="button" className="rounded-full bg-hover px-4 py-1.5">

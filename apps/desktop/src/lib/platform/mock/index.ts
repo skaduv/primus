@@ -1077,6 +1077,7 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
       coreVersion: "mock",
       dataDir: "C:\\Users\\mock\\AppData\\Roaming\\Primus",
       platform: "browser",
+      arch: "x64",
       runtime: "mock",
     }),
 

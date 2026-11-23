@@ -7,7 +7,13 @@
 #   变了、或版本号降低时构建失败（避免已安装用户的 SHA-256 对不上）。
 # - 上传：同名附件 --clobber 覆盖（index.json 最后上传，先让它引用的安装包就位）；上传失败时用旧 index.json 恢复。
 #   全部成功后删除不在保留清单中的旧附件（下架的条目、不再引用的图标与 README）。
-# - M1 只发布技能；MCP 的按架构预打包与 Core 冒烟、插件的加载检查在 M2 / M3 加入本工作流。
+# - MCP（M2）：mcp 作业在 x64（windows-2025）与 ARM64（windows-11-arm）运行器上构建 Agent Core 与内置运行时
+#   （scripts/build-core.mjs），用 scripts/market-mcp.mjs prepare 按架构预装依赖、smoke 实测能启动并列出工具
+#   （直接按 MCP stdio 协议，再用 Core 命令行 mcp list --json），产物作为工件交给 publish 作业的生成器（--prebuilt）。
+#   冒烟按与发布同一次的计划（带上已发布索引 --published）：新包解压生成器输出的 ZIP 后冒烟，并把通过的文件名与
+#   SHA-256 记进工件（smoked-<arch>.json），publish 只发布与之一致的字节（--smoked）；沿用的已发布安装包同样下载、
+#   核对 SHA-256、解压后做相同的冒烟。
+#   冒烟失败则不发布。插件的加载检查在 M3 加入。
 name: Market
 
 on:
@@ -19,6 +25,7 @@ on:
       - "plugins/**"
       - "scripts/build-market.mjs"
       - "scripts/market-skill.mjs"
+      - "scripts/market-mcp.mjs"
       - "packages/protocol/src/market.ts"
       - ".github/workflows/market.yml"
   workflow_dispatch:
@@ -36,10 +43,68 @@ env:
   MARKET_TAG: market
 
 jobs:
+  mcp:
+    name: MCP 预装依赖与冒烟（${{ matrix.arch }}）
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    # windows-11-arm 运行器偶发失联：作业级上限才能结束卡住的步骤（与 ci.yml 相同）
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v6.1.0
+
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm exec vitest run --project node scripts/market-mcp.test.ts
+
+      # 与发布版相同的内置运行时（node.exe 与 Python，哈希锁定）与 Agent Core，用于装依赖与冒烟
+      - name: 构建 Agent Core 与内置运行时（win-${{ matrix.arch }}）
+        run: node scripts/build-core.mjs --platform win-${{ matrix.arch }}
+
+      - name: 预装依赖
+        run: node scripts/market-mcp.mjs prepare --arch ${{ matrix.arch }} --runtime dist/runtime --out market-prebuilt
+
+      # 新预装的副本与发布时会沿用的已发布安装包都要通过（--published：已发布 Release 的公开下载地址）
+      - name: 冒烟（启动、列出工具；Core mcp list --json）
+        run: node scripts/market-mcp.mjs smoke --arch ${{ matrix.arch }} --runtime dist/runtime --prebuilt market-prebuilt --core dist/agent-core --published https://github.com/${{ env.MARKET_REPO }}/releases/download/${{ env.MARKET_TAG }}
+
+      # 没有要预装的条目时也上传（只有这个说明文件）：publish 按架构名逐个下载到固定目录，缺工件即失败
+      - name: 标记预装副本
+        shell: bash
+        run: |
+          mkdir -p "market-prebuilt/${{ matrix.arch }}"
+          echo "market-mcp prepare ${{ matrix.arch }}" > "market-prebuilt/${{ matrix.arch }}/prebuilt-${{ matrix.arch }}.txt"
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: market-prebuilt-${{ matrix.arch }}
+          path: market-prebuilt/${{ matrix.arch }}
+          # 依赖里 . 开头的运行时数据（如 node_modules/x/.data）要一起进工件；生成器另行排除 .bin
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
+
   publish:
     name: 构建并发布能力市场
     # 手动触发可以选任意分支：只有 main 才发布，功能分支上的条目必须经 PR 合入后才上架
     if: github.ref == 'refs/heads/main'
+    needs: mcp
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -58,6 +123,18 @@ jobs:
 
       # 生成器与索引校验的单测先过，再碰公开仓
       - run: pnpm exec vitest run --project node scripts/build-market.test.ts packages/protocol/src/market.test.ts
+
+      # mcp 作业按架构预装好依赖、冒烟通过的副本（market-prebuilt/<arch>/<名>/）：按工件名逐个下载到固定目录
+      # （按 pattern 下载时只匹配到一个工件会直接解到 path 根下，布局不确定）；工件总会上传，缺了就是失败
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: market-prebuilt-x64
+          path: market-prebuilt/x64
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: market-prebuilt-arm64
+          path: market-prebuilt/arm64
 
       - name: 检查公开发布仓凭证
         env:
@@ -99,8 +176,9 @@ jobs:
       - name: 生成索引与安装包
         run: |
           set -euo pipefail
-          args=(--out dist/market --commit "$GITHUB_SHA" --keep-list market-keep.txt
-                --generated-at "$(git log -1 --format=%ct "$GITHUB_SHA")")
+          # --smoked：新 MCP 包必须正是 mcp 作业冒烟过的字节（market-prebuilt/<arch>/smoked-<arch>.json）
+          args=(--out dist/market --commit "$GITHUB_SHA" --keep-list market-keep.txt --prebuilt market-prebuilt
+                --smoked market-prebuilt --generated-at "$(git log -1 --format=%ct "$GITHUB_SHA")")
           if [[ -f market-old/index.json ]]; then args+=(--previous market-old/index.json); fi
           node scripts/build-market.mjs "${args[@]}"
           # 保留清单里引用、但本次没有输出的附件（旧版本安装包）必须已在 Release 上
@@ -175,7 +253,7 @@ jobs:
           gh release download "$MARKET_TAG" --pattern index.json --dir market-check --clobber
           cmp market-check/index.json dist/market/index.json || { echo "::error::Release 上的 index.json 与本次生成的不一致"; exit 1; }
           # 逐个核对本次上传的安装包 SHA-256
-          jq -r '.entries[].versions[].package | "\(.sha256)  \(.file)"' dist/market/index.json > market-sums.txt
+          jq -r '.entries[].versions[] | ([.package] + [(.packages // {})[]]) | .[] | select(. != null) | "\(.sha256)  \(.file)"' dist/market/index.json > market-sums.txt
           while read -r sum file; do
             [[ -f "dist/market/$file" ]] || continue
             echo "$sum  dist/market/$file" | sha256sum --check --strict --quiet

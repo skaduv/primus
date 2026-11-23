@@ -1,7 +1,8 @@
 # ADR 0024：能力市场——技能、MCP 与插件的浏览与一键安装
 
 - 状态：提议（2026-11-22，第 2 版：按用户决定改为“源码仓三目录 + 用户根目录三目录”、只校验 SHA-256、密钥明文本地、连接器并入插件）；
-  **M1（技能市场）已实现**（2026-11-22，见第 13 节）；同日用户补充决定：能力中心不做任何工作区与信任相关的操作（第 2 节第 6 条）
+  **M1（技能市场）已实现**（2026-11-22，见第 13 节，PR #91 已合并到 `main`）；**M2（MCP）已实现**（2026-11-22，见第 14 节，
+  本地分支 `feat/market-m2`，待评审）；同日用户补充决定：能力中心不做任何工作区与信任相关的操作（第 2 节第 6 条）
 - 基于：`dev` 分支 5af0638（设置中心八分组之后）
 - 修订（采纳后）：技术方案第 4.2 节（数据目录）、第 13 章、第 16 章、第 17 章、第 18 章、第 22.3 节（发布）、附录 A、附录 B；
   ADR 0017“不做市场”一条作废；AGENTS.md 第 2.5 节增加“市场条目的环境变量明文保存”的例外说明
@@ -158,7 +159,7 @@ primus/                      （skaduv/primus，私有）
   5. 发布：与安装包同样用 `PRIMUS_RELEASES_TOKEN`，上传到 `skaduv/primus-releases` 的固定 Release **`market`**（prerelease、不设 Latest），
      同名附件覆盖、不在清单中的旧附件删除。客户端索引地址固定为
      `https://github.com/skaduv/primus-releases/releases/download/market/index.json`（写在 `builtin.rs`，与 `FEED_BASE` 同处管理）。
-- 已发布的版本号不复用：同名同版本的包内容变了，构建失败（避免已安装用户的 SHA-256 对不上）。旧版本的包保留，供“安装旧版本”与回退。
+- 已发布的版本号不复用：同名同版本的包内容变了（MCP 要求源码摘要 `sourceSha256`、架构集合与启动契约均未变，仅展示文案可微调），构建失败（避免已安装用户的 SHA-256 或架构清单对不上）。旧版本的包保留，供“安装旧版本”与回退。
 - 国内访问 GitHub 慢或不通时没有镜像兜底，这是已知风险（第 11 节）。
 
 ## 7. 安装、校验与密钥
@@ -241,7 +242,7 @@ primus/                      （skaduv/primus，私有）
 
 ## 13. M1 实现记录（2026-11-22）
 
-已实现（`dev` 分支）：
+已实现（分支 `feat/market-m1`，PR #91 已合并到 `main`）：
 
 - 仓库根 `skills/`（首批 4 个第一方中文技能：周报撰写、会议纪要、中文校对与润色、提交信息）、`mcp/`、`plugins/`（只有 README，
   M2 / M3 之前出现条目即构建失败）；`market.yaml` 规范写在 `skills/README.md`：已知键严格、**未知键报错**（防拼写错误），
@@ -266,4 +267,183 @@ primus/                      （skaduv/primus，私有）
   `bulb` / `server` / `puzzle` / `download` 代替。
 - 市场列表是两列卡片网格而非虚拟滚动：首批条目很少，条目上百时再改虚拟滚动。
 - AGENTS.md 第 2.5 节的明文环境变量例外与 `primus:market-suggest` 类型分别随 M2、M3 加入（M1 不保存任何环境变量）。
+
+## 14. M2 实现记录（2026-11-22）
+
+已实现（本地分支 `feat/market-m2`，基于已合并 M1 的 `main`）：
+
+- `mcp/<名>/market.yaml` 规范写在 `mcp/README.md`：技能共有的键之外有 `runtime`（`node` / `python`）、`entry`（`server/`
+  内的相对路径）、`args`（固定参数）、`arch`（`[x64, arm64]`，缺省两者）、`exposure` 与 `env`（变量名 → `label`、
+  `description`、`required`、`secret`、`helpUrl`，只声明不带值）；未知键报错，保留名（`PRIMUS_` 开头、`PATH`、
+  `NODE_OPTIONS`、`PYTHONPATH` 等）拒绝。`server/` 的内容即安装包根目录。首批两个第一方示例：`datetime`（零依赖、
+  不需要 Key）与 `amap-weather`（零依赖、需要高德 Web 服务 Key，`secret: true`）。
+- `packages/protocol/src/market.ts`：MCP 版本的 `packages`（架构 → 安装包，与 `package` 二选一，未知架构忽略）、
+  `sourceSha256`；模板的 `args` 与环境变量的 `description` / `secret`；`versionPackages`、`packageForArch`、
+  `missingRequiredEnv`、`isReservedEnvName` 与 `marketMcpServerEntry`（由模板合成 `mcp.json` 条目，前端安装与 CI 冒烟共用）。
+- `scripts/build-market.mjs`：MCP 校验与按架构打包（`mcp-<名>-<版本>-<arch>.zip`，确定性 zip）、密钥扫描（含预装的依赖）、
+  上限 20,000 个文件 / 单文件 128 MiB / 单包 256 MiB；有依赖的条目用 `--prebuilt <目录>`（副本放在 `<目录>/<arch>/<名>/`），核对其中源码与仓库
+  逐字节一致、多出的文件只在 `node_modules/` / `site-packages/` 下。`scripts/market-mcp.mjs`：`prepare`（复制 `server/`
+  并装依赖）与 `smoke`（第 6 节第 3 步，见下）。`.github/workflows/market.yml` 新增 `mcp` 作业（x64：`windows-2025`，
+  ARM64：`windows-11-arm`），仍只从 `main` 发布。
+- 薄壳：`market.rs` 拆出 `market/install.rs`（安装 / 卸载 / 已安装列表，技能与 MCP 共用）与 `market/mcp.rs`（`env.json`、
+  启动对账、`mcp.json` 中已丢失目录的条目）。`market_install` / `market_uninstall` 支持 `kind = mcp`（解到
+  `<用户根>\mcp\<名>`，`skill_archive.rs` 的安全规则、上限改为可配置的 `Limits`），`install.json` 记下运行时、入口与服务器名；
+  新命令 `market_env_get` / `market_env_set`；`app_info` 增加 `arch`。
+- 前端：`features/market/mcp-install.ts`（合成、合并与写入 `mcp.json`，复用 `mcp-config.ts` 的 `setServer` / `nameConflict`
+  与 `parseMcpList`）、`mcp-env-form.tsx`（详情抽屉的环境变量表单，`secret` 用密码框，始终提示明文保存）；市场卡片的 MCP
+  有必填项未填时先打开详情；安装后自动测试连接，详情里可“测试连接”“保存并重新连接”；MCP 页签标“来自市场 · v版本”，可更新、
+  卸载（删除按钮对市场条目同样走卸载）。能力中心仍没有任何工作区与信任操作。
+- AGENTS.md 第 2.5 节加“能力市场环境变量明文存本地”例外；技术方案第 4.2、13.6、17.5、22.3 节与附录 B 同步。
+
+与本 ADR 正文的差异：
+
+- **按架构出包的索引写法**：第 5 节示例里 MCP 版本只有一个 `package`；实现为 `packages: { x64, arm64 }`（与 `package`
+  二选一，生成器总是写 `packages`），另加 `sourceSha256`：依赖在 CI 上重装的字节未必相同，同名同版本在**源码摘要
+  `sourceSha256`、架构集合与 MCP 启动契约均未变**时沿用已发布的安装包；任一项变化（包括新增架构如 `[x64]` → `[x64, arm64]`）
+  都必须升版本号，仅修改展示文案（`label`、`description`、`helpUrl`）无需升版本。旧客户端（M1）会因缺 `package`
+  跳过这些条目，不影响技能。
+- **环境变量声明**：第 5 节只有 `required` / `label` / `helpUrl`；增加 `description` 与 `secret`（密码框）。M2 不做 `headers`
+  （远程 MCP 随插件在 M3）。M2 只支持带内置运行时的本地 stdio MCP，`transport: http` 的版本安装时以 `unsupported` 拒绝。
+- **冒烟（第 6 节第 3 步）**：除 Core `mcp list --json` 外，先直接按 MCP stdio 协议 `initialize` → `tools/list` 实测（需要
+  Key 的服务器用占位值，必须能启动并列出至少一个工具）。冒烟只在 Windows 运行器上真实执行；可单测的逻辑（条目合成、
+  装依赖命令、结果判定，以及在 Linux 上用当前 node 对示例条目的真实 stdio 冒烟）在 `scripts/market-mcp.test.ts`。
+- **Node 依赖**：内置 `node.exe` 没有 npm，`prepare` 用运行器上 setup-node 的 npm 执行 `npm ci --omit=dev
+  --ignore-scripts`（不是“与发布版相同的 Node”装依赖，但运行与冒烟用的是内置 `node.exe`）；不跑安装脚本，原生模块须以
+  预编译的可选依赖提供。`package.json` 的 `dependencies` 与 `optionalDependencies` 都算依赖（只声明可选依赖的条目同样
+  需要 lock 文件与预装副本，不直接打包源码）。不打 esbuild 单文件。
+- **`prepare` 读清单**：用生成器同一个 YAML 解析读 `market.yaml`（带引号、行尾注释的 `runtime` 也认），并按 `arch` 过滤：
+  不支持当前架构的条目不复制、不装依赖（否则只有 x64 轮子的依赖会让 ARM64 作业失败、挡住整个发布）。
+- **沿用的已发布安装包也要冒烟**：源码没变时发布沿用已发布的包（见上），它们不会在本次重新打包。`smoke --published
+  <Release 下载地址>` 读已发布的 `index.json`，对发布时会沿用的包（同名同版本、`sourceSha256` 相同、有本架构的包）下载、
+  核对大小与 SHA-256、解压后做与新包相同的 stdio 握手、工具枚举与 Core `mcp list` 冒烟；任何一个失败，`mcp` 作业失败，
+  `publish` 不运行。已发布的索引不存在（404，首次发布）时没有可沿用的包。只冒烟本次会沿用的当前版本：索引里保留的
+  更早版本是已发布、不会改变的历史包，不随每次发布重新冒烟（否则运行时升级会让旧版本挡住新版本的发布）。
+- **同版本的启动模板变了须升版本**：沿用已发布安装包时还比较 MCP 的安装契约（运行时、入口、参数、暴露方式、环境变量名与
+  `required` / `secret`），变了就失败；只改展示文案（`label`、`description`、`helpUrl`）可以沿用。
+- **冒烟判定**：`initialize` 须返回协商的 `protocolVersion` 并在 `capabilities` 里声明 `tools`；Core 命令行无法运行、超时或
+  非零退出时直接判失败，不看已输出的 stdout。安装包里的路径按薄壳解压规则（`skill_archive.rs` 的 `safe_parts`）检查，
+  不符合的不打包，只差大小写的路径也拒绝；预装依赖目录里 `.` 开头的数据照常打包（npm 的 `.bin` 除外）；沿用已发布的包时
+  不检查本次重装出的包的大小。冒烟解压已发布的包用同一规则。`mcp` 作业总会上传预装工件（没有要预装的条目时只有说明文件），
+  `publish` 按架构名逐个下载到固定目录。
+- **Python 依赖**：内置 `python.exe -m pip install --target site-packages --no-compile --only-binary=:all: --no-deps`
+  （`requirements.txt` 须列出包括传递依赖在内的全部包并用 `==` 锁定，pip 不再现场解析未锁定的版本）；运行时靠在
+  `mcp.json` 条目里设 `PRIMUS_PYTHON_PACKAGES=<安装目录>\site-packages`，由内置 Python 的 `sitecustomize.py`（ADR 0010）
+  加入 `sys.path`，不另写启动器；`PRIMUS_` 前缀因此对条目声明保留。本次没有 Python 示例条目，Python 路径只有单测覆盖。
+- **`mcp.json` 由前端写、薄壳只读**：第 7.3 节“启动对账（薄壳）……`node.exe` 路径不一致时改写”改为：薄壳启动时只做文件
+  层面（恢复替换中断前的旧版本、清理 `.` 开头的临时目录与暂存），并在已安装列表里给出 `mcp.json` 中指向已删除目录的服务器
+  （`missing`）；改写 `command` 由前端在打开市场或 MCP 页签时完成（`serde_json` 未开 `preserve_order`，薄壳改写会打乱
+  用户 `mcp.json` 的键顺序）。`mcp.json` 里缺少市场条目的服务器标“已损坏”，“重新安装”即修复。
+- **安装根目录变了**（App 换了安装位置、数据随之迁移）：`mcp.json` 里的 `args[0]` 仍是旧的绝对路径。前端认作市场条目的
+  依据除“`args[0]` 在当前安装目录内”外，只接受“`args[0]` 在 `install.json` 记下的安装时目录（`installedDir`，薄壳安装时
+  写入、随数据迁移不变）内”，不按路径结构猜（别处同结构的手写副本不算，确认不了归属时不改写、不删除）；对账除 `command` 外，把 `args`、`cwd` 与 `env` 中位于旧目录内的路径
+  （如 Python 的 `PRIMUS_PYTHON_PACKAGES`）改到当前安装目录，其余字段不动。更新、修复、卸载与“已损坏”判断都用同一依据。
+- **目标版本的运行时**：`market_install` 在动任何文件前确认目标版本要的内置运行时存在，缺失时拒绝（已安装的版本原样保留）。
+- **同名手写服务器**：第 7.3 节“安装前提示改名或替换”简化为拒绝安装并提示到 MCP 页签改名或删除。
+- **更新时的用户改动**：不询问；启动相关字段（`command`、`args`、`cwd`、`env`）以模板与保存的值为准，其余字段
+  （`enabled`、`exposure`、`description`、`timeout`、`toolExposure` 等）保留用户的改动。
+- **卸载时的 `env.json`**：第 7.3 节“询问是否一并删除”改为一并删除（M2 验收要求卸载后无残留）；目录已被手动删掉的条目
+  卸载时只清 `mcp.json` 条目与 `env.json`。中断与失败的处理见下文第 14.1 节状态机。
+- **并发**：薄壳的放置、卸载与 `market_config_mark` 在进程内互斥；前端对同名条目的安装、更新、修复、保存值与卸载整个流程
+  （含回滚）排队执行，并在锁内重读安装记录确认界面上的状态仍成立（变了就提示刷新）；市场页一次只做一个操作（同步加锁），
+  已安装列表按代次提交、旧快照不再改写 `mcp.json`。`args[0]` 含 `.` / `..` 段的条目不认作市场条目。`env.json` 读取错误
+  只报行列，不带出文件里的值。
+- **`env.json` 大小**：写入前按含末尾换行的完整序列化结果检查 4 MiB 上限（控制字符转义后可能远大于各值长度之和），超限时报错、
+  保留原文件，免得写出下次读不出的文件。
+- **环境变量表单**：表单只对应一个版本的模板——要安装、更新或修复时是目标版本（更新时随更新一并保存），已是最新时是当前
+  安装的版本（“保存并重新连接”按它的模板校验与写入）；有更新时不提供按旧版本模板的保存。已保存的值读取中或读取失败时
+  禁用表单与安装 / 更新 / 保存（读取失败不当作空值，可重新读取），迟到的读取结果不覆盖已有输入；从卡片安装时读不出已保存
+  的值则不安装，打开详情提示（没有要填的变量时照常安装）。
+- 薄壳 `market.rs` + 子模块非测试代码约 1,180 行（含文档注释），超过第 8 节“≤ 700 行”的目标（MCP 安装、`env.json` 与对账都在其中）；
+  已按职责拆成三个文件。
+- 正在运行的 MCP 占用文件时（Windows），更新 / 卸载的改名失败，提示关闭相关会话后重试；Core 会话不会因此自动重启 MCP。
+
+### 14.1 MCP 安装 / 更新 / 修复 / 卸载 / 保存值的状态机（2026-11-23）
+
+前几轮按单条审查意见逐个补丁，每次都引入新的半途失败路径（`.replaced-` / `.discarded-` / `.primus-discarded` /
+`.removed-` 四种临时标记各有一套对账规则）。改为一个设计：**薄壳只有两种中间状态、一份落盘的操作记录；前端只有一个
+“配置待写”标记；所有中断都由同一段收尾代码（重试或启动对账）幂等地补完或回滚。**
+
+**落盘的状态**（`<用户根>` 下，`<名>` 为条目名）：
+
+| 状态 | 位置 | 含义 |
+|---|---|---|
+| 正式目录 | `mcp\<名>\`（带 `install.json`） | 当前安装。`install.json` 记版本、SHA-256、运行时、入口、`installedDir`（安装时的目录）、`installId`（每次安装新生成的编号，同一个包重装也不同），另有 `configPending`（`mcp.json` 还没确认与它一致；`configEnvOnly` 表示待写的只是保存值）与 `previousDirs`（被取代记录里的旧目录，配置写好前用于认领迁移前的条目） |
+| 旧目录 | `mcp\.<名>.old-<编号>\` | 替换或卸载时正式目录整体改名后的名字；恢复还是删除只看操作记录，没有记录的就是待删残留（从不恢复） |
+| 操作记录 | `app\market\ops\<类>-<名>.json` | `{op: replace\|remove, id, old_record, committed}`，先落盘（写临时文件、`fsync`、改名）再动目录；同名同时最多一份 |
+| 保存的值 | `app\market\env.json` | “要写进配置的值”，整体原子替换；失败时不回退，修复按它补写 |
+| 配置条目 | 用户级 `mcp.json` 的同名服务器 | 由前端写；属于市场的依据只有 `args[0]` 在 `dir` / `installedDir` / `previousDirs` 内 |
+
+**薄壳：替换（更新、修复同名目录）**：收尾同名旧操作 → 写操作记录（`replace`，未提交）→ 正式目录改名为旧目录（失败：
+撤掉记录、原样报错，什么也没变）→ 暂存的新目录改名为正式目录 → 成功则记“已提交” → 交给收尾。新记录带
+`configPending = true`，`previousDirs` = 旧记录的 `previousDirs` + `installedDir`（去掉当前目录）。
+**卸载**：收尾同名旧操作（替换中断时先恢复旧版本，再按正常卸载走；收不了尾就报错，值不动）→ 正式目录不在：只幂等地
+清 `env.json` → 写操作记录（`remove`）→ 正式目录改名为旧目录（失败：撤掉记录、原样报错；撤不掉也无妨，见下表）→
+交给收尾（往前滚）。操作记录先写临时文件并 `fsync`、改名，再落盘所在目录（Unix 上 `fsync` 目录；Windows 上 NTFS
+元数据日志按顺序提交，另尽力刷新目录句柄），然后才动安装目录。
+**`market_config_mark`**：收尾后按 `installId` 确认还是发起配置的那次安装（排队期间重装过就拒绝，旧确认清不掉新安装的
+标记），再改 `configPending`（标记待写只来自保存值，同时置 `configEnvOnly`；清除时一并清 `configEnvOnly` 与 `previousDirs`），`install.json` 同样先落盘再改名。
+
+**收尾 `recover`**（启动对账、同名的每个操作开头、替换与卸载自己的后半段，同一段代码）：
+
+收尾先校验操作编号（PID-十六进制时间-计数）。旧目录存在时，目录及其 `install.json` 都不能是链接，记录必须与操作开始时保存的 `old_record` 一致；不能确认（包括旧日志缺少快照）则保留目录、操作记录和值，不自动处理。
+
+| 记录 | 旧目录 | 正式目录 | 动作 |
+|---|---|---|---|
+| 无 | — | — | 删掉没有记录的同名旧目录残留 |
+| replace | 不在 | — | 已处理完：删记录 |
+| replace 未提交 | 在 | 不在 | 新版本没就位：旧目录改回正式目录（回滚） |
+| replace 未提交 | 在 | 在、安装编号等于操作编号 | 新版本已就位：先记“已提交”，再删旧目录 |
+| replace 未提交 | 在 | 在、归属不明 | 不动、报错（同名操作被挡住，直到归属清楚） |
+| replace 已提交 | 在 | — | 删旧目录（删不完留作残留） |
+| remove | — | 在 | 卸载还没移走它（崩溃在改名前，或改名失败而记录没撤掉）：视为没有发生，只删记录 |
+| remove | — | 不在 | 清 `env.json` 里的值 → 删旧目录 → 删记录 |
+
+任何一步失败都保留记录并报错（只有删旧目录的失败降为残留）；下次从头再走，每一步都幂等。读不出操作记录在不在
+（如权限错误）时不当作没有，旧目录原样保留；损坏的操作记录不猜，报错并请用户删除。
+
+**前端（`mcp-install.ts`）**：
+
+- 安装 / 更新 / 修复：锁内重读记录，确认与界面上的一致（丢失与否、版本、目录、`installId`；修复 missing 时须仍是
+  missing）→ 校验必填项、`market_env_check`（薄壳按写入时同一段代码校验名字、个数、单值 32 KiB 与整个 `env.json`
+  4 MiB 上限，不写入）、同名冲突（用户级 `mcp.json` 与只读的共享 `~/.agents/mcp.json`：用户级同名条目会覆盖共享的）
+  与写入后 `mcp.json` 不超过 1 MiB（按最长路径估算），**都在换文件之前** → `market_install`（修复同版本、文件完好的待写安装时跳过，不重新下载）→ 保存值 →
+  写 `mcp.json`（补写中断的保存值——记录带 `configEnvOnly`——只改 `env`；补写中断的安装或更新按新模板合成启动字段，
+  旧版本声明、新版本不再要的变量随之去掉，保留非启动字段）→
+  `market_config_mark(false)` → 测试连接。全新安装在保存值之后失败时按卸载回滚（卸载本身也可重试）；其余情况停在
+  “配置待写”。
+- 保存值：锁内确认安装没变、配置不是待写、条目仍属于它 → `market_env_check` → `market_config_mark(true)` → 保存
+  `env.json` → **只改写条目的 `env`**（模板声明的变量换成新值，平台生成的 `PRIMUS_PYTHON_PACKAGES`、用户自加的变量与
+  其余字段不动）→ `market_config_mark(false)`。
+- 卸载：锁内确认安装与界面上的一致（排队期间被更新就提示刷新，不替用户卸载新版本）→ 删 `mcp.json` 条目 →
+  `market_uninstall`；薄壳失败而安装仍在时放回条目（放不回就停在“缺配置”的已损坏状态，可修复或再卸载）。目录已丢失的
+  missing 条目反过来：先 `market_uninstall` 清值，再删条目——清值失败时条目还在，可以再卸载。
+- 界面：`configPending`、`missing`、文件缺失、`mcp.json` 缺条目或启动参数与模板不一致，都显示为“已损坏 · 修复”；修复
+  就是从中断处往前补的安装。对账（改写 `command` 与迁移后的路径）逐个在同名操作锁内按最新记录进行（与列表快照不是
+  同一个安装就跳过），并跳过待写的安装。
+- 两个不同条目的保存值在校验与写入之间合计超过 `env.json` 上限时，后一个停在“配置待写”（文件已换好、不用重新下载），
+  缩短值后修复即可完成。
+
+**每个中断点之后的状态**（崩溃 = 进程在该步之前退出；失败 = 该步报错）：
+
+| 操作 | 中断点 | 之后 | 用户 / 对账 |
+|---|---|---|---|
+| 替换 | 写记录、旧目录改名 | 旧版本原样 | 重试即可 |
+| 替换 | 新目录就位 | 记录 + 旧目录，正式目录不在 | 收尾回滚到旧版本 |
+| 替换 | 提交、删旧目录、删记录 | 新版本就位 + 记录或残留 | 收尾删旧目录 / 记录 |
+| 卸载 | 写记录、改名 | 安装与值原样（失败时前端放回条目；崩溃时条目已删，显示“已损坏”） | 重试卸载，或修复补回条目 |
+| 卸载 | 清值、删目录、删记录 | 旧目录 + 记录（或残留） | 收尾补清值、删目录 |
+| 全新安装 | `market_install` 之后的保存值、写 `mcp.json`、`market_config_mark` | 自动按卸载回滚：回滚成功时无残留；回滚失败且安装仍在时，停在配置待写 | 回滚成功可直接重试安装；回滚失败时到市场页修复或再次卸载 |
+| 更新 / 修复 | `market_install` 之后的保存值、写 `mcp.json`、`market_config_mark` | 新文件就位、配置待写 | 界面显示修复；修复同版本不重新下载，补写值与配置 |
+| 保存值 | 标记之后任一步 | 配置待写（`env.json` 是新值或原值） | 修复按 `env.json` 补写 |
+
+边界说明：状态机面向**进程异常退出与操作失败**的恢复（操作记录与安装记录先 `fsync` 再原子改名，Windows 目录同步尽力而为），不做解压目录上万文件的硬件断电级逐文件 `fsync`；市场条目以 `<用户根>/mcp/<名>` 及其 `install.json` 为单一真相源，不额外引入独立安装注册表。
+
+测试按这张表逐个故障点、逐种中断方式（失败 / 崩溃）、逐种恢复方式（对账 / 直接重试）断言收敛到一致的稳定状态：薄壳
+`market/tests.rs`（`replacement_recovers_from_every_failure_and_crash_point`、`uninstall_recovers_from_every_failure_and_crash_point`），
+前端 `mcp-install.test.ts`（“市场 MCP 状态机”：全新安装、更新、迁移后更新、修复丢失目录、保存值 × 每个平台调用）。
+
+**发布脚本**（同一思路：一次判断，处处沿用）：`market-mcp.mjs smoke` 带上已发布索引跑一次生成器得到发布计划（先决定
+沿用、只对新包查大小）；新包解压生成器输出的 ZIP 后冒烟（不再从预装目录启动），沿用的已发布包下载、核对、解压后冒烟；
+全部通过后把这些包的文件名与 SHA-256 写进 `smoked-<arch>.json` 随工件交给 publish，`build-market.mjs --smoked` 只发布、
+只沿用与之一致的字节。冒烟客户端按 MCP 规范回应握手期间服务器发来的 `ping`，等进程退出后再删解压目录。
 

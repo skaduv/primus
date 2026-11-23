@@ -5,12 +5,18 @@
 //
 //   node scripts/build-market.mjs [--root <仓库根>] [--out <输出目录，默认 dist/market>]
 //     [--previous <已发布的 index.json>] [--commit <提交哈希>] [--generated-at <Unix 秒>]
-//     [--keep-list <文件>]
+//     [--keep-list <文件>] [--prebuilt <预装依赖的目录>] [--smoked <冒烟记录所在的预装目录>]
 //
 // - 校验：条目名（字母、数字、-、_，三类之间不区分大小写不重名）、market.yaml（已知键严格、未知键报错）、
 //   技能按 Core 规则解析 SKILL.md（scripts/market-skill.mjs，Core 不加载或只告警的都拒绝，name 须与目录名相同）、
 //   密钥扫描（仓库里不得出现真实 Key）、链接（拒绝）、数量与大小上限（与薄壳 skill_archive.rs 一致）。
-// - M1 只支持技能：mcp/、plugins/ 下出现条目即失败（流水线在 M2 / M3 加入）。
+// - 技能与 MCP（M2）；plugins/ 下出现条目即失败（M3 加入）。
+// - MCP（mcp/README.md）：market.yaml 另有运行时、入口、参数、架构、环境变量声明；`server/` 的内容即安装包根目录。
+//   有依赖（package.json 的 dependencies 或 optionalDependencies / requirements.txt）的条目需要 --prebuilt：`<目录>/<arch>/<名>/` 是 CI 在
+//   对应架构的 Windows 上用内置运行时装好依赖（scripts/market-mcp.mjs prepare）并冒烟通过的副本；生成器核对其中的
+//   源码与仓库逐字节一致、多出的文件只在 node_modules/（Node）或 site-packages/（Python）下，再按架构打包
+//   `mcp-<名>-<版本>-<arch>.zip`。没有依赖的条目直接打包源码。索引记下源码的 SHA-256（sourceSha256）：同名同版本
+//   源码没变就沿用已发布的安装包（依赖重装的字节未必相同），源码变了而版本号没升则失败。
 // - 安装包：确定性 zip（条目按路径排序、固定时间戳、stored 不压缩、无额外字段），同样的内容永远得到同样的 SHA-256，
 //   与 zlib 版本无关。包内是条目目录下除 market.yaml、README.md、图标与 `.` 开头的项以外的全部文件，解压即
 //   `<用户根>/skills/<名>/`。
@@ -18,22 +24,38 @@
 //   或新版本号低于已发布的最高版本，构建失败。重新构建未改动的条目沿用原来的发布时间。
 // - 输出目录先清空；写出 index.json、`<类>-<名>-<版本>.zip`、`icon-<名>.<svg|png>`、`readme-<名>.md`。GitHub Release
 //   的附件没有目录，所以图标与 README 是平铺的附件名，相对索引所在的 Release 解析。
+// - --smoked：`<目录>/<arch>/smoked-<arch>.json` 是 mcp 作业冒烟过的 MCP 安装包（文件名 → SHA-256）；给出时要发布的
+//   新包与要沿用的已发布包都必须与之逐个一致（冒烟的就是最终发布的字节），否则失败。
 // - --keep-list：写出发布后 Release 应有的全部附件名（本次输出 + 索引引用的旧版本安装包），工作流据此删除其余附件。
 // 单测：scripts/build-market.test.ts。
 
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
 import { parse as parseYaml } from "yaml";
 import {
   compareSemVer,
+  isReservedEnvName,
+  isSafeArg,
+  isSafeRelativePath,
+  isValidEnvName,
   isValidRange,
+  MARKET_ARCHES,
   MARKET_NAME_RE,
   MARKET_PACKAGE_LIMITS,
   parseMarketIndex,
   parseSemVer,
+  versionPackages,
 } from "../packages/protocol/src/market.ts";
 import { checkSkill, stripFrontmatter } from "./market-skill.mjs";
 
@@ -77,6 +99,26 @@ const SKILL_YAML_KEYS = new Set([
   "changelog",
   "icon",
 ]);
+
+/** MCP market.yaml 在技能之外的已知键 */
+const MCP_YAML_KEYS = new Set([
+  ...SKILL_YAML_KEYS,
+  "runtime",
+  "entry",
+  "args",
+  "arch",
+  "env",
+  "exposure",
+]);
+/** 环境变量声明的已知键 */
+const MCP_ENV_KEYS = new Set(["label", "description", "required", "secret", "helpUrl"]);
+/** Core 认识的暴露方式（apps/desktop 的 mcp-config.ts） */
+const MCP_EXPOSURES = ["codemode", "deferred", "direct", "hidden"];
+/** MCP 包的上限：与薄壳 market/install.rs 的 MCP_LIMITS 一致 */
+export const MCP_MAX_ENTRIES = 20_000;
+export const MCP_MAX_FILE_BYTES = 128 * 1024 * 1024;
+/** 各运行时随包依赖所在的目录（只有这里可以出现仓库里没有的文件） */
+export const DEP_DIRS = { node: "node_modules", python: "site-packages" };
 
 /** 密钥扫描规则：只报文件与规则名，不打印匹配到的内容 */
 export const SECRET_PATTERNS = [
@@ -181,29 +223,42 @@ function localizedField(value, path, errors) {
 }
 
 /** 递归列出条目目录下的文件（`/` 分隔的相对路径）；拒绝链接，跳过 `.` 开头的项 */
-function listFiles(dir, rel, errors, out) {
+function listFiles(dir, rel, errors, out, keepDot = () => false) {
   for (const name of readdirSync(dir).sort()) {
-    if (name.startsWith(".")) continue;
-    const abs = join(dir, name);
     const path = rel ? `${rel}/${name}` : name;
+    // `.` 开头的项不打包；预装的依赖目录里的除外（依赖自带的 .data 等运行时会读）
+    if (name.startsWith(".") && !keepDot(path)) continue;
+    const abs = join(dir, name);
     const st = lstatSync(abs);
     if (st.isSymbolicLink()) errors.push(`${path} 是链接，市场条目不能包含链接`);
-    else if (st.isDirectory()) listFiles(abs, path, errors, out);
+    else if (st.isDirectory()) listFiles(abs, path, errors, out, keepDot);
     else if (st.isFile()) out.push({ path, abs, size: st.size });
     else errors.push(`${path} 不是普通文件`);
   }
   return out;
 }
 
-/** 读并校验一个技能条目，返回 { entry（索引条目，不含 versions）, version, files（打包的文件）, assets } */
-function readSkill(root, name, errors) {
-  const dir = join(root, KIND_DIRS.skill, name);
-  const where = `skills/${name}`;
-  const local = [];
-  const fail = (m) => local.push(`${where}：${m}`);
+/** 读条目目录下的 market.yaml（YAML 解析）；读不出或不是有效的 YAML 时抛出。scripts/market-mcp.mjs 也用它 */
+export function readManifest(dir) {
+  return parseYaml(readFileSync(join(dir, "market.yaml"), "utf8")) ?? {};
+}
+
+/** MCP 清单声明的架构（缺省为全部架构）；不合法的写法原样返回，由 readMcp 报错 */
+export function manifestArches(meta) {
+  return (meta && typeof meta === "object" ? meta.arch : undefined) ?? [...MARKET_ARCHES];
+}
+
+/** Node 依赖：package.json 的 dependencies 与 optionalDependencies（预编译的原生模块以可选依赖提供） */
+export function nodeDependencyNames(pkg) {
+  const names = (v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.keys(v) : []);
+  return [...new Set([...names(pkg?.dependencies), ...names(pkg?.optionalDependencies)])];
+}
+
+/** 读 market.yaml 并校验与技能共有的键：返回 { meta, common }，问题经 fail 报告 */
+function readMeta(dir, keys, fail) {
   let meta = {};
   try {
-    meta = parseYaml(readFileSync(join(dir, "market.yaml"), "utf8")) ?? {};
+    meta = readManifest(dir);
   } catch (e) {
     fail(`market.yaml 读不出或不是有效的 YAML（${e instanceof Error ? e.message : e}）`);
   }
@@ -212,7 +267,7 @@ function readSkill(root, name, errors) {
     meta = {};
   }
   for (const key of Object.keys(meta)) {
-    if (!SKILL_YAML_KEYS.has(key)) fail(`market.yaml 有未知的键 ${key}`);
+    if (!keys.has(key)) fail(`market.yaml 有未知的键 ${key}`);
   }
   const yamlErrors = [];
   const title = localizedField(meta.title, "title", yamlErrors);
@@ -236,21 +291,7 @@ function readSkill(root, name, errors) {
   if (!Array.isArray(labels) || labels.some((l) => !(l in MARKET_META.labels)))
     fail("market.yaml labels 只能引用 MARKET_META.labels 中声明的标签");
 
-  // SKILL.md：按 Core 规则解析
-  let skillMd = "";
-  try {
-    skillMd = readFileSync(join(dir, "SKILL.md"), "utf8");
-  } catch {
-    fail("缺少 SKILL.md（技能目录的根上必须有 SKILL.md）");
-  }
-  if (skillMd) {
-    const check = checkSkill(skillMd, name);
-    for (const e of check.errors) fail(`SKILL.md Core 不会加载：${e}`);
-    for (const w of check.warnings) fail(`SKILL.md ${w}`);
-    if (check.name !== name) fail(`SKILL.md 的 name（${check.name}）应与目录名相同`);
-  }
-
-  // 图标与 README 作为单独的附件，不进安装包
+  // 图标作为单独的附件，不进安装包
   let icon;
   let iconFile;
   if (meta.icon !== undefined) {
@@ -266,34 +307,18 @@ function readSkill(root, name, errors) {
         // 图标不进安装包，单独作为公开附件发布，同样要扫描密钥（SVG 注释里也可能夹带）
         for (const hit of scanSecrets(data))
           fail(`图标 ${meta.icon} 疑似包含${hit}，仓库里不得出现真实密钥`);
-        icon = { name: `icon-${name}.${ext}`, data };
+        icon = { data, ext };
         iconFile = meta.icon;
       } catch {
         fail(`找不到图标 ${meta.icon}`);
       }
     }
   }
-  const fileErrors = [];
-  const files = listFiles(dir, "", fileErrors, []).filter(
-    (f) => f.path !== "market.yaml" && f.path !== "README.md" && f.path !== iconFile,
-  );
-  for (const e of fileErrors) fail(e);
   let readme;
   try {
     readme = readFileSync(join(dir, "README.md"));
   } catch {
-    readme = skillMd ? Buffer.from(stripFrontmatter(skillMd), "utf8") : undefined;
-  }
-
-  if (files.length > MAX_ENTRIES) fail(`文件超过 ${MAX_ENTRIES} 个`);
-  const packed = [];
-  let total = 0;
-  for (const f of files) {
-    if (f.size > MAX_FILE_BYTES) fail(`${f.path} 超过 ${MAX_FILE_BYTES / 1024 / 1024} MiB`);
-    total += f.size;
-    const data = readFileSync(f.abs);
-    for (const hit of scanSecrets(data)) fail(`${f.path} 疑似包含${hit}，仓库里不得出现真实密钥`);
-    packed.push({ path: f.path, data });
+    readme = undefined;
   }
   for (const [label, data] of [
     ["market.yaml", Buffer.from(JSON.stringify(meta))],
@@ -301,21 +326,437 @@ function readSkill(root, name, errors) {
   ]) {
     for (const hit of scanSecrets(data)) fail(`${label} 疑似包含${hit}，仓库里不得出现真实密钥`);
   }
-  if (total > MARKET_PACKAGE_LIMITS.skill)
-    fail(`文件合计超过 ${MARKET_PACKAGE_LIMITS.skill / 1024 / 1024} MiB`);
+  return {
+    meta,
+    common: { title, description, changelog, version, engines, labels, icon, iconFile, readme },
+  };
+}
+
+/** 由共有字段组成索引条目（不含 versions）与版本信息（不含发布时间与安装包） */
+function entryOf(kind, name, common, category) {
+  const entry = { name, kind, title: common.title };
+  if (common.description) entry.description = common.description;
+  if (common.icon) entry.icon = `icon-${name}.${common.icon.ext}`;
+  if (common.readme?.length) entry.readme = `readme-${name}.md`;
+  entry.metadata = { labels: [...new Set(common.labels)] };
+  if (category !== undefined) entry.metadata.category = category;
+  const v = { version: common.version };
+  if (common.engines) v.engines = common.engines;
+  if (common.changelog) v.changelog = common.changelog;
+  return {
+    entry,
+    version: v,
+    icon: common.icon ? { name: entry.icon, data: common.icon.data } : undefined,
+  };
+}
+
+/** 薄壳解压（skill_archive.rs 的 safe_parts）接受的条目名上限（UTF-8 字节） */
+export const MAX_ARCHIVE_NAME_BYTES = 1024;
+
+/** Windows 保留的设备名（不分大小写、不论扩展名），与薄壳 skill_archive.rs 的 is_reserved_windows_name 一致 */
+function isReservedWindowsName(part) {
+  const stem = part.split(".")[0].toUpperCase();
+  if (["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].includes(stem)) return true;
+  return /^(COM|LPT)[0-9¹²³]$/u.test(stem);
+}
+
+/**
+ * 安装包里的路径（`/` 分隔）是否能被薄壳解压：与 skill_archive.rs 的 safe_parts 同一套规则（不超过 1024 字节、
+ * 不以 / 开头、没有空段、. 与 ..、控制字符与 \ : < > " | ? *、不以点或空格结尾、不是设备名）。
+ * 生成器据此拒绝打包，CI 冒烟解压已发布的包时也用它，保证“冒烟能过”即“用户能装”
+ */
+export function archivePathOk(path) {
+  if (!path || Buffer.byteLength(path, "utf8") > MAX_ARCHIVE_NAME_BYTES || path.startsWith("/"))
+    return false;
+  return path.split("/").every(
+    (part) =>
+      part !== "" &&
+      part !== "." &&
+      part !== ".." &&
+      // Rust 的 char::is_control：C0、DEL 与 C1 控制字符
+      ![...part].some((c) => {
+        const cp = c.codePointAt(0) ?? 0;
+        return cp < 0x20 || (cp >= 0x7f && cp <= 0x9f);
+      }) &&
+      !/[\\:<>"|?*]/.test(part) &&
+      !part.endsWith(".") &&
+      !part.endsWith(" ") &&
+      !isReservedWindowsName(part),
+  );
+}
+
+/**
+ * 只差大小写的路径（Windows 的目录不区分大小写，解压后会互相覆盖）：返回 [后出现的路径, 先出现的路径]。
+ * 文件与别的路径的上级目录只差大小写也算（如 `data` 与 `DATA/x.json`）；共用同一写法的目录照常。
+ * 纯函数，测试不依赖文件系统是否区分大小写
+ */
+export function caseCollisions(paths) {
+  /** 小写写法 → [原文写法, 首次出现在哪个路径] */
+  const seen = new Map();
+  const out = [];
+  for (const path of paths) {
+    const parts = path.split("/");
+    for (let i = 1; i <= parts.length; i++) {
+      const name = parts.slice(0, i).join("/");
+      const key = name.toLowerCase();
+      const other = seen.get(key);
+      if (!other) seen.set(key, [name, path]);
+      else if (other[0] !== name || (i === parts.length && other[1] !== path)) {
+        out.push([path, other[1]]);
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+/** 读取文件内容前的元数据检查（文件数、大小写冲突、路径安全、单文件与合计大小上限）：返回是否允许继续读文件内容 */
+function checkFileLimits(files, limits, fail) {
+  let ok = true;
+  if (files.length > limits.entries) {
+    fail(`文件超过 ${limits.entries} 个`);
+    ok = false;
+  }
+  for (const [path, other] of caseCollisions(files.map((f) => f.path)))
+    fail(`${path} 与 ${other} 只差大小写，Windows 上会互相覆盖`);
+  let total = 0;
+  for (const f of files) {
+    if (!archivePathOk(f.path))
+      fail(
+        `${f.path}：路径不能被安装器解压（超过 1024 字节、含 Windows 不允许的字符或设备名、以点或空格结尾）`,
+      );
+    if (f.size > limits.file) {
+      fail(`${f.path} 超过 ${limits.file / 1024 / 1024} MiB`);
+      ok = false;
+    }
+    total += f.size;
+  }
+  if (total > limits.total) {
+    fail(`文件合计超过 ${limits.total / 1024 / 1024} MiB`);
+    ok = false;
+  }
+  return ok;
+}
+
+/** 读出要打包的文件并扫描密钥、检查上限（在读取任何文件内容前先检查数量、路径与大小上限）：返回 [{ path, data }] */
+function packFiles(files, limits, fail, checked = false) {
+  if (!checked && !checkFileLimits(files, limits, fail)) return [];
+  const packed = [];
+  for (const f of files) {
+    const data = readFileSync(f.abs);
+    for (const hit of scanSecrets(data)) fail(`${f.path} 疑似包含${hit}，仓库里不得出现真实密钥`);
+    packed.push({ path: f.path, data });
+  }
+  return packed;
+}
+
+const SKILL_LIMITS = {
+  entries: MAX_ENTRIES,
+  file: MAX_FILE_BYTES,
+  total: MARKET_PACKAGE_LIMITS.skill,
+};
+const MCP_LIMITS = {
+  entries: MCP_MAX_ENTRIES,
+  file: MCP_MAX_FILE_BYTES,
+  total: MARKET_PACKAGE_LIMITS.mcp,
+};
+
+/** 读并校验一个技能条目，返回 { entry（索引条目，不含 versions）, version, packages, icon, readme } */
+function readSkill(root, name, errors) {
+  const dir = join(root, KIND_DIRS.skill, name);
+  const where = `skills/${name}`;
+  const local = [];
+  const fail = (m) => local.push(`${where}：${m}`);
+  const { meta, common } = readMeta(dir, SKILL_YAML_KEYS, fail);
+
+  // SKILL.md：按 Core 规则解析
+  let skillMd = "";
+  try {
+    skillMd = readFileSync(join(dir, "SKILL.md"), "utf8");
+  } catch {
+    fail("缺少 SKILL.md（技能目录的根上必须有 SKILL.md）");
+  }
+  if (skillMd) {
+    const check = checkSkill(skillMd, name);
+    for (const e of check.errors) fail(`SKILL.md Core 不会加载：${e}`);
+    for (const w of check.warnings) fail(`SKILL.md ${w}`);
+    if (check.name !== name) fail(`SKILL.md 的 name（${check.name}）应与目录名相同`);
+  }
+  if (!common.readme && skillMd) common.readme = Buffer.from(stripFrontmatter(skillMd), "utf8");
+
+  const fileErrors = [];
+  const files = listFiles(dir, "", fileErrors, []).filter(
+    (f) => f.path !== "market.yaml" && f.path !== "README.md" && f.path !== common.iconFile,
+  );
+  for (const e of fileErrors) fail(e);
+  const packed = packFiles(files, SKILL_LIMITS, fail);
   errors.push(...local);
   if (local.length) return null;
+  const { entry, version, icon } = entryOf("skill", name, common, meta.category);
+  return { entry, version, packages: [{ arch: null, files: packed }], icon, readme: common.readme };
+}
 
-  const entry = { name, kind: "skill", title };
-  if (description) entry.description = description;
-  if (icon) entry.icon = icon.name;
-  if (readme?.length) entry.readme = `readme-${name}.md`;
-  entry.metadata = { labels: [...new Set(labels)] };
-  if (meta.category !== undefined) entry.metadata.category = meta.category;
-  const v = { version };
-  if (engines) v.engines = engines;
-  if (changelog) v.changelog = changelog;
-  return { entry, version: v, files: packed, icon, readme };
+/** 校验 MCP 的环境变量声明，返回索引里的写法 */
+function mcpEnv(value, fail) {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    fail("market.yaml env 应为 { 变量名: 声明 } 对象");
+    return undefined;
+  }
+  const out = {};
+  for (const [name, spec] of Object.entries(value)) {
+    const p = `market.yaml env.${name}`;
+    if (!isValidEnvName(name)) {
+      fail(`${p}：变量名只能是字母或 _ 开头的字母、数字、_ 与 -（不能为 __proto__）`);
+      continue;
+    }
+    if (isReservedEnvName(name)) {
+      fail(`${p}：是保留的环境变量名（PRIMUS_ 开头、PATH、NODE_OPTIONS、PYTHONPATH 等）`);
+      continue;
+    }
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+      fail(`${p} 应为对象（label、description、required、secret、helpUrl）`);
+      continue;
+    }
+    for (const key of Object.keys(spec)) if (!MCP_ENV_KEYS.has(key)) fail(`${p} 有未知的键 ${key}`);
+    const errs = [];
+    const field = { required: spec.required === true };
+    if (spec.required !== undefined && typeof spec.required !== "boolean")
+      errs.push("required 应为 true 或 false");
+    if (spec.secret !== undefined && typeof spec.secret !== "boolean")
+      errs.push("secret 应为 true 或 false");
+    const label = localizedField(spec.label, "label", errs);
+    if (!label) errs.push("缺少 label（表单上显示的名字）");
+    else field.label = label;
+    const description = localizedField(spec.description, "description", errs);
+    if (description) field.description = description;
+    if (spec.secret === true) field.secret = true;
+    if (spec.helpUrl !== undefined) {
+      if (typeof spec.helpUrl !== "string" || !/^https:\/\/[^\s/]+[^\s]*$/.test(spec.helpUrl))
+        errs.push("helpUrl 应为 https 地址");
+      else field.helpUrl = spec.helpUrl;
+    }
+    for (const e of errs) fail(`${p} ${e}`);
+    if (!errs.length) out[name] = field;
+  }
+  return out;
+}
+
+/** 依赖清单：Node 看 package.json 的 dependencies 与 optionalDependencies（需要 package-lock.json），Python 看 requirements.txt（版本须用 == 锁定） */
+function mcpDeps(serverDir, runtime, fail) {
+  const has = (f) => {
+    try {
+      return lstatSync(join(serverDir, f)).isFile();
+    } catch {
+      return false;
+    }
+  };
+  if (runtime === "node") {
+    if (has("requirements.txt")) fail("Node 运行时的 MCP 不能有 requirements.txt");
+    if (!has("package.json")) return false;
+    let pkg;
+    try {
+      pkg = JSON.parse(readFileSync(join(serverDir, "package.json"), "utf8"));
+    } catch {
+      fail("server/package.json 不是有效的 JSON");
+      return false;
+    }
+    const deps = nodeDependencyNames(pkg);
+    if (deps.length && !has("package-lock.json"))
+      fail("server/package.json 有依赖时必须提交 package-lock.json（CI 用 npm ci 按锁定版本安装）");
+    return deps.length > 0;
+  }
+  if (has("package.json")) fail("Python 运行时的 MCP 不能有 package.json");
+  if (!has("requirements.txt")) return false;
+  const { lines, invalidLines } = parsePythonRequirements(
+    readFileSync(join(serverDir, "requirements.txt"), "utf8"),
+  );
+  for (const lineNo of invalidLines)
+    fail(`server/requirements.txt 第 ${lineNo} 行应写成 包名==版本（锁定精确版本）`);
+  return lines.length > 0;
+}
+
+const PYTHON_PIN_RE =
+  /^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9._,-]+\])?==[A-Za-z0-9.!+_-]+(\s*;.+)?$/;
+
+/** 解析并校验 requirements.txt：每条有效依赖必须用 == 锁定精确版本，错误只返回 1-based 行号避免把可能含凭证的原文写入日志 */
+export function parsePythonRequirements(text) {
+  const lines = [];
+  const invalidLines = [];
+  const raw = text.replace(/^\uFEFF/, "").split(/\r?\n/);
+  for (let i = 0; i < raw.length; i++) {
+    const line = raw[i].replace(/#.*$/, "").trim();
+    if (!line) continue;
+    lines.push(line);
+    if (!PYTHON_PIN_RE.test(line)) invalidLines.push(i + 1);
+  }
+  return { lines, invalidLines };
+}
+
+/** 递归列出目录下的文件（跳过 . 开头的项，`keepDot` 认可的除外），目录不存在时返回 null */
+function listDir(dir, fail, keepDot) {
+  try {
+    if (!lstatSync(dir).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  const errs = [];
+  const files = listFiles(dir, "", errs, [], keepDot);
+  for (const e of errs) fail(e);
+  return files;
+}
+
+/**
+ * 读并校验一个 MCP 条目的清单与源码（不读预装依赖目录，供 buildMarket 先判断能否复用已发布包）。
+ * 返回 { entry, version（含 mcp 模板与 sourceSha256）, arches, runtime, needsDeps, sourcePacked, icon, readme }
+ */
+function readMcp(root, name, errors) {
+  const dir = join(root, KIND_DIRS.mcp, name);
+  const where = `mcp/${name}`;
+  const local = [];
+  const fail = (m) => local.push(`${where}：${m}`);
+  const { meta, common } = readMeta(dir, MCP_YAML_KEYS, fail);
+
+  const runtime = meta.runtime;
+  if (runtime !== "node" && runtime !== "python") fail("market.yaml runtime 应为 node 或 python");
+  if (typeof meta.entry !== "string" || !isSafeRelativePath(meta.entry))
+    fail("market.yaml entry 应为 server/ 内的相对路径（/ 分隔），如 index.mjs");
+  if (meta.args !== undefined && (!Array.isArray(meta.args) || !meta.args.every(isSafeArg)))
+    fail("market.yaml args 应为字符串数组（每项不超过 1024 个字符，不含控制字符）");
+  const arches = manifestArches(meta);
+  if (
+    !Array.isArray(arches) ||
+    !arches.length ||
+    arches.some((a) => !MARKET_ARCHES.includes(a)) ||
+    new Set(arches).size !== arches.length
+  )
+    fail(`market.yaml arch 应为 ${MARKET_ARCHES.join("、")} 中不重复的若干项`);
+  if (meta.exposure !== undefined && !MCP_EXPOSURES.includes(meta.exposure))
+    fail(`market.yaml exposure 只能是 ${MCP_EXPOSURES.join("、")}`);
+  const env = mcpEnv(meta.env, fail);
+
+  // 源码：server/ 下提交到仓库的文件即安装包根目录
+  const serverDir = join(dir, "server");
+  const source = listDir(serverDir, fail);
+  if (!source) fail("缺少 server/ 目录（stdio 服务器的源码）");
+  // 条目根目录的链接（如指向外部文件的 README.md）同样拒绝；server/ 下的问题由上面的 listDir 报告
+  const rootErrors = [];
+  const rootFiles = listFiles(dir, "", rootErrors, []).filter((f) => !f.path.startsWith("server/"));
+  for (const e of rootErrors) if (!e.startsWith("server/")) fail(e);
+  for (const f of rootFiles) {
+    if (!["market.yaml", "README.md", common.iconFile].includes(f.path))
+      fail(`${f.path}：条目目录下只能放 market.yaml、README.md、图标与 server/`);
+  }
+  const runtimeOk = runtime === "node" || runtime === "python";
+  if (source && runtimeOk) {
+    for (const f of source) {
+      if (f.path.split("/", 1)[0].toLowerCase() === "install.json")
+        fail(`server/${f.path}：安装包根目录的 install.json 为安装记录保留`);
+      if (
+        f.path
+          .split("/")
+          .some((seg) => Object.values(DEP_DIRS).includes(seg) || seg === "__pycache__")
+      )
+        fail(`server/${f.path}：不要提交依赖或缓存目录，依赖由 CI 预装`);
+    }
+    if (typeof meta.entry === "string" && !source.some((f) => f.path === meta.entry))
+      fail(`server/ 里没有入口文件 ${meta.entry}`);
+  }
+  const needsDeps = source && runtimeOk ? mcpDeps(serverDir, runtime, fail) : false;
+  const sourcePacked = source ? packFiles(source, MCP_LIMITS, fail) : [];
+  const sourceSha256 = sha256(deterministicZip(sourcePacked));
+
+  errors.push(...local);
+  if (local.length) return null;
+  const { entry, version, icon } = entryOf("mcp", name, common, meta.category);
+  const mcp = { transport: "stdio", runtime, entry: meta.entry };
+  if (meta.args?.length) mcp.args = [...meta.args];
+  if (env && Object.keys(env).length) mcp.env = env;
+  if (meta.exposure !== undefined) mcp.exposure = meta.exposure;
+  version.mcp = mcp;
+  version.sourceSha256 = sourceSha256;
+  // arches：清单声明的全部架构（只打一个架构的冒烟也按它判断能否沿用已发布的包）
+  return {
+    entry,
+    version,
+    arches,
+    runtime,
+    needsDeps,
+    sourcePacked,
+    icon,
+    readme: common.readme,
+  };
+}
+
+/** 是否是 npm 生成的 `node_modules/.bin`（含嵌套依赖的 `.../node_modules/.bin`）；依赖包自身的数据目录 `.bin` 不在此列 */
+function isNpmBinPath(path) {
+  const segs = path.split("/");
+  return segs.some((seg, i) => seg === ".bin" && i > 0 && segs[i - 1] === "node_modules");
+}
+
+/** 需要发布新包时才读取并校验 MCP 各架构的预装依赖，在读取文件内容前按 256 MiB 拒绝超限输入 */
+function loadMcpPackages(item, name, prebuilt, onlyArch, errors) {
+  const where = `mcp/${name}`;
+  const local = [];
+  const fail = (m) => local.push(`${where}：${m}`);
+  const packages = [];
+  for (const arch of item.arches) {
+    if (onlyArch && arch !== onlyArch) continue;
+    if (!item.needsDeps) {
+      packages.push({ arch, files: item.sourcePacked });
+      continue;
+    }
+    if (!prebuilt) {
+      fail(
+        `有依赖，需要 --prebuilt 提供 ${arch} 上预装好依赖的副本（scripts/market-mcp.mjs prepare）`,
+      );
+      continue;
+    }
+    const depDir = DEP_DIRS[item.runtime];
+    // 依赖目录里 `.` 开头的数据要保留；仅排除 npm 生成的 node_modules/.bin（命令行入口，Unix 上是链接），
+    // 保留 Python 轮子和 Node 依赖包自身的 .bin 数据目录
+    const built = listDir(
+      join(prebuilt, arch, name),
+      fail,
+      (p) => p.startsWith(`${depDir}/`) && !(item.runtime === "node" && isNpmBinPath(p)),
+    );
+    if (!built) {
+      fail(`预装目录里没有 ${arch}/${name}`);
+      continue;
+    }
+    const sourcePaths = new Set(item.sourcePacked.map((f) => f.path));
+    for (const f of built) {
+      if (!sourcePaths.has(f.path) && !f.path.startsWith(`${depDir}/`))
+        fail(`预装的 ${arch}/${name}/${f.path} 不是源码，也不在 ${depDir}/ 下`);
+    }
+    // 在读取任何预装文件内容（包括与源码逐字节比较）之前先按元数据校验单文件与合计大小上限
+    if (!checkFileLimits(built, MCP_LIMITS, fail)) continue;
+    const byPath = new Map(built.map((f) => [f.path, f]));
+    for (const f of item.sourcePacked) {
+      const b = byPath.get(f.path);
+      if (!b || b.size !== f.data.length || !readFileSync(b.abs).equals(f.data))
+        fail(`预装的 ${arch}/${name}/${f.path} 与仓库里的源码不一致`);
+    }
+    packages.push({ arch, files: packFiles(built, MCP_LIMITS, fail, true) });
+  }
+  errors.push(...local);
+  return local.length ? null : packages;
+}
+
+/** MCP 模板里决定安装与启动行为的部分（规范化成字符串比较）；展示用的文案不算 */
+export function mcpContract(mcp) {
+  if (!mcp) return "";
+  const env = Object.keys(mcp.env ?? {})
+    .sort()
+    .map((k) => [k, mcp.env[k]?.required === true, mcp.env[k]?.secret === true]);
+  return JSON.stringify([
+    mcp.transport,
+    mcp.runtime ?? null,
+    mcp.entry ?? null,
+    mcp.args ?? [],
+    mcp.exposure ?? null,
+    env,
+  ]);
 }
 
 /** 列出一类目录下的条目名；根下只允许 README.md 与 .gitkeep */
@@ -342,10 +783,11 @@ function listEntries(root, kind, errors) {
 }
 
 /**
- * 生成市场：返回 { index, files: [{ name, data }]（写进输出目录的附件）, keep（发布后 Release 应有的全部附件名） }。
+ * 生成市场（`onlyArch` 只给 scripts/market-mcp.mjs 的冒烟用：MCP 只处理这一个架构，不支持它的条目跳过；
+ * `smoked` 为冒烟记录 `{ <arch>: { <安装包文件名>: <SHA-256> } }`，给出时新 MCP 包必须与之一致）：返回 { index, files: [{ name, data }]（写进输出目录的附件）, keep（发布后 Release 应有的全部附件名） }。
  * 校验不通过时抛出 MarketError（列出全部问题）。
  */
-export function buildMarket({ root, previous, commit, generatedAt }) {
+export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onlyArch, smoked }) {
   const errors = [];
   const seen = new Map();
   const names = {};
@@ -360,12 +802,8 @@ export function buildMarket({ root, previous, commit, generatedAt }) {
       else seen.set(key, `${KIND_DIRS[kind]}/${name}`);
     }
   }
-  for (const kind of ["mcp", "plugin"]) {
-    for (const name of names[kind])
-      errors.push(
-        `${KIND_DIRS[kind]}/${name}：当前版本（M1）只支持技能，${kind === "mcp" ? "MCP" : "插件"}条目的打包流水线尚未加入`,
-      );
-  }
+  for (const name of names.plugin)
+    errors.push(`plugins/${name}：当前版本（M2）只支持技能与 MCP，插件条目的打包流水线尚未加入`);
 
   let prev = null;
   if (previous !== undefined && previous !== null) {
@@ -377,62 +815,135 @@ export function buildMarket({ root, previous, commit, generatedAt }) {
 
   const files = [];
   const entries = [];
-  for (const name of names.skill) {
-    const skill = readSkill(root, name, errors);
-    if (!skill) continue;
-    const zip = deterministicZip(skill.files);
-    const pkg = {
-      file: `skill-${name}-${skill.version.version}.zip`,
-      size: zip.length,
-      sha256: sha256(zip),
-    };
-    if (zip.length > MARKET_PACKAGE_LIMITS.skill) {
-      errors.push(`skills/${name}：安装包超过 ${MARKET_PACKAGE_LIMITS.skill / 1024 / 1024} MiB`);
-      continue;
-    }
+  /** 生成器当前处理的源清单版本（条目名 → 版本号），用 Map 保留包括 __proto__ 在内的所有合法条目名 */
+  const currentVersions = new Map();
+  const items = [
+    ...names.skill.map((name) => ["skill", name]),
+    ...names.mcp.map((name) => ["mcp", name]),
+  ];
+  for (const [kind, name] of items) {
+    const where = `${KIND_DIRS[kind]}/${name}`;
+    const item = kind === "skill" ? readSkill(root, name, errors) : readMcp(root, name, errors);
+    if (!item) continue;
+    // 只看一个架构（冒烟）：不支持该架构的 MCP 跳过
+    if (kind === "mcp" && onlyArch && !item.arches.includes(onlyArch)) continue;
+    const ver = item.version.version;
     const old = prevByName.get(name.toLowerCase());
     const versions = [];
     let publishTimestamp = generatedAt;
+    let reuse = null;
+    let same = null;
     if (old) {
-      if (old.kind !== "skill" || old.name !== name) {
+      if (old.kind !== kind || old.name !== name) {
         errors.push(
-          `skills/${name}：已发布的同名条目是 ${old.kind}/${old.name}，不能改变类别或名字的大小写`,
+          `${where}：已发布的同名条目是 ${old.kind}/${old.name}，不能改变类别或名字的大小写`,
         );
         continue;
       }
-      const same = old.versions.find((v) => v.version === skill.version.version);
+      same = old.versions.find((v) => v.version === ver) ?? null;
+      // MCP 的安装契约（运行时、入口、参数、暴露方式、环境变量名与必填 / 密码属性）变了必须升版本：
+      // 已安装同一版本的用户不会更新，新模板也不能配旧安装包。只改展示文案（label、description、helpUrl）可以复用
+      if (same && kind === "mcp" && mcpContract(same.mcp) !== mcpContract(item.version.mcp)) {
+        errors.push(
+          `${where}：版本 ${ver} 已发布，但 MCP 的启动模板变了（运行时、入口、参数、暴露方式或环境变量声明）；请在 market.yaml 里升版本号`,
+        );
+        continue;
+      }
       if (same) {
-        if (
-          same.package.sha256 !== pkg.sha256 ||
-          same.package.size !== pkg.size ||
-          same.package.file !== pkg.file
-        ) {
-          errors.push(
-            `skills/${name}：版本 ${skill.version.version} 已发布，但内容变了；已发布的版本号不能复用，请在 market.yaml 里升版本号`,
-          );
-          continue;
-        }
         publishTimestamp = same.publishTimestamp;
+        // 先于读取预装文件与生成 ZIP 判断能否复用：MCP 源码与架构集合都没变时直接沿用已发布的安装包
+        const sameArches =
+          kind === "mcp" &&
+          JSON.stringify(Object.keys(same.packages ?? {}).sort()) ===
+            JSON.stringify([...item.arches].sort());
+        if (
+          kind === "mcp" &&
+          same.sourceSha256 &&
+          same.sourceSha256 === item.version.sourceSha256 &&
+          sameArches
+        )
+          reuse = same;
       } else {
         const highest = old.versions.reduce(
           (a, v) => (compareSemVer(v.version, a) > 0 ? v.version : a),
           old.versions[0].version,
         );
-        if (compareSemVer(skill.version.version, highest) < 0) {
+        if (compareSemVer(ver, highest) < 0) {
+          errors.push(`${where}：版本 ${ver} 低于已发布的 ${highest}，版本只增不减`);
+          continue;
+        }
+      }
+      versions.push(...old.versions.filter((v) => v.version !== ver));
+    }
+    if (reuse) {
+      // 给出冒烟记录时，沿用的已发布包也必须正是 mcp 作业冒烟过的那个（两个作业之间 Release 上的索引变了也不放过）
+      const unsmokedReuse = smoked
+        ? Object.entries(reuse.packages ?? {}).find(
+            ([arch, p]) => smoked[arch]?.[p.file] !== p.sha256,
+          )
+        : undefined;
+      if (unsmokedReuse) {
+        errors.push(
+          `${where}：沿用的已发布安装包 ${unsmokedReuse[1].file} 没有经过本次冒烟，或与冒烟时的字节不同，不发布`,
+        );
+        continue;
+      }
+      versions.push({ ...item.version, packages: reuse.packages, publishTimestamp });
+    } else {
+      const packages =
+        kind === "mcp" ? loadMcpPackages(item, name, prebuilt, onlyArch, errors) : item.packages;
+      if (!packages) continue;
+      // 安装包：技能一个（skill-<名>-<版本>.zip），MCP 每个架构一个（mcp-<名>-<版本>-<arch>.zip）
+      const built = packages.map(({ arch, files: packed }) => {
+        const zip = deterministicZip(packed);
+        const file = arch ? `${kind}-${name}-${ver}-${arch}.zip` : `${kind}-${name}-${ver}.zip`;
+        return { arch, zip, pkg: { file, size: zip.length, sha256: sha256(zip) } };
+      });
+      const fresh = { ...item.version };
+      if (kind === "mcp") fresh.packages = Object.fromEntries(built.map((b) => [b.arch, b.pkg]));
+      else fresh.package = built[0].pkg;
+      if (same) {
+        const a = versionPackages(same);
+        const b = versionPackages(fresh);
+        const identical =
+          a.length === b.length &&
+          a.every(
+            (p, i) => p.sha256 === b[i].sha256 && p.size === b[i].size && p.file === b[i].file,
+          );
+        if (!identical) {
           errors.push(
-            `skills/${name}：版本 ${skill.version.version} 低于已发布的 ${highest}，版本只增不减`,
+            `${where}：版本 ${ver} 已发布，但内容变了；已发布的版本号不能复用，请在 market.yaml 里升版本号`,
           );
           continue;
         }
       }
-      versions.push(...old.versions.filter((v) => v.version !== skill.version.version));
+      // 兜底检查 ZIP 头开销使总包超限的边界情况（原始文件大小总和已在 packFiles 读取内容前检查）
+      const tooBig = built.find((b) => b.zip.length > MARKET_PACKAGE_LIMITS[kind]);
+      if (tooBig) {
+        errors.push(
+          `${where}：安装包 ${tooBig.pkg.file} 超过 ${MARKET_PACKAGE_LIMITS[kind] / 1024 / 1024} MiB`,
+        );
+        continue;
+      }
+      // 给出冒烟记录（publish 作业）时：要发布的新 MCP 包必须正是 mcp 作业冒烟过的字节
+      const unsmoked =
+        kind === "mcp" && smoked
+          ? built.find((b) => smoked[b.arch]?.[b.pkg.file] !== b.pkg.sha256)
+          : undefined;
+      if (unsmoked) {
+        errors.push(
+          `${where}：安装包 ${unsmoked.pkg.file} 没有经过冒烟，或与冒烟时的字节不同（SHA-256 不符），不发布`,
+        );
+        continue;
+      }
+      versions.push({ ...fresh, publishTimestamp });
+      for (const b of built) files.push({ name: b.pkg.file, data: b.zip });
     }
-    versions.push({ ...skill.version, publishTimestamp, package: pkg });
+    currentVersions.set(name, ver);
     versions.sort((a, b) => compareSemVer(b.version, a.version));
-    entries.push({ ...skill.entry, versions });
-    files.push({ name: pkg.file, data: zip });
-    if (skill.icon) files.push(skill.icon);
-    if (skill.readme?.length) files.push({ name: skill.entry.readme, data: skill.readme });
+    entries.push({ ...item.entry, versions });
+    if (item.icon) files.push(item.icon);
+    if (item.readme?.length) files.push({ name: item.entry.readme, data: item.readme });
   }
   if (errors.length) throw new MarketError(errors);
 
@@ -454,8 +965,22 @@ export function buildMarket({ root, previous, commit, generatedAt }) {
     ]);
   files.push({ name: "index.json", data: indexData });
   const keep = new Set(files.map((f) => f.name));
-  for (const e of entries) for (const v of e.versions) keep.add(v.package.file);
-  return { index, files, keep: [...keep].sort() };
+  for (const e of entries)
+    for (const v of e.versions) for (const p of versionPackages(v)) keep.add(p.file);
+  return { index, files, keep: [...keep].sort(), currentVersions };
+}
+
+/** 冒烟记录的文件名（scripts/market-mcp.mjs smoke 写在 `<预装目录>/<arch>/` 下，随预装工件交给 publish 作业） */
+export const smokedFile = (arch) => `smoked-${arch}.json`;
+
+/** 读出各架构的冒烟记录：`{ <arch>: { <安装包文件名>: <SHA-256> } }`；某个架构没有记录时为空 */
+export function readSmoked(dir) {
+  const out = {};
+  for (const arch of MARKET_ARCHES) {
+    const file = join(dir, arch, smokedFile(arch));
+    out[arch] = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+  }
+  return out;
 }
 
 /** 清空输出目录并写出附件 */
@@ -474,6 +999,8 @@ export function parseArgs(argv) {
     "--commit": "commit",
     "--generated-at": "generatedAt",
     "--keep-list": "keepList",
+    "--prebuilt": "prebuilt",
+    "--smoked": "smoked",
   };
   for (let i = 0; i < argv.length; i++) {
     const key = known[argv[i]];
@@ -501,6 +1028,8 @@ function main() {
     previous,
     commit: opts.commit,
     generatedAt: opts.generatedAt ?? Math.floor(Date.now() / 1000),
+    prebuilt: opts.prebuilt ? resolve(opts.prebuilt) : undefined,
+    smoked: opts.smoked ? readSmoked(resolve(opts.smoked)) : undefined,
   });
   writeMarket(out, result);
   if (opts.keepList) writeFileSync(opts.keepList, `${result.keep.join("\n")}\n`);

@@ -183,6 +183,11 @@ export function createTauriPlatform(): Platform {
     marketInstall: (kind, name, version) => call("marketInstall", { kind, name, version }),
     marketUninstall: (kind, name) => call("marketUninstall", { kind, name }),
     marketInstalledList: () => call("marketInstalledList"),
+    marketEnvGet: (name) => call("marketEnvGet", { name }),
+    marketEnvSet: (name, values) => call("marketEnvSet", { name, values }),
+    marketEnvCheck: (name, values) => call("marketEnvCheck", { name, values }),
+    marketConfigMark: (name, installId, pending) =>
+      call("marketConfigMark", { name, installId, pending }),
     storageUsage: () => call("storageUsage"),
     storageClean: (category) => call("storageClean", { category }),
     diagnosticsExport: (options) => call("diagnosticsExport", { options }),

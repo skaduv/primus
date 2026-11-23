@@ -42,10 +42,19 @@ export interface MarketPackage {
   sha256: string;
 }
 
-/** MCP 模板里需要用户填写的一个环境变量 / 请求头：只声明名字、标签与获取指引，不带值 */
+/** MCP 安装包的目标架构（Windows x64 / ARM64，ADR 0024 第 6 节第 2 步） */
+export const MARKET_ARCHES = ["x64", "arm64"] as const;
+export type MarketArch = (typeof MARKET_ARCHES)[number];
+
+/**
+ * MCP 模板里需要用户填写的一个环境变量 / 请求头：只声明名字、标签、说明、是否必填、是否密钥与获取指引，不带值。
+ * `secret` 为真时界面用密码输入框（值仍明文保存在本机，ADR 0024 第 7.2 节）
+ */
 export interface MarketMcpField {
   required: boolean;
   label?: LocalizedText;
+  description?: LocalizedText;
+  secret?: boolean;
   helpUrl?: string;
 }
 
@@ -53,8 +62,10 @@ export interface MarketMcpTemplate {
   transport: "stdio" | "http";
   /** stdio：运行时 */
   runtime?: "node" | "python";
-  /** stdio：入口文件（相对安装目录） */
+  /** stdio：入口文件（相对安装目录，`/` 分隔） */
   entry?: string;
+  /** stdio：入口文件之后的固定参数 */
+  args?: string[];
   /** http：服务器地址 */
   url?: string;
   auth?: "oauth" | "apiKey" | "none";
@@ -70,7 +81,15 @@ export interface MarketVersion {
   /** 兼容范围：`primus` 为 App 版本范围；缺省为兼容任何版本 */
   engines?: { primus?: string };
   changelog?: LocalizedText;
-  package: MarketPackage;
+  /** 与架构无关的安装包（技能、插件必有；MCP 与 `packages` 二选一） */
+  package?: MarketPackage;
+  /** MCP：按架构区分的安装包（`mcp-<名>-<版本>-<arch>.zip`），至少一个架构 */
+  packages?: Partial<Record<MarketArch, MarketPackage>>;
+  /**
+   * MCP：源码（`mcp/<名>/server/` 中提交到仓库的文件）的 SHA-256。依赖在 CI 上安装，同样的源码两次安装的字节
+   * 未必完全相同；生成器据此判断“同名同版本内容是否变了”，没变就沿用已发布的安装包
+   */
+  sourceSha256?: string;
   mcp?: MarketMcpTemplate;
 }
 
@@ -111,7 +130,12 @@ export const MARKET_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
 export const MARKET_ASSET_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const KEY_RE = /^[A-Za-z0-9_-]{1,64}$/;
-const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,127}$/;
+export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,127}$/;
+
+/** 环境变量 / 请求头名是否合法：拒绝 `__proto__`，避免普通对象赋值静默丢弃声明 */
+export function isValidEnvName(name: string): boolean {
+  return name !== "__proto__" && ENV_NAME_RE.test(name);
+}
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?$/;
 
@@ -345,8 +369,15 @@ function fields(
   const out: Record<string, MarketMcpField> = {};
   for (const [name, spec] of Object.entries(v)) {
     const p = `${path}.${name}`;
-    if (!ENV_NAME_RE.test(name)) {
+    if (!isValidEnvName(name)) {
       issues.add(p, "名字无效");
+      continue;
+    }
+    if (path.endsWith(".env") && isReservedEnvName(name)) {
+      issues.add(
+        p,
+        "是保留的环境变量名（PRIMUS_ 开头、PATH、NODE_OPTIONS、PYTHONPATH、PYTHONHOME 等）",
+      );
       continue;
     }
     if (!isObj(spec)) {
@@ -361,9 +392,16 @@ function fields(
       issues.add(`${p}.required`, "应为布尔值");
       continue;
     }
+    if (spec.secret !== undefined && typeof spec.secret !== "boolean") {
+      issues.add(`${p}.secret`, "应为布尔值");
+      continue;
+    }
     const field: MarketMcpField = { required: spec.required === true };
     const label = optionalText(spec.label, `${p}.label`, issues);
     if (label) field.label = label;
+    const description = optionalText(spec.description, `${p}.description`, issues);
+    if (description) field.description = description;
+    if (spec.secret === true) field.secret = true;
     if (spec.helpUrl !== undefined) {
       const url = httpsUrl(spec.helpUrl, `${p}.helpUrl`, issues);
       if (url) field.helpUrl = url;
@@ -392,6 +430,11 @@ function mcpTemplate(v: unknown, path: string, issues: Issues): MarketMcpTemplat
     if (typeof v.entry !== "string" || !isSafeRelativePath(v.entry))
       issues.add(`${path}.entry`, "应为安装目录内的相对路径");
     else out.entry = v.entry;
+    if (v.args !== undefined) {
+      if (!Array.isArray(v.args) || !v.args.every(isSafeArg))
+        issues.add(`${path}.args`, "应为字符串数组（每项不超过 1024 个字符，不含控制字符）");
+      else out.args = [...(v.args as string[])];
+    }
   } else {
     const url = httpsUrl(v.url, `${path}.url`, issues);
     if (url) out.url = url;
@@ -413,6 +456,13 @@ function mcpTemplate(v: unknown, path: string, issues: Issues): MarketMcpTemplat
   return issues.list.length === before ? out : undefined;
 }
 
+/** 固定参数：字符串，不超过 1024 个字符，不含控制字符 */
+export function isSafeArg(a: unknown): a is string {
+  return (
+    typeof a === "string" && a.length <= 1024 && ![...a].some((c) => (c.codePointAt(0) ?? 0) < 0x20)
+  );
+}
+
 /** 安装目录内的相对路径：`/` 分隔，不以 `/` 开头，没有空段、`.`、`..`、反斜杠与冒号 */
 export function isSafeRelativePath(p: string): boolean {
   if (!p || p.length > 260 || p.startsWith("/")) return false;
@@ -426,6 +476,29 @@ export function isSafeRelativePath(p: string): boolean {
         !/[\\:*?"<>|]/.test(s) &&
         ![...s].some((c) => (c.codePointAt(0) ?? 0) < 0x20),
     );
+}
+
+function packageRef(
+  v: unknown,
+  path: string,
+  kind: MarketKind,
+  issues: Issues,
+): MarketPackage | undefined {
+  if (!isObj(v)) {
+    issues.add(path, "应为安装包对象");
+    return undefined;
+  }
+  const before = issues.list.length;
+  const { file, size, sha256 } = v;
+  const limit = MARKET_PACKAGE_LIMITS[kind];
+  if (typeof file !== "string" || !isSafeAssetName(file) || !file.endsWith(".zip"))
+    issues.add(`${path}.file`, "应为 .zip 附件名");
+  if (!isInt(size) || size <= 0 || size > limit)
+    issues.add(`${path}.size`, `应为 1 到 ${limit} 之间的整数`);
+  if (typeof sha256 !== "string" || !SHA256_RE.test(sha256))
+    issues.add(`${path}.sha256`, "应为 64 位小写十六进制");
+  if (issues.list.length !== before) return undefined;
+  return { file: file as string, size: size as number, sha256: sha256 as string };
 }
 
 function version(
@@ -453,30 +526,43 @@ function version(
     } else engines = {};
   }
   const changelog = optionalText(v.changelog, `${path}.changelog`, issues);
+  if (
+    v.sourceSha256 !== undefined &&
+    (typeof v.sourceSha256 !== "string" || !SHA256_RE.test(v.sourceSha256))
+  )
+    issues.add(`${path}.sourceSha256`, "应为 64 位小写十六进制");
   let pkg: MarketPackage | undefined;
-  if (!isObj(v.package)) issues.add(`${path}.package`, "缺少安装包");
-  else {
-    const { file, size, sha256 } = v.package;
-    const limit = MARKET_PACKAGE_LIMITS[kind];
-    if (typeof file !== "string" || !isSafeAssetName(file) || !file.endsWith(".zip"))
-      issues.add(`${path}.package.file`, "应为 .zip 附件名");
-    if (!isInt(size) || size <= 0 || size > limit)
-      issues.add(`${path}.package.size`, `应为 1 到 ${limit} 之间的整数`);
-    if (typeof sha256 !== "string" || !SHA256_RE.test(sha256))
-      issues.add(`${path}.package.sha256`, "应为 64 位小写十六进制");
-    pkg = { file: file as string, size: size as number, sha256: sha256 as string };
-  }
+  let packages: MarketVersion["packages"];
+  if (v.packages !== undefined) {
+    if (kind !== "mcp") issues.add(`${path}.packages`, "只有 MCP 条目按架构出包");
+    else if (v.package !== undefined)
+      issues.add(`${path}.packages`, "package 与 packages 只能有一个");
+    else if (!isObj(v.packages)) issues.add(`${path}.packages`, "应为 { 架构: 安装包 } 对象");
+    else {
+      packages = {};
+      for (const [arch, item] of Object.entries(v.packages)) {
+        if (!(MARKET_ARCHES as readonly string[]).includes(arch)) continue; // 未知架构忽略（向前兼容）
+        const parsed = packageRef(item, `${path}.packages.${arch}`, kind, issues);
+        if (parsed) packages[arch as MarketArch] = parsed;
+      }
+      if (!Object.keys(packages).length && issues.list.length === before)
+        issues.add(`${path}.packages`, `至少要有一个架构（${MARKET_ARCHES.join("、")}）的安装包`);
+    }
+  } else if (v.package === undefined) issues.add(`${path}.package`, "缺少安装包");
+  else pkg = packageRef(v.package, `${path}.package`, kind, issues);
   let mcp: MarketMcpTemplate | undefined;
   if (v.mcp !== undefined) {
     if (kind === "skill") issues.add(`${path}.mcp`, "技能不能声明 mcp");
     else mcp = mcpTemplate(v.mcp, `${path}.mcp`, issues);
   } else if (kind === "mcp") issues.add(`${path}.mcp`, "MCP 条目缺少服务器模板");
-  if (issues.list.length !== before || !pkg) return undefined;
+  if (issues.list.length !== before || (!pkg && !packages)) return undefined;
   const out: MarketVersion = {
     version: v.version as string,
     publishTimestamp: v.publishTimestamp as number,
-    package: pkg,
   };
+  if (pkg) out.package = pkg;
+  if (packages) out.packages = packages;
+  if (typeof v.sourceSha256 === "string") out.sourceSha256 = v.sourceSha256;
   if (engines) out.engines = engines;
   if (changelog) out.changelog = changelog;
   if (mcp) out.mcp = mcp;
@@ -620,4 +706,100 @@ export function parseMarketIndex(
   };
   if (typeof value.commit === "string") index.commit = value.commit;
   return { ok: true, index, warnings: warnings.list };
+}
+
+// ---------- MCP：安装包与 mcp.json 条目 ----------
+
+/** 版本的全部安装包（技能 / 插件一个，MCP 每个架构一个） */
+export function versionPackages(v: MarketVersion): MarketPackage[] {
+  const out: MarketPackage[] = [];
+  if (v.package) out.push(v.package);
+  for (const arch of MARKET_ARCHES) {
+    const p = v.packages?.[arch];
+    if (p) out.push(p);
+  }
+  return out;
+}
+
+/** 当前架构要下载的安装包：有 `package` 用它，否则用 `packages[arch]`；没有时为 null（该架构不可安装） */
+export function packageForArch(v: MarketVersion, arch: MarketArch | null): MarketPackage | null {
+  if (v.package) return v.package;
+  if (!arch) return null;
+  return v.packages?.[arch] ?? null;
+}
+
+/**
+ * 市场 MCP 不能声明的环境变量名：`PRIMUS_` 前缀归乾元自己（`PRIMUS_PYTHON_PACKAGES` 由安装时合成），
+ * 以及会改变运行时行为的 PATH / NODE_OPTIONS / PYTHON*（不区分大小写，Windows 环境变量名不分大小写）
+ */
+export function isReservedEnvName(name: string): boolean {
+  const n = name.toUpperCase();
+  return (
+    n.startsWith("PRIMUS_") ||
+    [
+      "PATH",
+      "PATHEXT",
+      "NODE_OPTIONS",
+      "NODE_PATH",
+      "PYTHONPATH",
+      "PYTHONHOME",
+      "SYSTEMROOT",
+      "COMSPEC",
+    ].includes(n)
+  );
+}
+
+/** 必填却没有填写（空白也算没填）的环境变量名，按模板中的顺序 */
+export function missingRequiredEnv(
+  template: MarketMcpTemplate,
+  values: Record<string, string>,
+): string[] {
+  return Object.entries(template.env ?? {})
+    .filter(
+      ([name, field]) => field.required && !(Object.hasOwn(values, name) && values[name]?.trim()),
+    )
+    .map(([name]) => name);
+}
+
+/** 安装目录内的相对路径（`/` 分隔）接到安装目录后面，分隔符跟随安装目录（Windows 为 `\`） */
+export function joinInstallPath(dir: string, relative: string): string {
+  const sep = dir.includes("\\") ? "\\" : "/";
+  const base = dir.endsWith(sep) ? dir.slice(0, -1) : dir;
+  return [base, ...relative.split("/")].join(sep);
+}
+
+/**
+ * 由市场 MCP 的模板合成写进用户级 `mcp.json` 的 stdio 服务器条目（ADR 0024 第 7.3 节）。前端安装、修复与
+ * `scripts/market-mcp.mjs` 的冒烟共用，保证 CI 实测的就是用户机器上的写法：
+ * - `command`：薄壳给出的内置运行时绝对路径（`node.exe` / `python.exe`）；
+ * - `args`：入口文件的绝对路径 + 模板的固定参数；`cwd`：安装目录；
+ * - `env`：模板声明过、且填写了非空值的变量（未声明的键丢弃，值原样不修剪）；Python 另设
+ *   `PRIMUS_PYTHON_PACKAGES=<安装目录>\site-packages`，内置 Python 的 sitecustomize 据此把随包依赖加入 sys.path
+ *   （ADR 0010），字节码缓存落在安装目录的 `pycache`；
+ * - `exposure`：模板给出时写入。
+ * 模板不是 stdio、缺运行时或入口时抛出错误。
+ */
+export function marketMcpServerEntry(
+  template: MarketMcpTemplate,
+  dir: string,
+  command: string,
+  values: Record<string, string>,
+): Record<string, unknown> {
+  if (template.transport !== "stdio" || !template.runtime || !template.entry)
+    throw new Error("只能为带运行时与入口的 stdio MCP 合成条目");
+  const env: Record<string, string> = {};
+  for (const name of Object.keys(template.env ?? {})) {
+    const value = Object.hasOwn(values, name) ? values[name] : undefined;
+    if (typeof value === "string" && value.trim()) env[name] = value;
+  }
+  if (template.runtime === "python")
+    env.PRIMUS_PYTHON_PACKAGES = joinInstallPath(dir, "site-packages");
+  const entry: Record<string, unknown> = {
+    command,
+    args: [joinInstallPath(dir, template.entry), ...(template.args ?? [])],
+    cwd: dir,
+  };
+  if (Object.keys(env).length) entry.env = env;
+  if (template.exposure) entry.exposure = template.exposure;
+  return entry;
 }

@@ -33,6 +33,8 @@ pub(crate) struct AppInfo {
     core_version: String,
     data_dir: String,
     platform: &'static str,
+    /// 处理器架构（`x64` / `arm64`）：能力市场按它选择 MCP 安装包（ADR 0024）
+    arch: &'static str,
 }
 
 /// 应用版本、Core 版本、数据目录与平台信息（附录 B `app_info`）。
@@ -46,6 +48,7 @@ pub(crate) fn app_info(paths: State<'_, DataPaths>, supervisor: State<'_, Superv
         core_version,
         data_dir: paths.root().to_string_lossy().into_owned(),
         platform: std::env::consts::OS,
+        arch: crate::market::current_arch(),
     }
 }
 
@@ -1472,8 +1475,9 @@ pub(crate) async fn market_asset(
     Ok(crate::market::fetch_asset(&dirs, &path).await?)
 }
 
-/// 从市场安装条目的指定版本（M1 只支持技能）：按缓存的索引下载安装包，核对大小与 SHA-256，解压到
-/// `<用户根>/skills/<name>`，并确保该目录在 Core 设置 `skills` 中（新会话生效）。不一致时以 code `integrity` 拒绝。
+/// 从市场安装条目的指定版本（技能与 MCP）：按缓存的索引下载安装包（MCP 取本机架构的包），核对大小与 SHA-256，
+/// 解压到 `<用户根>/<类>/<name>`。技能另确保该目录在 Core 设置 `skills` 中（新会话生效）；MCP 的 `mcp.json`
+/// 条目由前端用返回的 `command`（内置运行时）与 `dir` 合成后写入。不一致时以 code `integrity` 拒绝。
 #[tauri::command]
 pub(crate) async fn market_install(
     paths: State<'_, DataPaths>,
@@ -1484,19 +1488,27 @@ pub(crate) async fn market_install(
 ) -> Result<crate::market::InstalledEntry, CapabilityError> {
     crate::market::check_kind(&kind, &name)?;
     let dirs = crate::market::MarketDirs::new(&paths);
-    let pkg =
-        crate::market::find_package(&crate::market::cached_index(&dirs)?, &kind, &name, &version)?;
-    let data = crate::market::download(&pkg).await?;
-    model_config.ensure_skills_dir(&dirs.skills)?;
+    let located = crate::market::find_package(
+        &crate::market::cached_index(&dirs)?,
+        &kind,
+        &name,
+        &version,
+        crate::market::current_arch(),
+    )?;
+    let data = crate::market::download(&located.pkg).await?;
+    if kind == "skill" {
+        model_config.ensure_skills_dir(&dirs.skills)?;
+    }
     tauri::async_runtime::spawn_blocking(move || {
-        crate::market::install_skill(&dirs, &name, &version, &pkg, &data)
+        crate::market::install(&dirs, &kind, &name, &version, &located, &data)
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(Into::into)
 }
 
-/// 卸载市场安装的条目（只删带匹配 `install.json` 的目录）。
+/// 卸载市场安装的条目（只删带匹配 `install.json` 的目录）；MCP 同时删掉 `env.json` 里它的值
+/// （它在 `mcp.json` 里的条目由前端先删）。
 #[tauri::command(async)]
 pub(crate) fn market_uninstall(
     paths: State<'_, DataPaths>,
@@ -1507,12 +1519,62 @@ pub(crate) fn market_uninstall(
     Ok(crate::market::uninstall(&dirs, &kind, &name)?)
 }
 
-/// 市场安装的条目（`<用户根>/skills` 下带 `install.json` 的目录）。
+/// 市场安装的条目（`<用户根>/skills`、`<用户根>/mcp` 下带 `install.json` 的目录，以及 `mcp.json` 里目录已丢失的 MCP）。
 #[tauri::command(async)]
 pub(crate) fn market_installed_list(
     paths: State<'_, DataPaths>,
 ) -> Vec<crate::market::InstalledEntry> {
     crate::market::installed(&crate::market::MarketDirs::new(&paths))
+}
+
+/// 读取市场 MCP 保存的环境变量（`<用户根>/app/market/env.json`，明文）。
+#[tauri::command(async)]
+pub(crate) fn market_env_get(
+    paths: State<'_, DataPaths>,
+    name: String,
+) -> Result<std::collections::BTreeMap<String, String>, CapabilityError> {
+    let dirs = crate::market::MarketDirs::new(&paths);
+    Ok(crate::market::env_get(&dirs, &name)?)
+}
+
+/// 整体替换市场 MCP 保存的环境变量；`values` 为空时删除记录。值明文保存（ADR 0024 第 7.2 节）。
+#[tauri::command(async)]
+pub(crate) fn market_env_set(
+    paths: State<'_, DataPaths>,
+    name: String,
+    values: std::collections::BTreeMap<String, String>,
+) -> Result<(), CapabilityError> {
+    let dirs = crate::market::MarketDirs::new(&paths);
+    Ok(crate::market::env_set(&dirs, &name, &values)?)
+}
+
+/// 只校验一组环境变量现在能否存进 `env.json`（名字、个数、单个值与整个文件的上限），不写入；换文件之前调用。
+#[tauri::command(async)]
+pub(crate) fn market_env_check(
+    paths: State<'_, DataPaths>,
+    name: String,
+    values: std::collections::BTreeMap<String, String>,
+) -> Result<(), CapabilityError> {
+    let dirs = crate::market::MarketDirs::new(&paths);
+    Ok(crate::market::env_check(&dirs, &name, &values)?)
+}
+
+/// 前端写好（`pending = false`）或开始改写（`true`）市场 MCP 的 `mcp.json` 条目时更新安装记录的 `configPending`
+/// （ADR 0024 第 14 节）；`install_id` 须是当前安装的编号（排队期间被重装就拒绝）。
+#[tauri::command(async)]
+pub(crate) fn market_config_mark(
+    paths: State<'_, DataPaths>,
+    name: String,
+    install_id: String,
+    pending: bool,
+) -> Result<crate::market::InstalledEntry, CapabilityError> {
+    let dirs = crate::market::MarketDirs::new(&paths);
+    Ok(crate::market::config_mark(
+        &dirs,
+        &name,
+        &install_id,
+        pending,
+    )?)
 }
 
 /// 读取用户级 `mcp.json`（原文与版本），并附带只读的 `~/.agents/mcp.json`（ADR 0022）。

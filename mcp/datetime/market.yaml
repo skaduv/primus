@@ -1,0 +1,15 @@
+# 市场元数据与服务器模板（规范见 mcp/README.md）
+title: 日期时间
+description: 查询任意时区的当前时间、把时刻换算到指定时区、计算两个日期相差的天数。
+category: life
+version: 1.0.0
+engines:
+  primus: ">=0.1.7"
+changelog: 首次上架。
+runtime: node
+entry: index.mjs
+env:
+  DATETIME_DEFAULT_TZ:
+    label: 默认时区
+    description: 不指定时区时使用的 IANA 时区名，如 Asia/Shanghai；留空则使用系统时区。
+    required: false

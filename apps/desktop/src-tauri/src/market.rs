@@ -8,16 +8,16 @@
 //!   `entries[].name / kind / versions[].version / package` 几个字段定位安装包。
 //! - 校验只有一项（ADR 0024 第 7.1 节）：下载的字节数与 SHA-256 必须与索引一致，否则不安装。解压沿用
 //!   [`crate::skill_archive`] 的安全规则（拒绝绝对路径、`..`、设备名、链接，校验 CRC 与上限）。
-//! - 放置：先解到 `<用户根>/tmp/market-stage/<编号>/root`，写入 `install.json`，再整体改名到 `<用户根>/skills/<名>`
+//! - 放置：先解到 `<用户根>/tmp/market-stage/<编号>/root`，写入 `install.json`，再整体改名到 `<用户根>/<类>/<名>`
 //!   （同一卷，原子）；已有的旧版本先改名为 `.` 开头（Core 不加载）的临时名，新版本就位后删除，失败时改回。
 //!   目标已存在却不是市场安装的（没有匹配的 `install.json`）时拒绝，不覆盖用户自己的文件。
-//! - M1 只支持技能（`kind = skill`）；MCP 与插件在 M2 / M3 加入。
+//! - 安装、卸载与已安装列表在 `market/install.rs`（技能与 MCP）；MCP 的 `env.json` 与启动对账在 `market/mcp.rs`。
+//!   插件在 M3 加入。
 
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -112,24 +112,93 @@ fn now_secs() -> u64 {
         .unwrap_or_default()
 }
 
-/// 市场用到的目录（都在 `users/<SID>/` 之下，同一卷）。
+/// 暂存目录（`<用户根>/tmp/market-stage`）。
+const STAGE_DIR: &str = "market-stage";
+/// 替换或卸载时正式目录先改成的临时名：`.<名>.old-<操作编号>`（`.` 开头，Core 不加载、列表不显示）。
+/// 是恢复还是删除只看 `<缓存>/ops/` 里的操作记录（ADR 0024 第 14 节状态机）；没有记录的就是待删的残留。
+const OLD_MARK: &str = ".old-";
+/// 进行中的替换 / 卸载记录所在目录（`<缓存>/ops/<类>-<名>.json`）。
+const OPS_DIR: &str = "ops";
+
+/// 单测注入的故障：在命名的步骤上返回错误（`FAIL`），或模拟进程在这一步之前崩溃（`CRASH`，panic 后由测试接住）。
+#[cfg(test)]
+pub(super) mod fault {
+    use std::cell::{Cell, RefCell};
+    /// 专用模拟崩溃载荷，供测试只捕获指定故障点的恐慌，不吞掉其他意外恐慌。
+    pub(crate) struct CrashPoint(pub(crate) &'static str);
+    thread_local! {
+        pub(crate) static FAIL: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+        pub(crate) static CRASH: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+    pub(crate) fn step(point: &str) -> std::io::Result<()> {
+        if let Some(expected) = CRASH.with(Cell::get)
+            && expected == point
+        {
+            CRASH.with(|c| c.set(None));
+            std::panic::panic_any(CrashPoint(expected));
+        }
+        if FAIL.with(|f| f.borrow().contains(&point)) {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        Ok(())
+    }
+}
+
+/// 状态机里一个可能失败或中断的步骤（单测按名字注入故障；正式构建什么也不做）。
+fn step(point: &str) -> io::Result<()> {
+    #[cfg(test)]
+    fault::step(point)?;
+    let _ = point;
+    Ok(())
+}
+
+/// 市场用到的目录与内置运行时（目录都在 `users/<SID>/` 之下，同一卷）。
 #[derive(Debug, Clone)]
 pub(crate) struct MarketDirs {
-    /// `app/market`：缓存
+    /// `app/market`：缓存与 `env.json`
     pub(crate) cache: PathBuf,
     /// `<用户根>/skills`：已安装的技能
     pub(crate) skills: PathBuf,
+    /// `<用户根>/mcp`：已安装的 MCP
+    pub(crate) mcp: PathBuf,
+    /// Core 用户目录（用户级 `mcp.json` 所在）
+    pub(crate) core: PathBuf,
     /// `tmp`：暂存
     pub(crate) tmp: PathBuf,
+    /// 内置 `node.exe`（开发模式下非 Windows 为 PATH 中的 `node`）
+    pub(crate) node: PathBuf,
+    /// 内置 `python.exe`
+    pub(crate) python: PathBuf,
 }
 
 impl MarketDirs {
     pub(crate) fn new(paths: &crate::paths::DataPaths) -> Self {
+        // MCP 用安装目录里的内置运行时（ADR 0024 第 7.3 节），不用电脑上装的 Node（与 Core 的选择不同）
+        let layout = crate::supervisor::CoreLayout::resolve(
+            cfg!(debug_assertions),
+            &crate::paths::exe_dir().unwrap_or_default(),
+            &crate::paths::repo_root(),
+        );
         Self {
             cache: paths.market_cache_dir(),
             skills: paths.market_skills_dir(),
+            mcp: paths.market_mcp_dir(),
+            core: paths.core_dir(),
             tmp: paths.tmp_dir(),
+            python: layout.python_exe(),
+            node: layout.node,
         }
+    }
+
+    /// 运行时的绝对路径（写进 `mcp.json` 的 `command`）；运行时不存在时为 None。裸命令名（开发模式）原样返回。
+    pub(crate) fn runtime_command(&self, runtime: &str) -> Option<String> {
+        let exe = match runtime {
+            "node" => &self.node,
+            "python" => &self.python,
+            _ => return None,
+        };
+        let bare = exe.parent().is_none_or(|p| p.as_os_str().is_empty());
+        (bare || exe.is_file()).then(|| exe.to_string_lossy().into_owned())
     }
 }
 
@@ -300,6 +369,77 @@ fn write_atomic(file: &Path, data: &[u8]) -> io::Result<()> {
     result
 }
 
+/// 创建目录并落盘承载其目录项的父目录，避免首次创建 `ops` 目录后同步父目录失败、重试时跳过同步。
+fn create_dir_all_durable(dir: &Path) -> io::Result<()> {
+    let mut created = Vec::new();
+    let mut cur = dir;
+    while !cur.exists() {
+        created.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => break,
+        }
+    }
+    fs::create_dir_all(dir)?;
+    let mut synced_direct_parent = false;
+    for p in created.into_iter().rev() {
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            sync_dir(parent)?;
+            if p == dir {
+                synced_direct_parent = true;
+            }
+        }
+    }
+    // 即使目录已存在（如上次建目录成功但同步父目录失败），仍同步承载其目录项的父目录
+    if !synced_direct_parent
+        && let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+/// 先落盘再改名的写入：操作记录与安装记录用它，断电后要么是旧内容、要么是完整的新内容。
+fn write_durable(file: &Path, data: &[u8]) -> io::Result<()> {
+    let dir = file.parent().ok_or_else(|| io::Error::other("路径无效"))?;
+    create_dir_all_durable(dir)?;
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut f = fs::File::create(&tmp)?;
+        io::Write::write_all(&mut f, data)?;
+        f.sync_all()?;
+        fs::rename(&tmp, file)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return result;
+    }
+    // 改名本身（目录项）也落盘：Unix 上 fsync 目录并向上传播失败；Windows 上 NTFS 的元数据日志按顺序提交，
+    // 之后的目录改名不会先于这次改名生效，这里再尽力刷一次目录句柄（打不开或刷不了时不影响结果）
+    sync_dir(dir)
+}
+
+#[cfg(unix)]
+pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir).and_then(|d| d.sync_all())
+}
+
+#[cfg(windows)]
+pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_FLAG_BACKUP_SEMANTICS：打开目录句柄所必需
+    let _ = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(0x0200_0000)
+        .open(dir)
+        .and_then(|d| d.sync_all());
+    Ok(())
+}
+
 fn write_cache(file: &Path, data: &[u8], meta: &CacheMeta) -> io::Result<()> {
     write_atomic(file, data)?;
     write_atomic(
@@ -427,257 +567,16 @@ pub(crate) async fn fetch_asset(dirs: &MarketDirs, name: &str) -> Result<String,
     })
 }
 
-// ---------- 安装 ----------
+// ---------- 安装（market/install.rs）与 MCP（market/mcp.rs） ----------
 
-/// 安装时要用的安装包信息（从缓存的索引里读出）。
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub(crate) struct PackageRef {
-    pub(crate) file: String,
-    pub(crate) size: u64,
-    pub(crate) sha256: String,
-}
+mod install;
+mod mcp;
 
-#[derive(Deserialize)]
-struct IndexLite {
-    entries: Vec<EntryLite>,
-}
-#[derive(Deserialize)]
-struct EntryLite {
-    name: String,
-    kind: String,
-    versions: Vec<VersionLite>,
-}
-#[derive(Deserialize)]
-struct VersionLite {
-    version: String,
-    package: PackageRef,
-}
-
-/// 在索引原文中找到条目某个版本的安装包。
-pub(crate) fn find_package(
-    index: &[u8],
-    kind: &str,
-    name: &str,
-    version: &str,
-) -> Result<PackageRef, MarketError> {
-    let index: IndexLite =
-        serde_json::from_slice(index).map_err(|e| invalid(format!("缓存的索引无法读取：{e}")))?;
-    let pkg = index
-        .entries
-        .into_iter()
-        .filter(|e| e.kind == kind && e.name == name)
-        .flat_map(|e| e.versions)
-        .find(|v| v.version == version)
-        .map(|v| v.package)
-        .ok_or_else(|| invalid(format!("索引中没有 {name} {version}，请刷新市场后重试")))?;
-    let hex = pkg.sha256.len() == 64
-        && pkg
-            .sha256
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    if !valid_asset_name(&pkg.file) || !pkg.file.ends_with(".zip") || !hex {
-        return Err(invalid("索引中的安装包信息无效"));
-    }
-    if pkg.size == 0 || pkg.size > skill_archive::MAX_ARCHIVE_BYTES {
-        return Err(invalid("安装包大小超出限制"));
-    }
-    Ok(pkg)
-}
-
-/// 读取缓存的索引原文（安装总按用户正在浏览的那份索引定位）。
-pub(crate) fn cached_index(dirs: &MarketDirs) -> Result<Vec<u8>, MarketError> {
-    fs::read(dirs.cache.join(MARKET_INDEX_FILE))
-        .map_err(|_| invalid("还没有市场索引，请先打开市场页刷新"))
-}
-
-/// 下载安装包：字节数超过索引声明的大小即停。
-pub(crate) async fn download(pkg: &PackageRef) -> Result<Vec<u8>, MarketError> {
-    let url = asset_url(&pkg.file)?;
-    match get(&client(PACKAGE_TIMEOUT)?, &url, pkg.size, None).await? {
-        Fetched::Body { data, .. } => Ok(data),
-        Fetched::NotModified => Err(MarketError::Integrity),
-    }
-}
-
-/// 唯一的完整性检查：大小与 SHA-256 都与索引一致。
-pub(crate) fn verify(data: &[u8], pkg: &PackageRef) -> Result<(), MarketError> {
-    if data.len() as u64 != pkg.size || crate::updater::sha256_hex(data) != pkg.sha256 {
-        return Err(MarketError::Integrity);
-    }
-    Ok(())
-}
-
-/// 已安装条目目录里的安装记录。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct InstallRecord {
-    pub(crate) kind: String,
-    pub(crate) name: String,
-    pub(crate) version: String,
-    pub(crate) sha256: String,
-    pub(crate) installed_at: u64,
-    pub(crate) source: String,
-}
-
-/// 已安装列表中的一项（`market_installed_list`）。
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct InstalledEntry {
-    #[serde(flatten)]
-    pub(crate) record: InstallRecord,
-    pub(crate) dir: String,
-    /// 目录里缺了技能文件（被手动改动过）
-    pub(crate) broken: bool,
-}
-
-fn read_record(dir: &Path) -> Option<InstallRecord> {
-    serde_json::from_slice(&fs::read(dir.join(INSTALL_FILE)).ok()?).ok()
-}
-
-pub(crate) fn check_kind(kind: &str, name: &str) -> Result<(), MarketError> {
-    if kind != "skill" {
-        return Err(MarketError::Unsupported(
-            "当前版本只能从市场安装技能，MCP 与插件将在后续版本提供".into(),
-        ));
-    }
-    if !valid_name(name) {
-        return Err(invalid(format!("条目名无效：{name}")));
-    }
-    Ok(())
-}
-
-fn stage_dir(tmp: &Path) -> io::Result<PathBuf> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    let dir = tmp.join("market-stage").join(format!(
-        "{}-{nanos:x}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
-}
-
-/// 校验并安装技能包到 `<用户根>/skills/<name>`，返回安装后的条目。
-pub(crate) fn install_skill(
-    dirs: &MarketDirs,
-    name: &str,
-    version: &str,
-    pkg: &PackageRef,
-    data: &[u8],
-) -> Result<InstalledEntry, MarketError> {
-    check_kind("skill", name)?;
-    if semver::Version::parse(version).is_err() {
-        return Err(invalid(format!("版本号无效：{version}")));
-    }
-    verify(data, pkg)?;
-    let stage = stage_dir(&dirs.tmp)?;
-    let result = place(dirs, &stage, name, version, pkg, data);
-    let _ = fs::remove_dir_all(&stage);
-    result
-}
-
-fn place(
-    dirs: &MarketDirs,
-    stage: &Path,
-    name: &str,
-    version: &str,
-    pkg: &PackageRef,
-    data: &[u8],
-) -> Result<InstalledEntry, MarketError> {
-    let root = stage.join("root");
-    fs::create_dir(&root)?;
-    skill_archive::extract_zip(data, &root)?;
-    if !root.join("SKILL.md").is_file() {
-        return Err(invalid("安装包的根目录里没有 SKILL.md"));
-    }
-    let record = InstallRecord {
-        kind: "skill".into(),
-        name: name.into(),
-        version: version.into(),
-        sha256: pkg.sha256.clone(),
-        installed_at: now_secs(),
-        source: "official".into(),
-    };
-    let json = serde_json::to_vec_pretty(&record).map_err(io::Error::other)?;
-    let _ = fs::remove_file(root.join(INSTALL_FILE));
-    fs::write(root.join(INSTALL_FILE), json)?;
-    fs::create_dir_all(&dirs.skills)?;
-    let target = dirs.skills.join(name);
-    let exists = fs::symlink_metadata(&target).is_ok();
-    let owned = !crate::skills::is_link(&target)
-        && read_record(&target).is_some_and(|r| r.kind == "skill" && r.name == name);
-    if exists && !owned {
-        return Err(MarketError::Exists(name.into()));
-    }
-    let stage_id = stage.file_name().unwrap_or_default().to_string_lossy();
-    let old = dirs.skills.join(format!(".{name}.replaced-{stage_id}"));
-    if exists {
-        fs::rename(&target, &old)?;
-    }
-    if let Err(e) = fs::rename(&root, &target) {
-        if exists && let Err(re) = fs::rename(&old, &target) {
-            return Err(invalid(format!(
-                "安装失败（{e}），原来的版本也没能恢复，已保留在 {}（{re}）",
-                old.display()
-            )));
-        }
-        return Err(e.into());
-    }
-    if exists && let Err(e) = fs::remove_dir_all(&old) {
-        eprintln!("[market] 删除旧版本失败（{}）：{e}", old.display());
-    }
-    Ok(InstalledEntry {
-        dir: target.to_string_lossy().into_owned(),
-        record,
-        broken: false,
-    })
-}
-
-/// 卸载：只删市场安装的目录（有匹配的 `install.json`，且不是链接）。
-pub(crate) fn uninstall(dirs: &MarketDirs, kind: &str, name: &str) -> Result<(), MarketError> {
-    check_kind(kind, name)?;
-    let target = dirs.skills.join(name);
-    if fs::symlink_metadata(&target).is_err() {
-        return Err(invalid(format!("{name} 没有安装")));
-    }
-    let owned = !crate::skills::is_link(&target)
-        && read_record(&target).is_some_and(|r| r.kind == kind && r.name == name);
-    if !owned {
-        return Err(invalid(format!(
-            "{name} 不是从市场安装的，请在技能页签中管理"
-        )));
-    }
-    fs::remove_dir_all(&target)?;
-    Ok(())
-}
-
-/// 已安装的市场条目（M1：`<用户根>/skills` 下带 `install.json` 的目录），按名字排序。
-pub(crate) fn installed(dirs: &MarketDirs) -> Vec<InstalledEntry> {
-    let Ok(read) = fs::read_dir(&dirs.skills) else {
-        return Vec::new();
-    };
-    let mut out: Vec<InstalledEntry> = read
-        .flatten()
-        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-        .map(|e| e.path())
-        .filter(|p| p.is_dir() && !crate::skills::is_link(p))
-        .filter_map(|dir| {
-            let record = read_record(&dir)?;
-            let dir_name = dir.file_name()?.to_string_lossy().into_owned();
-            (record.name == dir_name && record.kind == "skill").then(|| InstalledEntry {
-                broken: !dir.join("SKILL.md").is_file(),
-                dir: dir.to_string_lossy().into_owned(),
-                record,
-            })
-        })
-        .collect();
-    out.sort_by(|a, b| a.record.name.cmp(&b.record.name));
-    out
-}
+pub(crate) use install::{
+    InstalledEntry, cached_index, check_kind, config_mark, current_arch, download, find_package,
+    install, installed, uninstall,
+};
+pub(crate) use mcp::{Reconciled, env_check, env_get, env_set, reconcile};
 
 #[cfg(test)]
 mod tests;
