@@ -12,10 +12,12 @@ import {
   missingServers,
   reconcileCommands,
   removeMarketServer,
+  saveMarketEnv,
   staleServers,
   testMarketMcp,
   uninstallMarketMcp,
   updateMcpJson,
+  withMarketLock,
 } from "./mcp-install";
 
 const DIR = "C:\\Primus\\data\\users\\S-1\\mcp\\amap";
@@ -195,6 +197,9 @@ describe("安装根目录变了（App 换了安装位置）", () => {
       isMarketServer({ args: ["D:\\Apps\\data\\users\\S-2\\mcp\\amap\\index.mjs"] }, owner),
     ).toBe(false);
     expect(isMarketServer({ args: [`${OLD}\\other.mjs`] }, owner)).toBe(false);
+    // `..` 跳出安装目录的路径不算（当前目录与旧目录都一样）
+    expect(isMarketServer({ args: [`${DIR}\\..\\other\\index.mjs`] }, owner)).toBe(false);
+    expect(isMarketServer({ args: [`${OLD}\\..\\amap\\index.mjs`] }, owner)).toBe(false);
     expect(
       isMarketServer({ args: [`${OLD}\\src\\main.py`] }, { dir: DIR, entry: "src/main.py" }),
     ).toBe(true);
@@ -271,6 +276,7 @@ function fakePlatform(initial: string | null, opts: { conflictOnce?: boolean } =
       env.delete("amap");
     }),
     marketInstalledList: vi.fn(async () => [...installed]),
+    marketEnvGet: vi.fn(async (name: string) => ({ ...(env.get(name) ?? {}) })),
     marketEnvSet: vi.fn(async (name: string, values: Record<string, string>) => {
       if (Object.keys(values).length) env.set(name, values);
       else env.delete(name);
@@ -402,6 +408,53 @@ describe("市场 MCP 的安装与卸载流程", () => {
       ),
     ).rejects.toThrow("内置运行时");
     expect(fake.platform.marketInstall).not.toHaveBeenCalled();
+  });
+
+  it("保存值或更新时写 mcp.json 失败：env.json 放回原来的值", async () => {
+    const own = applyMarketServer(null, inst(), template, { AMAP_KEY: "old" });
+    const fake = fakePlatform(own);
+    fake.env.set("amap", { AMAP_KEY: "old" });
+    fake.platform.mcpConfigWrite.mockRejectedValue(new Error("磁盘已满"));
+    await expect(
+      saveMarketEnv(fake.platform as unknown as Platform, inst(), version, { AMAP_KEY: "new" }),
+    ).rejects.toThrow("磁盘已满");
+    expect(fake.env.get("amap")).toEqual({ AMAP_KEY: "old" });
+    await expect(
+      installMarketMcp(
+        fake.platform as unknown as Platform,
+        entry,
+        version,
+        { AMAP_KEY: "new" },
+        inst(),
+      ),
+    ).rejects.toThrow("磁盘已满");
+    expect(fake.env.get("amap")).toEqual({ AMAP_KEY: "old" });
+  });
+
+  it("同名条目的操作排队执行，前一个失败不影响后一个", async () => {
+    const order: string[] = [];
+    let release: () => void = () => {};
+    const first = withMarketLock("Amap", async () => {
+      order.push("a-start");
+      await new Promise<void>((r) => {
+        release = r;
+      });
+      order.push("a-end");
+      throw new Error("a 失败");
+    });
+    const second = withMarketLock("amap", async () => {
+      order.push("b");
+      return 2;
+    });
+    const other = withMarketLock("other", async () => {
+      order.push("other");
+    });
+    await other;
+    expect(order).toEqual(["a-start", "other"]);
+    release();
+    await expect(first).rejects.toThrow("a 失败");
+    expect(await second).toBe(2);
+    expect(order).toEqual(["a-start", "other", "a-end", "b"]);
   });
 
   it("启动参数与已安装版本的模板不一致的条目标为已损坏", () => {

@@ -34,9 +34,10 @@ mcp/
   所以需要 Key 的服务器在没有真实 Key 时也要能启动并列出工具（调用工具时再提示缺 Key）。源码没变、发布时沿用的
   已发布安装包同样下载、核对 SHA-256 后重新冒烟（依赖或内置运行时变了时旧包也必须还能启动）。`arch` 不含当前架构的
   条目在该架构上不预装、不冒烟。
-- 本地检查：`pnpm build:market`（无依赖的条目直接打包）；有依赖的条目在 Windows 上先
-  `node scripts/market-mcp.mjs prepare --arch x64 --runtime dist/runtime --out market-prebuilt`，再
-  `node scripts/build-market.mjs --prebuilt market-prebuilt`。
+- 本地检查：`pnpm build:market`（无依赖的条目直接打包）；有依赖的条目需要它声明的每个架构的预装副本：分别在
+  x64 与 ARM64 的 Windows 上执行 `node scripts/market-mcp.mjs prepare --arch <x64|arm64> --runtime dist/runtime
+  --out market-prebuilt`（原生的可选依赖按运行器架构安装，不能在 x64 上代装 ARM64），把两份 `market-prebuilt/<arch>/`
+  放到同一目录后再 `node scripts/build-market.mjs --prebuilt market-prebuilt`。CI 的 `market.yml` 就是这样做的。
 
 ## 上架、更新与下架
 

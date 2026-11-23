@@ -157,6 +157,8 @@ describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {
 
     fireEvent.click(dialog.getByRole("button", { name: t.uninstall }));
     expect(await screen.findByText(/已卸载“高德天气”：mcp\.json 条目/)).toBeTruthy();
+    // 详情关闭：表单里刚删除的值不会被再次安装写回
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect((await mcpJson(platform))["amap-weather"]).toBeUndefined();
     expect(await platform.marketEnvGet("amap-weather")).toEqual({});
     expect(await platform.marketInstalledList()).toEqual([]);

@@ -75,6 +75,8 @@ export function launchDir(entry: unknown, owner: MarketOwner): string | null {
   if (!isRecord(entry) || !Array.isArray(entry.args) || typeof entry.args[0] !== "string")
     return null;
   const first = entry.args[0];
+  // `.` / `..` 段会让路径跳出安装目录（如 `<目录>\..\other\x.mjs`）：不作为市场条目的依据
+  if (first.split(/[\\/]/).some((p) => p === "." || p === "..")) return null;
   if (pathKey(first).startsWith(`${pathKey(owner.dir)}/`)) return owner.dir;
   const rel = segments(owner.entry ?? "");
   const current = segments(owner.dir);
@@ -323,10 +325,26 @@ export function templateOf(version: MarketVersion): MarketMcpTemplate {
   return tpl;
 }
 
+/** 同名市场 MCP 的安装、更新、保存值与卸载在本窗口内排队执行（市场页与 MCP 页签共用），整个流程（含回滚）不交错 */
+const queues = new Map<string, Promise<unknown>>();
+
+export async function withMarketLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
+  const key = name.toLowerCase();
+  const run = (queues.get(key) ?? Promise.resolve()).catch(() => {}).then(fn);
+  const tail = run.catch(() => {});
+  queues.set(key, tail);
+  try {
+    return await run;
+  } finally {
+    if (queues.get(key) === tail) queues.delete(key);
+  }
+}
+
 type InstallPlatform = Pick<
   Platform,
   | "marketInstall"
   | "marketUninstall"
+  | "marketEnvGet"
   | "marketEnvSet"
   | "mcpConfigRead"
   | "mcpConfigWrite"
@@ -338,6 +356,18 @@ type InstallPlatform = Pick<
  * `previous` 为已安装的记录（更新 / 修复）；没有时是全新安装，写 mcp.json 失败会卸载回滚。
  */
 export async function installMarketMcp(
+  platform: InstallPlatform,
+  entry: MarketEntry,
+  version: MarketVersion,
+  values: Record<string, string>,
+  previous: MarketInstalled | null,
+): Promise<{ installed: MarketInstalled; test: McpTestResult | null }> {
+  return withMarketLock(entry.name, () =>
+    installLocked(platform, entry, version, values, previous),
+  );
+}
+
+async function installLocked(
   platform: InstallPlatform,
   entry: MarketEntry,
   version: MarketVersion,
@@ -359,6 +389,8 @@ export async function installMarketMcp(
     previous,
   );
   if (conflict) throw new Error(conflict);
+  // 更新：记下原来保存的值，写 mcp.json 失败时放回，免得 env.json 与 mcp.json 里的值一新一旧
+  const old = update ? await platform.marketEnvGet(entry.name) : null;
   const installed = await platform.marketInstall("mcp", entry.name, version.version);
   const saved = envValues(template, values);
   try {
@@ -368,6 +400,8 @@ export async function installMarketMcp(
     if (!update) {
       // 全新安装：回滚，不留下没接上 mcp.json 的目录与 env.json 里的值
       await platform.marketUninstall("mcp", entry.name).catch(() => {});
+    } else if (old) {
+      await platform.marketEnvSet(entry.name, old).catch(() => {});
     }
     throw e;
   }
@@ -385,6 +419,16 @@ export async function installMarketMcp(
  * 薄壳卸载失败（如文件被占用、目录改名失败）而安装仍在时，放回删掉的条目，不让一次失败的卸载停用这个 MCP
  */
 export async function uninstallMarketMcp(
+  platform: Pick<
+    Platform,
+    "marketUninstall" | "marketInstalledList" | "mcpConfigRead" | "mcpConfigWrite"
+  >,
+  inst: MarketInstalled,
+): Promise<void> {
+  return withMarketLock(inst.name, () => uninstallLocked(platform, inst));
+}
+
+async function uninstallLocked(
   platform: Pick<
     Platform,
     "marketUninstall" | "marketInstalledList" | "mcpConfigRead" | "mcpConfigWrite"
@@ -415,9 +459,12 @@ export async function uninstallMarketMcp(
   }
 }
 
-/** 只改填写的值：保存到 env.json 并改写 mcp.json 条目的 env（不重新下载） */
+/**
+ * 只改填写的值：保存到 env.json 并改写 mcp.json 条目的 env（不重新下载）。写 mcp.json 失败时把 env.json 放回原来的值，
+ * 两处不会一新一旧
+ */
 export async function saveMarketEnv(
-  platform: Pick<Platform, "marketEnvSet" | "mcpConfigRead" | "mcpConfigWrite">,
+  platform: Pick<Platform, "marketEnvGet" | "marketEnvSet" | "mcpConfigRead" | "mcpConfigWrite">,
   inst: MarketInstalled,
   version: MarketVersion,
   values: Record<string, string>,
@@ -426,8 +473,16 @@ export async function saveMarketEnv(
   const missing = missingRequiredEnv(template, values);
   if (missing.length) throw new Error(fill(t.missingEnv, { names: missing.join("、") }));
   const saved = envValues(template, values);
-  await platform.marketEnvSet(inst.name, saved);
-  await updateMcpJson(platform, (text) => applyMarketServer(text, inst, template, saved));
+  await withMarketLock(inst.name, async () => {
+    const old = await platform.marketEnvGet(inst.name);
+    await platform.marketEnvSet(inst.name, saved);
+    try {
+      await updateMcpJson(platform, (text) => applyMarketServer(text, inst, template, saved));
+    } catch (e) {
+      await platform.marketEnvSet(inst.name, old).catch(() => {});
+      throw e;
+    }
+  });
 }
 
 /** `listServers` 的结果里每个服务器对应的市场安装记录（按名字与安装目录匹配） */

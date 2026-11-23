@@ -213,14 +213,15 @@ function localizedField(value, path, errors) {
 }
 
 /** 递归列出条目目录下的文件（`/` 分隔的相对路径）；拒绝链接，跳过 `.` 开头的项 */
-function listFiles(dir, rel, errors, out) {
+function listFiles(dir, rel, errors, out, keepDot = () => false) {
   for (const name of readdirSync(dir).sort()) {
-    if (name.startsWith(".")) continue;
-    const abs = join(dir, name);
     const path = rel ? `${rel}/${name}` : name;
+    // `.` 开头的项不打包；预装的依赖目录里的除外（依赖自带的 .data 等运行时会读）
+    if (name.startsWith(".") && !keepDot(path)) continue;
+    const abs = join(dir, name);
     const st = lstatSync(abs);
     if (st.isSymbolicLink()) errors.push(`${path} 是链接，市场条目不能包含链接`);
-    else if (st.isDirectory()) listFiles(abs, path, errors, out);
+    else if (st.isDirectory()) listFiles(abs, path, errors, out, keepDot);
     else if (st.isFile()) out.push({ path, abs, size: st.size });
     else errors.push(`${path} 不是普通文件`);
   }
@@ -378,8 +379,13 @@ export function archivePathOk(path) {
 function packFiles(files, limits, fail) {
   if (files.length > limits.entries) fail(`文件超过 ${limits.entries} 个`);
   const packed = [];
+  const seen = new Map();
   let total = 0;
   for (const f of files) {
+    // Windows 的目录不区分大小写：只差大小写的两个路径解压后会互相覆盖
+    const key = f.path.toLowerCase();
+    if (seen.has(key)) fail(`${f.path} 与 ${seen.get(key)} 只差大小写，Windows 上会互相覆盖`);
+    else seen.set(key, f.path);
     if (!archivePathOk(f.path))
       fail(
         `${f.path}：路径不能被安装器解压（超过 1024 字节、含 Windows 不允许的字符或设备名、以点或空格结尾）`,
@@ -525,15 +531,15 @@ function mcpDeps(serverDir, runtime, fail) {
   return lines.length > 0;
 }
 
-/** 递归列出目录下的文件（跳过 . 开头的项），目录不存在时返回 null */
-function listDir(dir, fail) {
+/** 递归列出目录下的文件（跳过 . 开头的项，`keepDot` 认可的除外），目录不存在时返回 null */
+function listDir(dir, fail, keepDot) {
   try {
     if (!lstatSync(dir).isDirectory()) return null;
   } catch {
     return null;
   }
   const errs = [];
-  const files = listFiles(dir, "", errs, []);
+  const files = listFiles(dir, "", errs, [], keepDot);
   for (const e of errs) fail(e);
   return files;
 }
@@ -610,7 +616,13 @@ function readMcp(root, name, errors, prebuilt, onlyArch) {
         );
         continue;
       }
-      const built = listDir(join(prebuilt, arch, name), fail);
+      const depDir = DEP_DIRS[runtime];
+      // 依赖目录里 `.` 开头的数据要保留；npm 的 .bin（命令行入口，Unix 上是链接）运行时用不到，不打包
+      const built = listDir(
+        join(prebuilt, arch, name),
+        fail,
+        (p) => p.startsWith(`${depDir}/`) && !p.split("/").includes(".bin"),
+      );
       if (!built) {
         fail(`预装目录里没有 ${arch}/${name}`);
         continue;
@@ -622,7 +634,6 @@ function readMcp(root, name, errors, prebuilt, onlyArch) {
           fail(`预装的 ${arch}/${name}/${f.path} 与仓库里的源码不一致`);
       }
       const sourcePaths = new Set(sourcePacked.map((f) => f.path));
-      const depDir = DEP_DIRS[runtime];
       for (const f of built) {
         if (!sourcePaths.has(f.path) && !f.path.startsWith(`${depDir}/`))
           fail(`预装的 ${arch}/${name}/${f.path} 不是源码，也不在 ${depDir}/ 下`);
@@ -733,13 +744,6 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
       const file = arch ? `${kind}-${name}-${ver}-${arch}.zip` : `${kind}-${name}-${ver}.zip`;
       return { arch, zip, pkg: { file, size: zip.length, sha256: sha256(zip) } };
     });
-    const tooBig = built.find((b) => b.zip.length > MARKET_PACKAGE_LIMITS[kind]);
-    if (tooBig) {
-      errors.push(
-        `${where}：安装包 ${tooBig.pkg.file} 超过 ${MARKET_PACKAGE_LIMITS[kind] / 1024 / 1024} MiB`,
-      );
-      continue;
-    }
     const fresh = { ...item.version };
     if (kind === "mcp") fresh.packages = Object.fromEntries(built.map((b) => [b.arch, b.pkg]));
     else fresh.package = built[0].pkg;
@@ -806,6 +810,14 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
     }
     if (reuse) versions.push({ ...fresh, packages: reuse.packages, publishTimestamp });
     else {
+      // 只有要输出新安装包时才检查它的大小：沿用已发布的包时，本次重装出来的包不发布
+      const tooBig = built.find((b) => b.zip.length > MARKET_PACKAGE_LIMITS[kind]);
+      if (tooBig) {
+        errors.push(
+          `${where}：安装包 ${tooBig.pkg.file} 超过 ${MARKET_PACKAGE_LIMITS[kind] / 1024 / 1024} MiB`,
+        );
+        continue;
+      }
       versions.push({ ...fresh, publishTimestamp });
       for (const b of built) files.push({ name: b.pkg.file, data: b.zip });
     }

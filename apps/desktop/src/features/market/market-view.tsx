@@ -129,23 +129,31 @@ export function MarketView() {
 
   /** 最近一次读到的索引：对账时据此找已安装版本的模板 */
   const indexRef = useRef<MarketIndex | null>(null);
+  /** 已安装列表的代次：每次开始读列表前加一，只有最新一次的结果能提交 */
+  const listGen = useRef(0);
+  /** 正在进行的安装、卸载或保存（同步加锁：第一次 await 之前就拒绝重复操作） */
+  const acting = useRef(false);
 
   /**
    * 已安装列表与 mcp.json 对账：运行时路径或安装目录变了就改写启动字段；没有服务器条目、或启动参数与已安装版本的
    * 模板不一致的 MCP 记下来标为已损坏（修复即按模板重写）
    */
-  const syncInstalled = async (platform: Platform, list: MarketInstalled[]) => {
+  const syncInstalled = async (platform: Platform, list: MarketInstalled[], gen: number) => {
+    // 只提交最新一次读到的列表：读完列表后又有安装 / 卸载（会重新读列表）时，旧快照作废，也不再拿它改写 mcp.json
+    const stale = () => gen !== listGen.current;
+    if (stale()) return;
     setInstalled(new Map(list.map((e) => [e.name, e])));
     if (!list.some((e) => e.kind === "mcp")) {
       setLostServers(new Set());
       return;
     }
     try {
-      await updateMcpJson(platform, (text) => reconcileCommands(text, list));
+      await updateMcpJson(platform, (text) => (stale() ? null : reconcileCommands(text, list)));
     } catch (e) {
       console.warn(fill(tm.reconcileFailed, { message: errorText(e, "") }));
     }
     const file = await platform.mcpConfigRead().catch(() => null);
+    if (stale()) return;
     if (!file) {
       setLostServers(new Set());
       return;
@@ -161,12 +169,14 @@ export function MarketView() {
   };
 
   const refreshInstalled = async () => {
+    const gen = ++listGen.current;
     const platform = await getPlatform();
-    await syncInstalled(platform, await platform.marketInstalledList());
+    await syncInstalled(platform, await platform.marketInstalledList(), gen);
   };
 
   const load = async (force: boolean) => {
     const mine = ++seq.current;
+    const gen = ++listGen.current;
     setLoading(true);
     try {
       const platform = await getPlatform();
@@ -183,12 +193,12 @@ export function MarketView() {
       try {
         raw = JSON.parse(fetched.text);
       } catch (e) {
-        await syncInstalled(platform, list);
+        await syncInstalled(platform, list, gen);
         throw new Error(fill(t.invalid, { message: errorText(e, "JSON") }));
       }
       const parsed = parseMarketIndex(raw);
       if (parsed.ok) indexRef.current = parsed.index;
-      await syncInstalled(platform, list);
+      await syncInstalled(platform, list, gen);
       if (!parsed.ok) throw new Error(fill(t.invalid, { message: parsed.errors[0] ?? "" }));
       if (parsed.warnings.length) console.warn("[market] 跳过不合格的条目：", parsed.warnings);
       setLoaded({ index: parsed.index, skipped: parsed.warnings.length, fetch: fetched });
@@ -208,7 +218,23 @@ export function MarketView() {
     };
   }, []);
 
-  const install = async (
+  /** 一次只做一个安装、卸载或保存：在第一次 await 之前同步加锁，连点不会开出第二个操作 */
+  const exclusive = async (name: string, fn: () => Promise<void>) => {
+    if (acting.current) return;
+    acting.current = true;
+    setBusy(name);
+    try {
+      await fn();
+    } finally {
+      acting.current = false;
+      setBusy(null);
+    }
+  };
+
+  const install = (entry: MarketEntry, version: MarketVersion, values?: Record<string, string>) =>
+    exclusive(entry.name, () => installNow(entry, version, values));
+
+  const installNow = async (
     entry: MarketEntry,
     version: MarketVersion,
     values?: Record<string, string>,
@@ -283,8 +309,9 @@ export function MarketView() {
     }
   };
 
-  const uninstall = async (entry: MarketEntry) => {
-    setBusy(entry.name);
+  const uninstall = (entry: MarketEntry) => exclusive(entry.name, () => uninstallNow(entry));
+
+  const uninstallNow = async (entry: MarketEntry) => {
     setActionError(null);
     setNotice(null);
     try {
@@ -293,6 +320,8 @@ export function MarketView() {
       if (entry.kind === "mcp" && inst?.kind === "mcp") {
         await uninstallMarketMcp(platform, inst);
         setTests(({ [entry.name]: _, ...rest }) => rest);
+        // 关掉详情：表单里还留着刚删除的值，再点安装会把它们写回
+        setDetail(null);
         setNotice(fill(tm.uninstalled, { name: localized(entry.title) }));
       } else {
         await platform.marketUninstall(entry.kind, entry.name);
@@ -301,8 +330,6 @@ export function MarketView() {
       await refreshInstalled();
     } catch (e) {
       setActionError({ title: t.uninstallFailed, message: errorText(e, t.uninstallFailed) });
-    } finally {
-      setBusy(null);
     }
   };
 
@@ -320,25 +347,23 @@ export function MarketView() {
   };
 
   /** 修改当前安装的值：`version` 是表单所用的那个版本（当前安装的版本），字段、校验与写入都按它的模板 */
-  const saveEnv = async (
+  const saveEnv = (
     entry: MarketEntry,
     inst: MarketInstalled,
     version: MarketVersion,
     values: Record<string, string>,
-  ) => {
-    setBusy(entry.name);
-    setActionError(null);
-    setNotice(null);
-    try {
-      await saveMarketEnv(await getPlatform(), inst, version, values);
-      setNotice(fill(tm.saved, { name: localized(entry.title) }));
-      await testConnection(inst);
-    } catch (e) {
-      setActionError({ title: tm.saveFailed, message: errorText(e, tm.saveFailed) });
-    } finally {
-      setBusy(null);
-    }
-  };
+  ) =>
+    exclusive(entry.name, async () => {
+      setActionError(null);
+      setNotice(null);
+      try {
+        await saveMarketEnv(await getPlatform(), inst, version, values);
+        setNotice(fill(tm.saved, { name: localized(entry.title) }));
+        await testConnection(inst);
+      } catch (e) {
+        setActionError({ title: tm.saveFailed, message: errorText(e, tm.saveFailed) });
+      }
+    });
 
   const index = loaded?.index ?? null;
   const results = useMemo(() => (index ? filterEntries(index, filter) : []), [index, filter]);

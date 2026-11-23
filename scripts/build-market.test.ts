@@ -530,6 +530,31 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
     ]);
   });
 
+  it("预装依赖里 . 开头的数据目录照常打包（.bin 除外）；只差大小写的路径拒绝；沿用旧包时不检查新包大小", () => {
+    const optPkg = JSON.stringify({ name: "d", private: true, dependencies: { n: "1.0.0" } });
+    const files = { "server/package.json": optPkg, "server/package-lock.json": "{}" };
+    const root = repo(mcp("dot", { files, yaml: mcpYaml("arch: [x64]\n") }));
+    const prebuilt = repo({
+      "x64/dot/index.mjs": "console.log('mcp');\n",
+      "x64/dot/package.json": optPkg,
+      "x64/dot/package-lock.json": "{}",
+      "x64/dot/node_modules/n/.data/schema.json": "{}",
+      "x64/dot/node_modules/.bin/n.cmd": "x",
+      "x64/dot/.npmrc": "x",
+    });
+    const result = buildMarket({ root, generatedAt: 1, prebuilt });
+    const v = result.index.entries[0].versions[0];
+    const zip = result.files.find((f) => f.name === v.packages.x64.file);
+    const paths = readZip(zip?.data as Buffer).map(([p]) => p);
+    expect(paths).toContain("node_modules/n/.data/schema.json");
+    expect(paths.some((p) => p.includes(".bin") || p === ".npmrc")).toBe(false);
+
+    const clash = repo(mcp("clash", { files: { "server/Lib.js": "a", "server/lib.js": "b" } }));
+    expect(errorsOf(() => buildMarket({ root: clash, generatedAt: 1 })).join("\n")).toContain(
+      "只差大小写",
+    );
+  });
+
   it("安装包路径按薄壳的解压规则检查；条目根目录的链接拒绝", () => {
     expect(archivePathOk("node_modules/a/index.js")).toBe(true);
     expect(archivePathOk(`${"a/".repeat(200)}x.js`)).toBe(true); // 超过 260 字符、不超过 1024 字节
