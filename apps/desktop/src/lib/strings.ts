@@ -1107,6 +1107,10 @@ export const strings = {
         updated: "已把“{name}”更新到 v{version}",
         uninstalled: "已卸载“{name}”：mcp.json 条目、安装目录与保存的值都已删除",
         conflict: "mcp.json 中已有服务器“{name}”（{message}），请先在 MCP 页签中改名或删除",
+        sharedConflict:
+          "共享的 ~/.agents/mcp.json 中已有服务器“{name}”（{message}）：安装市场版会覆盖它，请先在那里改名或删除",
+        mcpJsonTooLarge:
+          "写入后 mcp.json 会超过 1 MiB 上限，未安装；请先删减 mcp.json 里的其他条目",
         noRuntime: "找不到内置运行时，请修复或重新安装乾元",
         notListed: "Core 没有列出服务器 {name}",
         unsupported: "当前版本只能安装带内置运行时的本地 MCP",

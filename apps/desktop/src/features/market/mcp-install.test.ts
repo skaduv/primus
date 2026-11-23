@@ -13,8 +13,10 @@ import {
   marketRecords,
   missingServers,
   reconcileCommands,
+  reconcileMarketMcp,
   removeMarketServer,
   saveMarketEnv,
+  sharedConflict,
   staleServers,
   testMarketMcp,
   uninstallMarketMcp,
@@ -29,6 +31,7 @@ const inst = (patch: Partial<MarketInstalled> = {}): MarketInstalled => ({
   kind: "mcp",
   name: "amap",
   version: "1.0.0",
+  installId: "install-0",
   sha256: "a".repeat(64),
   installedAt: 1,
   source: "official",
@@ -313,6 +316,7 @@ function fakePlatform(initial: string | null, opts: { conflictOnce?: boolean } =
     dead: false,
   };
   const seen = new Map<string, number>();
+  let installs = 0;
   const gate = (method: string) => {
     const n = (seen.get(method) ?? 0) + 1;
     seen.set(method, n);
@@ -349,6 +353,7 @@ function fakePlatform(initial: string | null, opts: { conflictOnce?: boolean } =
       ].filter((d) => d.toLowerCase() !== DIR.toLowerCase());
       const i = inst({
         version: ver,
+        installId: `install-${++installs}`,
         sha256: ver.replace(/\D/g, "").padEnd(64, "0"),
         installedDir: DIR,
         configPending: true,
@@ -388,10 +393,11 @@ function fakePlatform(initial: string | null, opts: { conflictOnce?: boolean } =
         if (new TextEncoder().encode(v).length > 32 * 1024)
           throw new Error(`环境变量 ${k} 的值过长或含有空字符`);
     }),
-    marketConfigMark: vi.fn(async (name: string, sha256: string, pending: boolean) => {
+    marketConfigMark: vi.fn(async (name: string, installId: string, pending: boolean) => {
       gate("marketConfigMark");
       const i = record(name);
-      if (!i || i.missing || i.sha256 !== sha256) throw new Error("安装已变化，请刷新后重试");
+      if (!i || i.missing || !installId || i.installId !== installId)
+        throw new Error("安装已变化，请刷新后重试");
       if (pending) i.configPending = true;
       else {
         delete i.configPending;
@@ -972,5 +978,54 @@ describe("市场 MCP 状态机：每个故障点都能由重试回到一致状�
       saveMarketEnv(g.platform as unknown as Platform, rec, version2, { AMAP_KEY: "new" }),
     ).rejects.toThrow("刷新后重试");
     expect(g.platform.marketConfigMark).not.toHaveBeenCalled();
+  });
+
+  it("同版本卸载后重装：排队前发起的卸载按安装编号认出已不是同一个安装，提示刷新", async () => {
+    const f = fakePlatform(docOf(v2Entry({ AMAP_KEY: "k" }, {})));
+    f.installed.push(inst({ version: "2.0.0", installId: "install-new" }));
+    await expect(
+      uninstallMarketMcp(
+        f.platform as unknown as Platform,
+        inst({ version: "2.0.0", installId: "install-old" }),
+      ),
+    ).rejects.toThrow("刷新后重试");
+    expect(f.platform.marketUninstall).not.toHaveBeenCalled();
+  });
+
+  it("共享的 ~/.agents/mcp.json 里有同名服务器、或写入后 mcp.json 超过 1 MiB：换文件之前拒绝", async () => {
+    expect(sharedConflict(JSON.stringify({ mcpServers: { amap: {} } }), "amap")).toContain("共享");
+    expect(sharedConflict("{", "amap")).toBeNull();
+    const f = fakePlatform(docOf(null));
+    const shared = JSON.stringify({ mcpServers: { amap: { command: "npx" } } });
+    const read = f.platform.mcpConfigRead.getMockImplementation();
+    f.platform.mcpConfigRead.mockImplementation(async () => ({
+      ...(await (read as () => Promise<{ path: string; text: string; version: string }>)()),
+      agents: { path: "~/.agents/mcp.json", text: shared },
+    }));
+    const p = f.platform as unknown as Platform;
+    await expect(installMarketMcp(p, entry2, version2, values, null)).rejects.toThrow("共享");
+    expect(f.platform.marketInstall).not.toHaveBeenCalled();
+    const big = fakePlatform(
+      JSON.stringify({
+        mcpServers: { mine: { command: "npx", description: "x".repeat(1024 * 1024 - 200) } },
+      }),
+    );
+    await expect(
+      installMarketMcp(big.platform as unknown as Platform, entry2, version2, values, null),
+    ).rejects.toThrow("1 MiB");
+    expect(big.platform.marketInstall).not.toHaveBeenCalled();
+  });
+
+  it("对账在同名操作锁内按最新记录进行：列表快照之后被更新的条目不按旧快照改写", async () => {
+    const f = fakePlatform(docOf({ ...v2Entry({ AMAP_KEY: "k" }, {}), command: "old-node.exe" }));
+    f.installed.push(inst({ version: "2.0.0", installId: "install-new" }));
+    const p = f.platform as unknown as Platform;
+    // 快照里还是更新前的那次安装（运行时路径也不同）：跳过
+    const snapshot = [inst({ version: "1.0.0", installId: "install-old", command: "python.exe" })];
+    expect(await reconcileMarketMcp(p, snapshot)).toBe(false);
+    expect(servers(f.text()).amap.command).toBe("old-node.exe");
+    // 最新记录：改写 command
+    expect(await reconcileMarketMcp(p, [...f.installed])).toBe(true);
+    expect(servers(f.text()).amap.command).toBe(NODE);
   });
 });

@@ -508,9 +508,9 @@ export interface Platform {
   marketEnvCheck(name: string, values: Record<string, string>): Promise<void>;
   /**
    * 市场 MCP 的 `mcp.json` 条目写好（`pending = false`，同时清掉 `previousDirs`）或开始改写（`true`）时更新安装记录的
-   * `configPending`；`sha256` 须与当前安装一致，否则拒绝（安装已变化）
+   * `configPending`；`installId` 须是当前安装的编号，否则拒绝（排队期间已被重装）
    */
-  marketConfigMark(name: string, sha256: string, pending: boolean): Promise<MarketInstalled>;
+  marketConfigMark(name: string, installId: string, pending: boolean): Promise<MarketInstalled>;
   storageUsage(): Promise<Record<string, number>>;
   storageClean(category: string): Promise<void>;
   diagnosticsExport(options?: Record<string, unknown>): Promise<string>;
@@ -645,6 +645,8 @@ export interface MarketInstalled {
    * 认作这个市场安装（迁移的唯一依据）
    */
   installedDir?: string;
+  /** 这次安装的唯一编号（每次安装新生成；保存值、补写配置不变）：确认排队期间没有被重装，`marketConfigMark` 只认它 */
+  installId?: string;
   /**
    * MCP：`mcp.json` 还没确认与这个安装一致（装好文件、写配置之前，或保存值的过程中中断）。界面标为已损坏，
    * 修复即补写配置（ADR 0024 第 14 节）

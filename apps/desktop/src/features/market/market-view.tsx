@@ -60,13 +60,12 @@ import {
   installMarketMcp,
   type McpTestResult,
   missingServers,
-  reconcileCommands,
+  reconcileMarketMcp,
   saveMarketEnv,
   serverName,
   staleServers,
   testMarketMcp,
   uninstallMarketMcp,
-  updateMcpJson,
 } from "./mcp-install";
 
 // 能力中心·市场（ADR 0024 第 9 节）：拉取官方索引（薄壳缓存，断网时显示缓存）→ 用 @primus/protocol 校验 →
@@ -148,7 +147,7 @@ export function MarketView() {
       return;
     }
     try {
-      await updateMcpJson(platform, (text) => (stale() ? null : reconcileCommands(text, list)));
+      await reconcileMarketMcp(platform, list, stale);
     } catch (e) {
       // 只记错误类型：解析 mcp.json 的错误说明可能带出原文片段（其中有明文保存的 Key）
       console.warn(fill(tm.reconcileFailed, { message: e instanceof Error ? e.name : "" }));

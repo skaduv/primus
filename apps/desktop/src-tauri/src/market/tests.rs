@@ -466,6 +466,7 @@ fn write_record(dir: &Path, kind: &str, name: &str) {
         entry: None,
         server: None,
         installed_dir: None,
+        install_id: String::new(),
         config_pending: false,
         previous_dirs: Vec::new(),
     };
@@ -807,19 +808,21 @@ fn config_mark_and_previous_dirs_follow_the_mcp_json_state() {
     assert!(first.record.config_pending, "装好文件时配置还没写");
     assert!(first.record.previous_dirs.is_empty());
     assert!(
-        config_mark(&d, "demo", "0".repeat(64).as_str(), false).is_err(),
+        config_mark(&d, "demo", "other-install", false).is_err(),
         "安装已变化"
     );
-    let sha1 = first.record.sha256.clone();
+    let id1 = first.record.install_id.clone();
+    assert!(!id1.is_empty());
+    assert!(config_mark(&d, "demo", "", false).is_err());
     assert!(
         faulted(&["config.write"], None, || config_mark(
-            &d, "demo", &sha1, false
+            &d, "demo", &id1, false
         ))
         .unwrap()
         .is_err()
     );
     assert!(read_record(&target).unwrap().config_pending, "写不成时原样");
-    let done = config_mark(&d, "demo", &sha1, false).unwrap();
+    let done = config_mark(&d, "demo", &id1, false).unwrap();
     assert!(!done.record.config_pending && !read_record(&target).unwrap().config_pending);
     // 模拟数据随 App 迁移：记录里的安装时目录还是旧位置
     let old_home = "C:\\Old\\data\\users\\S-1\\mcp\\demo".to_owned();
@@ -838,24 +841,28 @@ fn config_mark_and_previous_dirs_follow_the_mcp_json_state() {
         Some(target.to_string_lossy().as_ref())
     );
     let again = install(&d, "mcp", "demo", "2.0.0", &mcp_located(&v2), &v2).unwrap();
+    // 同一个包重装一次：编号不同，前一次安装发起的确认不能清掉这次的待写标记
+    assert_eq!(again.record.sha256, up.record.sha256);
+    assert_ne!(again.record.install_id, up.record.install_id);
+    assert!(config_mark(&d, "demo", &up.record.install_id, false).is_err());
     assert_eq!(again.record.previous_dirs, vec![old_home]);
     assert!(again.record.config_pending);
     let json = serde_json::to_value(&again).unwrap();
     assert_eq!(json["configPending"], true);
     assert!(json["previousDirs"].is_array());
     // 配置写好：旧位置不再需要
-    let done = config_mark(&d, "demo", &again.record.sha256, false).unwrap();
+    let done = config_mark(&d, "demo", &again.record.install_id, false).unwrap();
     assert!(done.record.previous_dirs.is_empty());
     let json = serde_json::to_value(&done).unwrap();
     assert!(json.get("configPending").is_none() && json.get("previousDirs").is_none());
     // 开始改写（保存值）时可以重新标记为待写
     assert!(
-        config_mark(&d, "demo", &done.record.sha256, true)
+        config_mark(&d, "demo", &done.record.install_id, true)
             .unwrap()
             .record
             .config_pending
     );
-    assert!(config_mark(&d, "nope", &done.record.sha256, false).is_err());
+    assert!(config_mark(&d, "nope", &done.record.install_id, false).is_err());
     fs::remove_dir_all(root).unwrap();
 }
 

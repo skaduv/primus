@@ -291,6 +291,7 @@ pub(super) fn orphans(dirs: &MarketDirs) -> Vec<InstalledEntry> {
                 entry: None,
                 server: Some(server),
                 installed_dir: None,
+                install_id: String::new(),
                 config_pending: false,
                 previous_dirs: Vec::new(),
                 name,

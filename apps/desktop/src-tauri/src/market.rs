@@ -379,8 +379,30 @@ fn write_durable(file: &Path, data: &[u8]) -> io::Result<()> {
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
+        return result;
     }
-    result
+    // 改名本身（目录项）也落盘：Unix 上 fsync 目录；Windows 上 NTFS 的元数据日志按顺序提交，之后的目录改名不会先于
+    // 这次改名生效，这里再尽力刷一次目录句柄（打不开或刷不了时不影响结果）
+    sync_dir(dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) {
+    if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
+        eprintln!("[market] 落盘目录 {} 失败：{e}", dir.display());
+    }
+}
+
+#[cfg(windows)]
+fn sync_dir(dir: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_FLAG_BACKUP_SEMANTICS：打开目录句柄所必需
+    let _ = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(0x0200_0000)
+        .open(dir)
+        .and_then(|d| d.sync_all());
 }
 
 fn write_cache(file: &Path, data: &[u8], meta: &CacheMeta) -> io::Result<()> {

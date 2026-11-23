@@ -198,6 +198,10 @@ pub(crate) struct InstallRecord {
     /// 还指向旧目录的市场条目（迁移的依据只认这条记录，不按路径结构猜）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) installed_dir: Option<String>,
+    /// 这次安装的唯一编号（每次 `market_install` 新生成，保存值、补写配置时不变）：前端据此确认排队期间没有被重装，
+    /// [`config_mark`] 只认它
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) install_id: String,
     /// MCP：`mcp.json` 还没确认与这个安装一致（安装 / 更新后、保存值的过程中）。列表标为待修复，修复即补写配置
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) config_pending: bool,
@@ -347,6 +351,11 @@ fn place(
         entry: located.mcp.as_ref().map(|m| m.entry.clone()),
         server: located.mcp.as_ref().map(|_| name.to_owned()),
         installed_dir: Some(target.to_string_lossy().into_owned()),
+        install_id: stage
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
         config_pending: located.mcp.is_some(),
         previous_dirs: old_record
             .as_ref()
@@ -719,12 +728,12 @@ pub(crate) fn uninstall(dirs: &MarketDirs, kind: &str, name: &str) -> Result<(),
 }
 
 /// 前端写好（或开始改写）MCP 的 `mcp.json` 条目时更新安装记录：`pending = true` 表示配置待写（保存值开始前），
-/// `false` 表示 `mcp.json` 已与这个安装一致（同时清掉迁移前的旧目录）。`sha256` 须与当前安装一致，
-/// 不一致说明安装已经变了，拒绝。
+/// `false` 表示 `mcp.json` 已与这个安装一致（同时清掉迁移前的旧目录）。`install_id` 须是当前安装的编号，
+/// 不一致说明排队期间已被重装（即使同一个包），拒绝：只有发起配置的那次安装能清自己的标记。
 pub(crate) fn config_mark(
     dirs: &MarketDirs,
     name: &str,
-    sha256: &str,
+    install_id: &str,
     pending: bool,
 ) -> Result<InstalledEntry, MarketError> {
     check_kind("mcp", name)?;
@@ -732,7 +741,7 @@ pub(crate) fn config_mark(
     recover(dirs, "mcp", name)?;
     let target = dirs.mcp.join(name);
     let mut record = owned_record(&target, "mcp", name)
-        .filter(|r| r.sha256 == sha256)
+        .filter(|r| !install_id.is_empty() && r.install_id == install_id)
         .ok_or_else(|| invalid(format!("{name} 的安装已变化，请刷新后重试")))?;
     record.config_pending = pending;
     if !pending {

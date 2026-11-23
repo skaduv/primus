@@ -230,6 +230,7 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
   );
   const env = new Map(Object.entries(structuredClone(options.env ?? {})));
   let cached: string | null = null;
+  let installSeq = 0;
   let fetchedAt = 0;
   return {
     marketIndexFetch: async () => {
@@ -285,6 +286,7 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
           server: name,
           command: MOCK_NODE_EXE,
           installedDir: entry.dir,
+          installId: `${Date.now().toString(16)}-${++installSeq}`,
           configPending: true,
           ...(carried.length && old && !old.missing ? { previousDirs: carried } : {}),
         });
@@ -316,9 +318,9 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
           throw new PlatformError(`环境变量 ${k} 的值过长或含有空字符`);
       }
     },
-    marketConfigMark: async (name, sha256, pending) => {
+    marketConfigMark: async (name, installId, pending) => {
       const had = installed.get(name);
-      if (!had || had.missing || had.kind !== "mcp" || had.sha256 !== sha256)
+      if (!had || had.missing || had.kind !== "mcp" || !installId || had.installId !== installId)
         throw new PlatformError(`${name} 的安装已变化，请刷新后重试`);
       const { configPending: _pending, previousDirs: _dirs, ...rest } = had;
       const next: MarketInstalled = pending ? { ...had, configPending: true } : rest;
