@@ -375,17 +375,30 @@ export function archivePathOk(path) {
   );
 }
 
+/**
+ * 只差大小写的路径（Windows 的目录不区分大小写，解压后会互相覆盖）：返回 [后出现的路径, 先出现的路径]。
+ * 纯函数，测试不依赖文件系统是否区分大小写
+ */
+export function caseCollisions(paths) {
+  const seen = new Map();
+  const out = [];
+  for (const path of paths) {
+    const key = path.toLowerCase();
+    const other = seen.get(key);
+    if (other !== undefined) out.push([path, other]);
+    else seen.set(key, path);
+  }
+  return out;
+}
+
 /** 读出要打包的文件并扫描密钥、检查上限：返回 [{ path, data }] */
 function packFiles(files, limits, fail) {
   if (files.length > limits.entries) fail(`文件超过 ${limits.entries} 个`);
   const packed = [];
-  const seen = new Map();
+  for (const [path, other] of caseCollisions(files.map((f) => f.path)))
+    fail(`${path} 与 ${other} 只差大小写，Windows 上会互相覆盖`);
   let total = 0;
   for (const f of files) {
-    // Windows 的目录不区分大小写：只差大小写的两个路径解压后会互相覆盖
-    const key = f.path.toLowerCase();
-    if (seen.has(key)) fail(`${f.path} 与 ${seen.get(key)} 只差大小写，Windows 上会互相覆盖`);
-    else seen.set(key, f.path);
     if (!archivePathOk(f.path))
       fail(
         `${f.path}：路径不能被安装器解压（超过 1024 字节、含 Windows 不允许的字符或设备名、以点或空格结尾）`,

@@ -191,6 +191,10 @@ pub(crate) struct InstallRecord {
     /// MCP：写进 `mcp.json` 的服务器名（与条目名相同）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) server: Option<String>,
+    /// 安装时的目录（绝对路径）：App 换了安装位置、数据随之迁移后它仍是旧路径，前端据此认出 `mcp.json` 里
+    /// 还指向旧目录的市场条目（迁移的依据只认这条记录，不按路径结构猜）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) installed_dir: Option<String>,
 }
 
 /// 已安装列表中的一项（`market_installed_list`）。
@@ -266,6 +270,15 @@ pub(crate) fn install(
     if (kind == "mcp") != located.mcp.is_some() {
         return Err(invalid("索引中的 MCP 缺少服务器模板"));
     }
+    // 目标版本要用的内置运行时必须在：缺了时装上也启动不了，更新还会先换掉能用的旧版本，所以在动任何文件前拒绝
+    if let Some(m) = &located.mcp
+        && dirs.runtime_command(&m.runtime).is_none()
+    {
+        return Err(invalid(format!(
+            "这个版本需要的内置运行时（{}）缺失，未安装（已安装的版本原样保留）；请修复或重新安装乾元后再试",
+            m.runtime
+        )));
+    }
     verify(data, &located.pkg)?;
     let _ops = OPS.lock().unwrap_or_else(|p| p.into_inner());
     let stage = stage_dir(&dirs.tmp)?;
@@ -299,6 +312,8 @@ fn place(
             }
         }
     }
+    let parent = kind_dir(dirs, kind);
+    let target = parent.join(name);
     let record = InstallRecord {
         kind: kind.into(),
         name: name.into(),
@@ -309,13 +324,12 @@ fn place(
         runtime: located.mcp.as_ref().map(|m| m.runtime.clone()),
         entry: located.mcp.as_ref().map(|m| m.entry.clone()),
         server: located.mcp.as_ref().map(|_| name.to_owned()),
+        installed_dir: Some(target.to_string_lossy().into_owned()),
     };
     let json = serde_json::to_vec_pretty(&record).map_err(io::Error::other)?;
     let _ = fs::remove_file(root.join(INSTALL_FILE));
     fs::write(root.join(INSTALL_FILE), json)?;
-    let parent = kind_dir(dirs, kind);
     fs::create_dir_all(parent)?;
-    let target = parent.join(name);
     let exists = fs::symlink_metadata(&target).is_ok();
     let owned = !crate::skills::is_link(&target)
         && read_record(&target).is_some_and(|r| r.kind == kind && r.name == name);
@@ -326,10 +340,10 @@ fn place(
     let old = parent.join(format!(".{name}{REPLACED_MARK}{stage_id}"));
     if exists {
         // Windows 上正在运行的 MCP 占用着目录里的文件时改名会失败：什么也没动，原样报错
-        fs::rename(&target, &old).map_err(busy)?;
+        rename(&target, &old).map_err(busy)?;
     }
-    if let Err(e) = fs::rename(&root, &target) {
-        if exists && let Err(re) = fs::rename(&old, &target) {
+    if let Err(e) = rename(&root, &target) {
+        if exists && let Err(re) = rename(&old, &target) {
             return Err(invalid(format!(
                 "安装失败（{e}），原来的版本也没能恢复，已保留在 {}（{re}），重新启动乾元时会自动恢复",
                 old.display()
@@ -338,18 +352,46 @@ fn place(
         return Err(e.into());
     }
     if exists {
-        // 新版本已就位：先把旧版本改成“已取代”的名字再删，删到一半中断时对账只会删掉它，
-        // 不会在用户之后卸载新版本时把残缺的旧版本当作中断的替换恢复回来
+        // 新版本已就位：先把旧版本持久标记为“已取代”再删，删到一半中断时对账只会删掉它，
+        // 不会在用户之后卸载新版本时把残缺的旧版本当作中断的替换恢复回来；标记不成就整个留着，由对账再标记、清理
         let discarded = parent.join(format!(".{name}{DISCARDED_MARK}{stage_id}"));
-        let doomed = match fs::rename(&old, &discarded) {
-            Ok(()) => discarded,
-            Err(_) => old,
-        };
-        if let Err(e) = remove_record_last(&doomed) {
-            eprintln!("[market] 删除旧版本失败（{}）：{e}", doomed.display());
+        match mark_discarded(&old, discarded) {
+            Ok(doomed) => {
+                if let Err(e) = remove_record_last(&doomed) {
+                    eprintln!("[market] 删除旧版本失败（{}）：{e}", doomed.display());
+                }
+            }
+            Err(e) => eprintln!(
+                "[market] 标记旧版本失败，原样保留（{}）：{e}",
+                old.display()
+            ),
         }
     }
     Ok(entry_for(dirs, target, record))
+}
+
+/// 把已被新版本取代的旧目录持久标记为“只删不恢复”：先改名为 `discarded`（`.<名>.discarded-<编号>`），
+/// 改名不成（如文件被占用）就在目录里写入并落盘标记文件 [`DISCARDED_FILE`]。返回接下来要删的目录；
+/// 两样都失败时返回错误，调用方不得开始删除（目录完整保留，对账下次仍按“新版本已就位”再标记）。
+pub(super) fn mark_discarded(old: &Path, discarded: PathBuf) -> io::Result<PathBuf> {
+    let renamed = match rename(old, &discarded) {
+        Ok(()) => return Ok(discarded),
+        Err(e) => e,
+    };
+    let marker = old.join(DISCARDED_FILE);
+    let written = (|| {
+        #[cfg(test)]
+        if fault::hit(&marker) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        fs::File::create(&marker)?.sync_all()
+    })();
+    match written {
+        Ok(()) => Ok(old.to_path_buf()),
+        Err(e) => Err(io::Error::other(format!(
+            "改名失败（{renamed}），写标记也失败（{e}）"
+        ))),
+    }
 }
 
 /// `dir` 下的相对路径（`/` 分隔）。
@@ -392,12 +434,12 @@ pub(super) fn entry_for(dirs: &MarketDirs, dir: PathBuf, record: InstallRecord) 
     }
 }
 
-/// 删除市场目录，`install.json` 最后删：删到一半中断（文件被占用、进程退出）时，留下的残余仍带着安装记录，
-/// 启动对账能认出它是市场的目录并继续清理（没有记录的目录对账一律不碰）。
+/// 删除市场目录，`install.json` 最后删（“已取代”的标记在它之后）：删到一半中断（文件被占用、进程退出）时，
+/// 留下的残余仍带着安装记录，启动对账能认出它是市场的目录并继续清理（没有记录的目录对账一律不碰）。
 pub(super) fn remove_record_last(dir: &Path) -> io::Result<()> {
     for item in fs::read_dir(dir)? {
         let item = item?;
-        if item.file_name() == INSTALL_FILE {
+        if item.file_name() == INSTALL_FILE || item.file_name() == DISCARDED_FILE {
             continue;
         }
         let path = item.path();
@@ -408,9 +450,11 @@ pub(super) fn remove_record_last(dir: &Path) -> io::Result<()> {
             fs::remove_dir(&path)?;
         }
     }
-    match fs::remove_file(dir.join(INSTALL_FILE)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+    for last in [INSTALL_FILE, DISCARDED_FILE] {
+        match fs::remove_file(dir.join(last)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
     }
     fs::remove_dir(dir)
 }
@@ -443,7 +487,7 @@ pub(crate) fn uninstall(dirs: &MarketDirs, kind: &str, name: &str) -> Result<(),
     }
     // 先整体改名再删：删到一半被占用时不会留下半个目录（改名失败说明文件正被使用，什么也没动）
     let trash = kind_dir(dirs, kind).join(format!(".{name}{REMOVED_MARK}{}", now_secs()));
-    fs::rename(&target, &trash).map_err(busy)?;
+    rename(&target, &trash).map_err(busy)?;
     if kind == "mcp" {
         // 失败时改名后的目录（带安装记录）留着，启动对账会再清一次
         mcp::env_set(dirs, name, &Default::default())?;

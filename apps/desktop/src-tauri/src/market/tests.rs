@@ -333,6 +333,17 @@ fn installs_mcp_with_record_runtime_and_rollback() {
         (Some("node"), Some("server/index.mjs"), Some("demo"))
     );
     assert!(target.join("server/node_modules/dep/index.js").is_file());
+    assert_eq!(
+        record.installed_dir.as_deref(),
+        Some(target.to_string_lossy().as_ref()),
+        "记下安装时的目录"
+    );
+    // 目标版本要的内置运行时缺失（测试目录里没有 python.exe）：动文件前拒绝，已安装的版本原样保留
+    let mut py = mcp_located(&zip);
+    py.mcp.as_mut().unwrap().runtime = "python".into();
+    let err = install(&d, "mcp", "demo", "1.0.1", &py, &zip).unwrap_err();
+    assert!(err.to_string().contains("python"), "{err}");
+    assert_eq!(read_record(&target).unwrap().version, "1.0.0");
 
     // 篡改的更新包：校验失败，旧版本原样保留
     let zip2 = mcp_zip(&[("server/extra.js", b"2")]);
@@ -451,6 +462,7 @@ fn write_record(dir: &Path, kind: &str, name: &str) {
         runtime: None,
         entry: None,
         server: None,
+        installed_dir: None,
     };
     fs::write(dir.join(INSTALL_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
 }
@@ -605,21 +617,110 @@ fn env_json_errors_do_not_echo_saved_values() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(unix)]
+/// 本线程内让目标文件名含这些片段的改名、写标记失败（注入的错误，与进程权限无关）。
+fn failing<T>(marks: &[&'static str], f: impl FnOnce() -> T) -> T {
+    super::fault::FAIL.with(|v| *v.borrow_mut() = marks.to_vec());
+    let out = f();
+    super::fault::FAIL.with(|v| v.borrow_mut().clear());
+    out
+}
+
 #[test]
 fn uninstall_keeps_install_and_env_when_the_rename_fails() {
-    use std::os::unix::fs::PermissionsExt;
     let (root, d) = dirs("uninstall-busy");
     let zip = mcp_zip(&[]);
     install(&d, "mcp", "demo", "1.0.0", &mcp_located(&zip), &zip).unwrap();
     let values = std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]);
     env_set(&d, "demo", &values).unwrap();
-    fs::set_permissions(&d.mcp, fs::Permissions::from_mode(0o555)).unwrap();
-    let result = uninstall(&d, "mcp", "demo");
-    fs::set_permissions(&d.mcp, fs::Permissions::from_mode(0o755)).unwrap();
+    let result = failing(&[REMOVED_MARK], || uninstall(&d, "mcp", "demo"));
     assert!(result.is_err());
     assert!(read_record(&d.mcp.join("demo")).is_some());
     assert_eq!(env_get(&d, "demo").unwrap(), values);
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn leftovers(dir: &Path, prefix: &str) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+        .map(|e| e.path())
+        .collect()
+}
+
+#[test]
+fn replacement_marks_the_old_version_before_deleting_it() {
+    let (root, d) = dirs("discard-mark");
+    let zip = mcp_zip(&[]);
+    install(&d, "mcp", "demo", "1.0.0", &mcp_located(&zip), &zip).unwrap();
+    // 改不成 .discarded- 名字：写标记文件后照常删除
+    failing(&[DISCARDED_MARK], || {
+        install(&d, "mcp", "demo", "1.1.0", &mcp_located(&zip), &zip).unwrap()
+    });
+    assert_eq!(read_record(&d.mcp.join("demo")).unwrap().version, "1.1.0");
+    assert!(leftovers(&d.mcp, ".demo.").is_empty());
+
+    // 改名与写标记都失败：一个文件都不删，旧版本整个留着；对账看到新版本已就位，先标记再删，不恢复
+    failing(&[DISCARDED_MARK, DISCARDED_FILE], || {
+        install(&d, "mcp", "demo", "1.2.0", &mcp_located(&zip), &zip).unwrap()
+    });
+    let kept = leftovers(&d.mcp, ".demo.replaced-");
+    assert_eq!(kept.len(), 1);
+    assert!(
+        kept[0].join("server/index.mjs").is_file(),
+        "标记失败时不开始删除"
+    );
+    assert_eq!(
+        failing(&[DISCARDED_MARK, DISCARDED_FILE], || reconcile(&d)),
+        super::mcp::Reconciled::default(),
+        "对账也标记不了时原样保留"
+    );
+    assert!(kept[0].join("server/index.mjs").is_file());
+    let done = reconcile(&d);
+    assert_eq!((done.restored, done.cleaned), (0, 1));
+    assert!(leftovers(&d.mcp, ".demo.").is_empty());
+    assert_eq!(read_record(&d.mcp.join("demo")).unwrap().version, "1.2.0");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reconcile_never_restores_a_marked_old_version() {
+    let (root, d) = dirs("discard-file");
+    // 替换完成后只写了标记、删到一半中断，之后用户卸载了新版本：正式目录不在，也不恢复残缺的旧版本
+    write_record(&d.mcp.join(".demo.replaced-7"), "mcp", "demo");
+    fs::write(d.mcp.join(".demo.replaced-7").join(DISCARDED_FILE), b"").unwrap();
+    let done = reconcile(&d);
+    assert_eq!((done.restored, done.cleaned), (0, 1));
+    assert!(!d.mcp.join("demo").exists());
+    assert!(!d.mcp.join(".demo.replaced-7").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reconcile_keeps_the_uninstall_record_until_the_values_are_settled() {
+    let (root, d) = dirs("removed-pending");
+    let values = std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]);
+    env_set(&d, "pend", &values).unwrap();
+    write_record(&d.mcp.join(".pend.removed-1"), "mcp", "pend");
+    write_record(&d.mcp.join(".pend.replaced-2"), "mcp", "pend");
+    // 旧版本恢复失败：值不清，卸载记录也留着
+    let done = failing(&["pend"], || reconcile(&d));
+    assert_eq!(done, super::mcp::Reconciled::default());
+    assert!(d.mcp.join(".pend.removed-1").exists());
+    assert_eq!(env_get(&d, "pend").unwrap(), values);
+    // 恢复成功后正式安装在：值归它，只删卸载记录
+    let done = reconcile(&d);
+    assert_eq!((done.restored, done.cleaned), (1, 1));
+    assert!(!d.mcp.join(".pend.removed-1").exists());
+    assert_eq!(env_get(&d, "pend").unwrap(), values);
+
+    // 正式目录在却读不出安装记录：确认不了归属，值与卸载记录都保留
+    env_set(&d, "odd", &values).unwrap();
+    fs::create_dir_all(d.mcp.join("odd")).unwrap();
+    write_record(&d.mcp.join(".odd.removed-3"), "mcp", "odd");
+    assert_eq!(reconcile(&d).cleaned, 0);
+    assert!(d.mcp.join(".odd.removed-3").exists());
+    assert_eq!(env_get(&d, "odd").unwrap(), values);
     fs::remove_dir_all(root).unwrap();
 }
 

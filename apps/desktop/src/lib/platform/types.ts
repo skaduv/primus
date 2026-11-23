@@ -633,6 +633,11 @@ export interface MarketInstalled {
   entry?: string;
   /** MCP：写进 `mcp.json` 的服务器名 */
   server?: string;
+  /**
+   * 安装时的目录（绝对路径）。App 换了安装位置、数据随之迁移后它仍是旧路径：`mcp.json` 里还指向这个旧目录的条目
+   * 认作这个市场安装（迁移的唯一依据）
+   */
+  installedDir?: string;
   /** MCP：内置运行时的绝对路径（`mcp.json` 的 `command`）；运行时缺失时没有 */
   command?: string;
   /** MCP：目录已不在、只剩 `mcp.json` 里指向它的条目（启动对账发现），只能移除或重新安装 */

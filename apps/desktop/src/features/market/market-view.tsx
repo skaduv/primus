@@ -150,7 +150,8 @@ export function MarketView() {
     try {
       await updateMcpJson(platform, (text) => (stale() ? null : reconcileCommands(text, list)));
     } catch (e) {
-      console.warn(fill(tm.reconcileFailed, { message: errorText(e, "") }));
+      // 只记错误类型：解析 mcp.json 的错误说明可能带出原文片段（其中有明文保存的 Key）
+      console.warn(fill(tm.reconcileFailed, { message: e instanceof Error ? e.name : "" }));
     }
     const file = await platform.mcpConfigRead().catch(() => null);
     if (stale()) return;
@@ -176,13 +177,11 @@ export function MarketView() {
 
   const load = async (force: boolean) => {
     const mine = ++seq.current;
-    const gen = ++listGen.current;
     setLoading(true);
     try {
       const platform = await getPlatform();
-      const [fetched, list, app] = await Promise.all([
+      const [fetched, app] = await Promise.all([
         platform.marketIndexFetch(force),
-        platform.marketInstalledList(),
         platform.appInfo().catch(() => null),
       ]);
       if (mine !== seq.current) return;
@@ -193,12 +192,14 @@ export function MarketView() {
       try {
         raw = JSON.parse(fetched.text);
       } catch (e) {
-        await syncInstalled(platform, list, gen);
+        await refreshInstalled();
         throw new Error(fill(t.invalid, { message: errorText(e, "JSON") }));
       }
       const parsed = parseMarketIndex(raw);
       if (parsed.ok) indexRef.current = parsed.index;
-      await syncInstalled(platform, list, gen);
+      // 索引写入之后再取代次、重读已安装列表并对账：等索引期间的安装 / 卸载已推进过代次也不会漏掉
+      // 按新索引的检查（如已安装版本的模板只在新索引里），列表也是写入之后的
+      await refreshInstalled();
       if (!parsed.ok) throw new Error(fill(t.invalid, { message: parsed.errors[0] ?? "" }));
       if (parsed.warnings.length) console.warn("[market] 跳过不合格的条目：", parsed.warnings);
       setLoaded({ index: parsed.index, skipped: parsed.warnings.length, fetch: fetched });
@@ -330,6 +331,8 @@ export function MarketView() {
       await refreshInstalled();
     } catch (e) {
       setActionError({ title: t.uninstallFailed, message: errorText(e, t.uninstallFailed) });
+      // 失败时也重读已安装列表：卸载可能已部分完成（如目录已改名），界面不能停在操作前的记录上
+      await refreshInstalled().catch(() => {});
     }
   };
 

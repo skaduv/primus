@@ -187,27 +187,39 @@ describe("安装根目录变了（App 换了安装位置）", () => {
   });
   const doc = (entry: unknown) =>
     JSON.stringify({ mcpServers: { mine: { command: "npx" }, amap: entry } });
+  /** 迁移前安装的记录：installedDir 是旧目录 */
+  const moved = (patch: Partial<MarketInstalled> = {}) => inst({ installedDir: OLD, ...patch });
 
-  it("按入口与 users/<SID>/mcp/<名> 认出旧路径的条目；结构不同的手写服务器不算", () => {
-    const owner = { dir: DIR, entry: "index.mjs" };
+  it("只按安装记录的 installedDir 认出旧路径的条目；同结构的手写副本不算", () => {
+    const owner = { dir: DIR, installedDir: OLD };
     expect(isMarketServer(oldEntry(), owner)).toBe(true);
-    expect(isMarketServer(oldEntry(), { dir: DIR })).toBe(false); // 没有入口记录：只认当前目录
-    expect(isMarketServer({ args: ["D:\\x\\amap\\index.mjs"] }, owner)).toBe(false);
+    expect(isMarketServer(oldEntry(), { dir: DIR })).toBe(false); // 没有安装时目录的记录：只认当前目录
+    // 另一个安装根下结构完全相同（users/<SID>/mcp/<名>/<入口>）的独立副本：没有记录可依，不认领
     expect(
-      isMarketServer({ args: ["D:\\Apps\\data\\users\\S-2\\mcp\\amap\\index.mjs"] }, owner),
+      isMarketServer(
+        { args: ["E:\\Other\\Primus\\data\\users\\S-1\\mcp\\amap\\index.mjs"] },
+        owner,
+      ),
     ).toBe(false);
-    expect(isMarketServer({ args: [`${OLD}\\other.mjs`] }, owner)).toBe(false);
+    expect(isMarketServer({ args: ["D:\\x\\amap\\index.mjs"] }, owner)).toBe(false);
+    expect(isMarketServer({ args: [`${OLD}2\\index.mjs`] }, owner)).toBe(false);
     // `..` 跳出安装目录的路径不算（当前目录与旧目录都一样）
     expect(isMarketServer({ args: [`${DIR}\\..\\other\\index.mjs`] }, owner)).toBe(false);
     expect(isMarketServer({ args: [`${OLD}\\..\\amap\\index.mjs`] }, owner)).toBe(false);
+    // 相对路径不算；记录里的目录不是绝对路径时也不作依据
+    expect(isMarketServer({ args: ["users/S-1/mcp/amap/index.mjs"] }, owner)).toBe(false);
     expect(
-      isMarketServer({ args: [`${OLD}\\src\\main.py`] }, { dir: DIR, entry: "src/main.py" }),
-    ).toBe(true);
+      isMarketServer(
+        { args: ["users/S-1/mcp/amap/index.mjs"] },
+        { dir: DIR, installedDir: "users/S-1/mcp/amap" },
+      ),
+    ).toBe(false);
+    expect(isMarketServer({ args: [`${OLD}\\src\\main.py`] }, owner)).toBe(true);
   });
 
   it("对账把 command 与指向旧目录的 args、cwd、env 改到当前安装目录，其余字段不动；更新、卸载、缺失判断都认得它", () => {
     const text = doc(oldEntry());
-    const fixed = reconcileCommands(text, [inst()]);
+    const fixed = reconcileCommands(text, [moved()]);
     expect(servers(fixed).amap).toEqual({
       command: NODE,
       args: [`${DIR}\\Index.mjs`, "--flag"],
@@ -216,9 +228,9 @@ describe("安装根目录变了（App 换了安装位置）", () => {
       enabled: false,
     });
     expect(servers(fixed).mine).toEqual({ command: "npx" });
-    expect(reconcileCommands(fixed, [inst()])).toBeNull();
+    expect(reconcileCommands(fixed, [moved()])).toBeNull();
     // Python：site-packages 的路径（env）同样改到新目录
-    const py = inst({ runtime: "python", entry: "src/main.py" });
+    const py = moved({ runtime: "python", entry: "src/main.py" });
     const pyOld = {
       command: "python.exe",
       args: [`${OLD}\\src\\main.py`],
@@ -233,17 +245,25 @@ describe("安装根目录变了（App 换了安装位置）", () => {
     });
 
     // 对账之前：不算冲突、不标为缺失，修复与卸载照常
-    expect(installConflict(text, "amap", inst())).toBeNull();
-    expect([...missingServers(text, [inst()])]).toEqual([]);
-    expect(servers(applyMarketServer(text, inst(), template, { AMAP_KEY: "k2" })).amap).toEqual({
+    expect(installConflict(text, "amap", moved())).toBeNull();
+    expect([...missingServers(text, [moved()])]).toEqual([]);
+    expect(servers(applyMarketServer(text, moved(), template, { AMAP_KEY: "k2" })).amap).toEqual({
       command: NODE,
       args: [`${DIR}\\index.mjs`],
       cwd: DIR,
       env: { AMAP_KEY: "k2" },
       enabled: false,
     });
-    expect(Object.keys(servers(removeMarketServer(text, inst())))).toEqual(["mine"]);
-    expect([...marketRecords(text, [inst()]).keys()]).toEqual(["amap"]);
+    expect(Object.keys(servers(removeMarketServer(text, moved())))).toEqual(["mine"]);
+    expect([...marketRecords(text, [moved()]).keys()]).toEqual(["amap"]);
+  });
+
+  it("没有安装时目录的记录：旧路径的同名条目当作手写服务器，不改写、不删除", () => {
+    const text = doc(oldEntry());
+    expect(reconcileCommands(text, [inst()])).toBeNull();
+    expect(installConflict(text, "amap", inst())).not.toBeNull();
+    expect(removeMarketServer(text, inst())).toBeNull();
+    expect([...marketRecords(text, [inst()]).keys()]).toEqual([]);
   });
 });
 
@@ -395,24 +415,43 @@ describe("市场 MCP 的安装与卸载流程", () => {
     expect(servers(gone.text()).amap).toBeUndefined();
   });
 
-  it("更新时内置运行时缺失：不动已安装的文件，直接拒绝", async () => {
+  it("目标版本的内置运行时由薄壳在换文件前检查：旧版本的运行时缺失不挡更新，目标缺失时什么也不写", async () => {
     const own = applyMarketServer(null, inst(), template, { AMAP_KEY: "k" });
+    // 旧版本的运行时缺失（command 为空）、目标版本的运行时在：照常更新
+    const ok = fakePlatform(own);
+    ok.env.set("amap", { AMAP_KEY: "k" });
+    const prev = inst({ command: undefined, broken: true });
+    await installMarketMcp(
+      ok.platform as unknown as Platform,
+      entry,
+      version,
+      { AMAP_KEY: "k" },
+      prev,
+    );
+    expect(ok.platform.marketInstall).toHaveBeenCalled();
+    // 目标版本的运行时缺失：薄壳拒绝，env.json 与 mcp.json 都不动
     const fake = fakePlatform(own);
+    fake.env.set("amap", { AMAP_KEY: "k" });
+    fake.platform.marketInstall.mockRejectedValueOnce(
+      new Error("这个版本需要的内置运行时（python）缺失"),
+    );
     await expect(
       installMarketMcp(
         fake.platform as unknown as Platform,
         entry,
         version,
-        { AMAP_KEY: "k" },
-        inst({ command: undefined, broken: true }),
+        { AMAP_KEY: "new" },
+        inst(),
       ),
     ).rejects.toThrow("内置运行时");
-    expect(fake.platform.marketInstall).not.toHaveBeenCalled();
+    expect(fake.platform.marketEnvSet).not.toHaveBeenCalled();
+    expect(fake.platform.mcpConfigWrite).not.toHaveBeenCalled();
   });
 
   it("保存值或更新时写 mcp.json 失败：env.json 放回原来的值", async () => {
     const own = applyMarketServer(null, inst(), template, { AMAP_KEY: "old" });
     const fake = fakePlatform(own);
+    fake.installed.push(inst());
     fake.env.set("amap", { AMAP_KEY: "old" });
     fake.platform.mcpConfigWrite.mockRejectedValue(new Error("磁盘已满"));
     await expect(
@@ -429,6 +468,16 @@ describe("市场 MCP 的安装与卸载流程", () => {
       ),
     ).rejects.toThrow("磁盘已满");
     expect(fake.env.get("amap")).toEqual({ AMAP_KEY: "old" });
+  });
+
+  it("排队期间已被卸载：保存值不重建条目", async () => {
+    const own = applyMarketServer(null, inst(), template, { AMAP_KEY: "old" });
+    const fake = fakePlatform(own);
+    await expect(
+      saveMarketEnv(fake.platform as unknown as Platform, inst(), version, { AMAP_KEY: "new" }),
+    ).rejects.toThrow("刷新后重试");
+    expect(fake.platform.mcpConfigWrite).not.toHaveBeenCalled();
+    expect(fake.env.has("amap")).toBe(false);
   });
 
   it("同名条目的操作排队执行，前一个失败不影响后一个", async () => {
@@ -466,6 +515,25 @@ describe("市场 MCP 的安装与卸载流程", () => {
     expect([...staleServers(own, [inst({ version: "2.0.0" })], () => v2)]).toEqual(["amap"]);
     // 索引里没有该版本：不判断
     expect([...staleServers(own, [inst()], () => null)]).toEqual([]);
+    // 入口路径与 cwd 只差大小写、分隔符（Windows 上是同一个文件）：不算不一致；其余固定参数逐项精确比较
+    const edit = (patch: Record<string, unknown>) =>
+      JSON.stringify({ mcpServers: { amap: { ...servers(own).amap, ...patch } } });
+    const caseOnly = edit({ args: [`${DIR.toLowerCase()}/INDEX.mjs`], cwd: DIR.toUpperCase() });
+    expect([...staleServers(caseOnly, [inst()], byVersion)]).toEqual([]);
+    const flags = { ...template, args: ["--Mode"] };
+    const ownFlags = applyMarketServer(null, inst(), flags, { AMAP_KEY: "k" });
+    expect([...staleServers(ownFlags, [inst()], () => flags)]).toEqual([]);
+    const lower = JSON.stringify({
+      mcpServers: { amap: { ...servers(ownFlags).amap, args: [`${DIR}\\index.mjs`, "--mode"] } },
+    });
+    expect([...staleServers(lower, [inst()], () => flags)]).toEqual(["amap"]);
+    // 已安装版本的必填变量在条目的 env 里没有（或为空）：标为已损坏；可选变量可以省略
+    const v3 = { ...template, env: { ...template.env, TOKEN: { required: true } } };
+    expect([...staleServers(own, [inst()], () => v3)]).toEqual(["amap"]);
+    expect([...staleServers(edit({ env: { AMAP_KEY: " " } }), [inst()], byVersion)]).toEqual([
+      "amap",
+    ]);
+    expect([...staleServers(edit({ env: { AMAP_KEY: "k" } }), [inst()], byVersion)]).toEqual([]);
   });
 
   it("连接测试：未列出、失败与已连接", async () => {

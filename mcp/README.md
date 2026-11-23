@@ -24,8 +24,9 @@ mcp/
   ARM64：`windows-11-arm`）上预装，随安装包分发，用户机器上不联网装任何东西。
   - Node：`npm ci --omit=dev --ignore-scripts`（**不运行安装脚本**；原生模块必须以预编译的可选依赖提供，
     不能靠 node-gyp 现场编译）。依赖装在包内 `node_modules/`。
-  - Python：内置 `python.exe -m pip install --target site-packages --no-compile --only-binary=:all: -r requirements.txt`
-    （只装轮子）。安装时 `mcp.json` 条目会带 `PRIMUS_PYTHON_PACKAGES=<安装目录>\site-packages`，内置 Python 的
+  - Python：内置 `python.exe -m pip install --target site-packages --no-compile --only-binary=:all: --no-deps -r requirements.txt`
+    （只装轮子，**不解析依赖**：`requirements.txt` 必须逐行列出并锁定全部直接与传递依赖，如只写 `requests==2.32.3`
+    而漏掉 `urllib3`、`idna`、`certifi`、`charset-normalizer` 时服务器导入失败，冒烟不通过、不发布）。安装时 `mcp.json` 条目会带 `PRIMUS_PYTHON_PACKAGES=<安装目录>\site-packages`，内置 Python 的
     `sitecustomize.py` 据此把随包依赖加入 `sys.path`（ADR 0010），字节码缓存在安装目录的 `pycache\`。
 - 不要提交 `node_modules/`、`site-packages/`、`__pycache__/`；`.` 开头的文件不打包。
 - 每个声明的架构出一个包：`mcp-<名>-<版本>-<x64|arm64>.zip`（确定性 zip）。没有依赖的条目两个包内容相同。
@@ -35,7 +36,8 @@ mcp/
   已发布安装包同样下载、核对 SHA-256 后重新冒烟（依赖或内置运行时变了时旧包也必须还能启动）。`arch` 不含当前架构的
   条目在该架构上不预装、不冒烟。
 - 本地检查：`pnpm build:market`（无依赖的条目直接打包）；有依赖的条目需要它声明的每个架构的预装副本：分别在
-  x64 与 ARM64 的 Windows 上执行 `node scripts/market-mcp.mjs prepare --arch <x64|arm64> --runtime dist/runtime
+  x64 与 ARM64 的 Windows 上先执行 `node scripts/build-core.mjs --platform win-<x64|arm64>` 生成同架构的内置运行时
+  （`dist/runtime`，全新检出时没有），再执行 `node scripts/market-mcp.mjs prepare --arch <x64|arm64> --runtime dist/runtime
   --out market-prebuilt`（原生的可选依赖按运行器架构安装，不能在 x64 上代装 ARM64），把两份 `market-prebuilt/<arch>/`
   放到同一目录后再 `node scripts/build-market.mjs --prebuilt market-prebuilt`。CI 的 `market.yml` 就是这样做的。
 
@@ -96,7 +98,7 @@ env:
 
 - 条目名规则、与 `skills/`、`plugins/` 不区分大小写不重名，与技能相同；
 - 条目目录下只能有 `market.yaml`、`README.md`、图标与 `server/`；入口文件必须在 `server/` 里；
-- 依赖清单：Node 有 `dependencies` 或 `optionalDependencies` 时必须有 `package-lock.json`，Python 的 `requirements.txt` 每行 `包名==版本`；
+- 依赖清单：Node 有 `dependencies` 或 `optionalDependencies` 时必须有 `package-lock.json`，Python 的 `requirements.txt` 每行 `包名==版本`（预装用 `--no-deps`，传递依赖也必须逐个列出并锁定）；
   运行时与清单不匹配（Node 带 `requirements.txt` 等）拒绝；
 - 预装副本（`--prebuilt <目录>/<arch>/<名>/`）里的源码必须与仓库逐字节一致，多出的文件只能在 `node_modules/`
   （Node）或 `site-packages/`（Python）下；

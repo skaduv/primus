@@ -1083,6 +1083,7 @@ export const strings = {
         envLoadFailed:
           "读取已保存的值失败：{message}。读取成功前不能安装、更新或保存，以免覆盖已保存的值。",
         envRetry: "重新读取",
+        changed: "这个 MCP 已被卸载或更新，请刷新后重试",
         envForTarget: "以下是 v{version} 需要的值，更新时一并保存；更新后可在这里修改。",
         plaintext:
           "填写的值以明文保存在本机（未加密），并写入 mcp.json；同一 Windows 账户下运行的其他程序可以读取。",

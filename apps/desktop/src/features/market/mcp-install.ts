@@ -2,8 +2,8 @@
 // env.json）；`mcp.json` 的服务器条目在这里合成（`@primus/protocol` 的 marketMcpServerEntry，与 CI 冒烟同一套写法），
 // 用 mcp-config.ts 的校验与合并写入，保留原文其余内容与键顺序：
 // - 识别“市场条目”：`mcp.json` 里与已安装记录同名、`args[0]` 在其安装目录内的 stdio 服务器；安装根目录变了
-//   （App 换了安装位置、数据随之迁移）时，`args[0]` 仍是旧的绝对路径，只要它是 `<旧目录>/<入口>`、且旧目录的最后
-//   几段（`users/<SID>/mcp/<名>`）与当前安装目录相同，也认作这个市场条目；
+//   （App 换了安装位置、数据随之迁移）时，`args[0]` 仍是旧的绝对路径，只有它在安装记录的 `installedDir`
+//   （薄壳安装时写下的目录）内才认作这个市场条目，不按路径结构猜；
 // - 安装：同名的手写服务器存在时拒绝（请用户先在 MCP 页签改名或删除）→ marketInstall → 保存填写的值（env.json，明文）
 //   → 写 `mcp.json`（版本冲突时重读重试一次；全新安装仍失败则卸载回滚）→ `mcp list` 测试连接；
 // - 更新 / 修复：同样写入，但保留用户在条目上改过的非启动字段（enabled、exposure、description、timeout 等），
@@ -54,22 +54,17 @@ function pathKey(p: string): string {
   return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 
-/** 识别归属用的安装记录字段：安装目录与入口文件（安装目录内的相对路径，`/` 分隔） */
-export type MarketOwner = Pick<MarketInstalled, "dir" | "entry">;
-
-/**
- * 安装目录的最后几段（`users/<SID>/mcp/<名>`）：安装根目录变了时旧路径的这几段不变，
- * 与入口文件一起作为认出旧路径条目的依据（手写的服务器不会恰好放在别处的同一结构里）
- */
-const OWNER_TAIL = 4;
-
 const segments = (p: string) => pathKey(p).split("/").filter(Boolean);
+
+/** 识别归属用的安装记录字段：当前安装目录与安装时记下的目录（App 换了安装位置后它仍是旧路径） */
+export type MarketOwner = Pick<MarketInstalled, "dir" | "installedDir">;
 
 /**
  * 服务器条目由这个市场安装启动时，返回它启动用的安装目录（原文写法），否则为 null：
  * - `args[0]` 在当前安装目录内：返回 `owner.dir`；
- * - 安装根目录变了：`args[0]` 是 `<旧目录>/<入口>`，旧目录的最后 4 段（`users/<SID>/mcp/<名>`）与当前安装目录相同，
- *   返回旧目录（对账据此把启动字段改到当前安装目录）。
+ * - 安装根目录变了：`args[0]` 在安装记录的 `installedDir`（薄壳安装时写下的绝对路径）内，返回它
+ *   （对账据此把启动字段改到当前安装目录）。
+ * 归属只认这两处记录，不按路径结构推断：别处同结构的手写副本不算，确认不了时不改写、不删除
  */
 export function launchDir(entry: unknown, owner: MarketOwner): string | null {
   if (!isRecord(entry) || !Array.isArray(entry.args) || typeof entry.args[0] !== "string")
@@ -77,21 +72,12 @@ export function launchDir(entry: unknown, owner: MarketOwner): string | null {
   const first = entry.args[0];
   // `.` / `..` 段会让路径跳出安装目录（如 `<目录>\..\other\x.mjs`）：不作为市场条目的依据
   if (first.split(/[\\/]/).some((p) => p === "." || p === "..")) return null;
-  if (pathKey(first).startsWith(`${pathKey(owner.dir)}/`)) return owner.dir;
-  const rel = segments(owner.entry ?? "");
-  const current = segments(owner.dir);
-  const parts = segments(first);
-  if (!rel.length || current.length < OWNER_TAIL || parts.length < rel.length + OWNER_TAIL)
-    return null;
-  if (parts.slice(-rel.length).join("/") !== rel.join("/")) return null;
-  const old = parts.slice(0, -rel.length);
-  if (old.slice(-OWNER_TAIL).join("/") !== current.slice(-OWNER_TAIL).join("/")) return null;
-  // 原文写法：去掉末尾的入口文件（每段前一个分隔符）
-  let cut = first.length;
-  for (let i = 0; i < rel.length; i++)
-    cut = Math.max(first.lastIndexOf("/", cut - 1), first.lastIndexOf("\\", cut - 1));
-  const dir = cut > 0 ? first.slice(0, cut) : "";
-  return segments(dir).join("/") === old.join("/") ? dir : null;
+  for (const dir of [owner.dir, owner.installedDir]) {
+    // 记录里的目录必须是绝对路径（盘符路径、UNC 或 / 开头）
+    if (!dir || !/^(?:[A-Za-z]:[\\/]|[\\/])/.test(dir)) continue;
+    if (pathKey(first).startsWith(`${pathKey(dir)}/`)) return dir;
+  }
+  return null;
 }
 
 /** 服务器条目是不是由这个市场安装启动的（见 launchDir） */
@@ -249,7 +235,7 @@ export function missingServers(text: string | null, installed: MarketInstalled[]
 }
 
 /**
- * `mcp.json` 里的启动参数（`args`、`cwd`）与已安装版本的模板不一致的市场 MCP（如更新时文件已换成新版本、写 `mcp.json`
+ * `mcp.json` 里的启动参数（`args`、`cwd`）与已安装版本的模板不一致、或缺了模板的必填环境变量的市场 MCP（如更新时文件已换成新版本、写 `mcp.json`
  * 却失败，条目还停在旧版本的参数上）：界面标为“已损坏”，修复即按模板重写。`templateFor` 给出已安装版本的模板，
  * 索引里没有该版本时返回 null（不判断）。应在 reconcileCommands 之后调用
  */
@@ -270,11 +256,36 @@ export function staleServers(
     const tpl = templateFor(inst);
     if (!entry || tpl?.transport !== "stdio" || !tpl.runtime || !tpl.entry) continue;
     const expected = marketMcpServerEntry(tpl, inst.dir, inst.command, {});
-    const same = (a: unknown, b: unknown) =>
-      JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
-    if (!same(entry.args, expected.args) || !same(entry.cwd, expected.cwd)) out.add(inst.name);
+    if (
+      !sameLaunchArgs(entry.args, expected.args) ||
+      !samePath(entry.cwd, expected.cwd) ||
+      lacksRequiredEnv(entry.env, tpl)
+    )
+      out.add(inst.name);
   }
   return out;
+}
+
+/** 两个路径（或都没有）按 Windows 的路径语义相同：不区分大小写、`\` 与 `/` 等价 */
+function samePath(a: unknown, b: unknown): boolean {
+  if (typeof a === "string" && typeof b === "string") return pathKey(a) === pathKey(b);
+  return a === undefined && b === undefined;
+}
+
+/** 启动参数相同：第一项是入口文件路径（按路径语义比较），其余固定参数逐项精确比较 */
+function sameLaunchArgs(a: unknown, b: unknown): boolean {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  return a.every((v, i) => (i === 0 ? samePath(v, b[0]) : v === b[i]));
+}
+
+/** 条目的 env 缺了模板声明为必填的变量（没有或为空）：只看有没有值，不比较、不显示值 */
+function lacksRequiredEnv(env: unknown, tpl: MarketMcpTemplate): boolean {
+  const values = isRecord(env) ? env : {};
+  return Object.entries(tpl.env ?? {}).some(([name, decl]) => {
+    if (!decl.required) return false;
+    const v = Object.hasOwn(values, name) ? values[name] : undefined;
+    return typeof v !== "string" || !v.trim();
+  });
 }
 
 /** 读出 mcp.json → 改写 → 按读出的版本写入；版本冲突时重读、再改写重试一次。`mutate` 返回 null 表示不用写 */
@@ -380,8 +391,7 @@ async function installLocked(
   // 先确认没有同名的手写服务器，免得装好文件才发现写不进 mcp.json
   // previous 可能是目录已丢失（missing）的记录：它的 mcp.json 条目算自己的，但失败时照样回滚
   const update = previous !== null && !previous.missing;
-  // 更新会先换掉已安装的文件：内置运行时缺失时写不进 mcp.json，旧版本也已删除，所以先拒绝
-  if (update && !previous.command) throw new Error(t.noRuntime);
+  // 目标版本要的内置运行时由薄壳在换文件前检查（缺失时 marketInstall 拒绝、不动已安装的版本）
   const before = await platform.mcpConfigRead();
   const conflict = installConflict(
     before.text,
@@ -464,7 +474,10 @@ async function uninstallLocked(
  * 两处不会一新一旧
  */
 export async function saveMarketEnv(
-  platform: Pick<Platform, "marketEnvGet" | "marketEnvSet" | "mcpConfigRead" | "mcpConfigWrite">,
+  platform: Pick<
+    Platform,
+    "marketEnvGet" | "marketEnvSet" | "marketInstalledList" | "mcpConfigRead" | "mcpConfigWrite"
+  >,
   inst: MarketInstalled,
   version: MarketVersion,
   values: Record<string, string>,
@@ -474,6 +487,11 @@ export async function saveMarketEnv(
   if (missing.length) throw new Error(fill(t.missingEnv, { names: missing.join("、") }));
   const saved = envValues(template, values);
   await withMarketLock(inst.name, async () => {
+    // 排队期间可能已被卸载或更新：按当前的安装记录确认，变了就不保存（免得重建已删除的条目或用错版本的模板）
+    const now = (await platform.marketInstalledList()).find(
+      (i) => i.kind === "mcp" && i.name === inst.name && !i.missing,
+    );
+    if (!now || now.version !== inst.version || now.dir !== inst.dir) throw new Error(t.changed);
     const old = await platform.marketEnvGet(inst.name);
     await platform.marketEnvSet(inst.name, saved);
     try {

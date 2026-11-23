@@ -7,6 +7,7 @@ import { parseMarketIndex } from "../packages/protocol/src/market.ts";
 import {
   archivePathOk,
   buildMarket,
+  caseCollisions,
   deterministicZip,
   MarketError,
   parseArgs,
@@ -18,6 +19,17 @@ const dirs: string[] = [];
 afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
+
+/** Windows 普通账户没有建符号链接的权限（EPERM）：建不了时返回 false，由调用处跳过依赖链接的断言 */
+function linkOrSkip(target: string, path: string): boolean {
+  try {
+    symlinkSync(target, path);
+    return true;
+  } catch (e) {
+    if (process.platform === "win32" && (e as NodeJS.ErrnoException).code === "EPERM") return false;
+    throw e;
+  }
+}
 
 function repo(files: Record<string, string>): string {
   const root = mkdtempSync(join(tmpdir(), "primus-market-"));
@@ -236,7 +248,8 @@ describe("build-market：生成索引与安装包（ADR 0024 第 6 节）", () =
 
   it("拒绝链接", () => {
     const root = repo(skill("alpha"));
-    symlinkSync("/etc/hostname", join(root, "skills/alpha/link.md"));
+    const target = repo({ "hostname.txt": "x" });
+    if (!linkOrSkip(join(target, "hostname.txt"), join(root, "skills/alpha/link.md"))) return;
     expect(errorsOf(() => buildMarket({ root, generatedAt: 1 }))).toEqual([
       expect.stringContaining("link.md 是链接"),
     ]);
@@ -549,10 +562,11 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
     expect(paths).toContain("node_modules/n/.data/schema.json");
     expect(paths.some((p) => p.includes(".bin") || p === ".npmrc")).toBe(false);
 
-    const clash = repo(mcp("clash", { files: { "server/Lib.js": "a", "server/lib.js": "b" } }));
-    expect(errorsOf(() => buildMarket({ root: clash, generatedAt: 1 })).join("\n")).toContain(
-      "只差大小写",
-    );
+    // 用内存里的路径检查：Windows 默认不区分大小写，夹具写不出两个只差大小写的文件
+    expect(caseCollisions(["server/Lib.js", "server/index.mjs", "server/lib.js"])).toEqual([
+      ["server/lib.js", "server/Lib.js"],
+    ]);
+    expect(caseCollisions(["a/b.js", "a/c.js"])).toEqual([]);
   });
 
   it("安装包路径按薄壳的解压规则检查；条目根目录的链接拒绝", () => {
@@ -561,16 +575,18 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
     expect(archivePathOk(`${"a/".repeat(520)}x.js`)).toBe(false);
     for (const bad of ["a/../b", "/a", "a//b", "con.txt", "x/LPT1", "a.", "a ", "a:b", "a\u0085b"])
       expect(archivePathOk(bad), bad).toBe(false);
-    const root = repo(mcp("bad", { files: { "server/aux.js": "x" } }));
+    // 生成器确实用这套规则拦截：Windows 上建不出设备名文件（aux.js），改用各平台都能建的 C1 控制字符（U+0085）
+    const c1 = "server/a\u0085b.js";
+    const root = repo(mcp("bad", { files: { [c1]: "x" } }));
     expect(errorsOf(() => buildMarket({ root, generatedAt: 1 })).join("\n")).toContain(
       "不能被安装器解压",
     );
     const linked = repo(mcp("linked"));
     const outside = repo({ "secret.txt": "外部文件" });
-    symlinkSync(join(outside, "secret.txt"), join(linked, "mcp/linked/README.md"));
-    expect(errorsOf(() => buildMarket({ root: linked, generatedAt: 1 })).join("\n")).toContain(
-      "README.md 是链接",
-    );
+    if (linkOrSkip(join(outside, "secret.txt"), join(linked, "mcp/linked/README.md")))
+      expect(errorsOf(() => buildMarket({ root: linked, generatedAt: 1 })).join("\n")).toContain(
+        "README.md 是链接",
+      );
   });
 
   it("仓库里的官方条目都能通过构建（含示例 MCP）", () => {

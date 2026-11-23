@@ -11,7 +11,9 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use super::install::{InstallRecord, InstalledEntry, kind_dir, read_record, remove_record_last};
+use super::install::{
+    InstallRecord, InstalledEntry, kind_dir, mark_discarded, read_record, remove_record_last,
+};
 use super::*;
 
 /// `env.json` 的文件名（在市场缓存目录下）。
@@ -157,9 +159,11 @@ fn leftover(file_name: &str) -> Option<(&str, Leftover)> {
 /// 启动对账（文件层面，薄壳启动时调用一次）：恢复替换中断前的旧版本、删除残留的临时目录与暂存。
 ///
 /// 只处理带匹配 `install.json`（类别与名字都对）的临时目录：真实的替换与卸载残留都带着它（删除时它最后删），
-/// 恰好同名的用户目录原样保留。先恢复中断的替换，再处理卸载残留：MCP 卸载中断（目录已改名、`env.json` 里的值
-/// 还没清）时，若当前没有同名的市场安装、也没有待恢复的旧版本，先幂等地清掉它保存的值，成功后才删目录；
-/// 清不掉就留着目录，下次启动再试。
+/// 恰好同名的用户目录原样保留。替换残留分三种：已标记为已取代（`.discarded-` 名字或 [`DISCARDED_FILE`] 标记）的
+/// 只删不恢复；正式目录不在的（新版本没就位）恢复成正式安装；正式目录在的（新版本已就位、旧版本没来得及标记）
+/// 先持久标记再删，标记不成就留着。再处理卸载残留：MCP 卸载中断（目录已改名、`env.json` 里的值还没清）时，
+/// 正式目录是市场安装就只删残留（值归它）；没有同名安装、也没有待恢复的旧版本时先幂等地清掉保存的值，
+/// 成功后才删目录；其余情况（待恢复、归属不明、清不掉）留着残留，下次启动再试。
 pub(crate) fn reconcile(dirs: &MarketDirs) -> Reconciled {
     let mut done = Reconciled::default();
     for kind in ["skill", "mcp"] {
@@ -175,8 +179,12 @@ pub(crate) fn reconcile(dirs: &MarketDirs) -> Reconciled {
             .flatten()
             .filter_map(|item| {
                 let file_name = item.file_name().to_string_lossy().into_owned();
-                let (name, which) = leftover(&file_name)?;
+                let (name, mut which) = leftover(&file_name)?;
                 let path = item.path();
+                // 替换已完成、只是旧版本没能改名的：按“已取代”处理，只删不恢复
+                if which == Leftover::Replaced && path.join(DISCARDED_FILE).exists() {
+                    which = Leftover::Discarded;
+                }
                 (path.is_dir() && owned(&path, name)).then(|| (which, name.to_owned(), path))
             })
             .collect();
@@ -184,32 +192,50 @@ pub(crate) fn reconcile(dirs: &MarketDirs) -> Reconciled {
         items.sort();
         for (which, name, path) in &items {
             let target = parent.join(name);
+            let present = fs::symlink_metadata(&target).is_ok();
+            let mut doomed = path.clone();
             match which {
-                Leftover::Replaced if fs::symlink_metadata(&target).is_err() => {
-                    match fs::rename(path, &target) {
+                Leftover::Replaced if !present => {
+                    // 新版本没就位、旧版本也没标记为已取代：替换中断，恢复完整的旧版本
+                    match rename(path, &target) {
                         Ok(()) => done.restored += 1,
                         Err(e) => eprintln!("[market] 恢复 {} 失败：{e}", path.display()),
                     }
                     continue;
                 }
+                Leftover::Replaced => {
+                    // 新版本已就位、旧版本还没标记：先持久标记为已取代再删，标记不成就整个留着，下次启动再试
+                    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+                    let discarded =
+                        parent.join(file_name.replacen(REPLACED_MARK, DISCARDED_MARK, 1));
+                    match mark_discarded(path, discarded) {
+                        Ok(p) => doomed = p,
+                        Err(e) => {
+                            eprintln!("[market] 标记 {} 失败，原样保留：{e}", path.display());
+                            continue;
+                        }
+                    }
+                }
                 Leftover::Removed if kind == "mcp" => {
-                    // 卸载后又重新安装了同名条目（或还有没恢复成功的旧版本）时，env.json 里是它的值，不清
+                    // 卸载记录留到确认有正式的市场安装（值归它）或已清掉保存的值为止：还有没恢复成功的旧版本、
+                    // 或正式目录在却读不出安装记录（确认不了归属）时，值与残留都保留，下次启动再看
                     let pending = items
                         .iter()
                         .any(|(w, n, p)| *w == Leftover::Replaced && n == name && p.is_dir());
-                    if !owned(&target, name)
-                        && !pending
-                        && let Err(e) = env_set(dirs, name, &BTreeMap::new())
-                    {
+                    if pending || (present && !owned(&target, name)) {
+                        eprintln!("[market] {name} 的安装状态待定，保留卸载残留");
+                        continue;
+                    }
+                    if !present && let Err(e) = env_set(dirs, name, &BTreeMap::new()) {
                         eprintln!("[market] 清除 {name} 保存的环境变量失败，下次启动重试：{e}");
                         continue;
                     }
                 }
                 _ => {}
             }
-            match remove_record_last(path) {
+            match remove_record_last(&doomed) {
                 Ok(()) => done.cleaned += 1,
-                Err(e) => eprintln!("[market] 清理 {} 失败：{e}", path.display()),
+                Err(e) => eprintln!("[market] 清理 {} 失败：{e}", doomed.display()),
             }
         }
     }
@@ -302,6 +328,7 @@ pub(super) fn orphans(dirs: &MarketDirs) -> Vec<InstalledEntry> {
                 runtime: None,
                 entry: None,
                 server: Some(server),
+                installed_dir: None,
                 name,
             },
             broken: true,

@@ -294,7 +294,8 @@ export function McpSettings() {
         : null;
       if (!entry || !target) throw new Error(strings.settings.market.statusHint.incompatible);
       const platform = await getPlatform();
-      const values = await platform.marketEnvGet(inst.name).catch(() => ({}));
+      // 读不出已保存的值时不当作空值更新（会覆盖它们）：报错，由用户重试
+      const values = await platform.marketEnvGet(inst.name);
       await installMarketMcp(platform, entry, target, values, inst);
       await Promise.all([reload(), loadMarket()]);
       setReport(null);
@@ -316,8 +317,29 @@ export function McpSettings() {
     setPendingDelete(null);
     if (!s) return;
     const inst = records.get(s.name);
-    if (inst) void uninstallMarket(inst);
-    else void run(s.name, tm.saveFailed, () => save((text) => removeServer(text, s.name)));
+    if (inst) {
+      void uninstallMarket(inst);
+      return;
+    }
+    void run(s.name, tm.saveFailed, async () => {
+      // 市场状态还没读到（或读取失败）时先确认来源：市场安装的服务器要走卸载（删目录与保存的值），不能只删配置；
+      // 确认不了来源就报错，由用户重试
+      if (!market) {
+        const platform = await getPlatform();
+        const found = marketRecords(
+          fileRef.current?.text ?? null,
+          await platform.marketInstalledList(),
+        ).get(s.name);
+        if (found) {
+          await uninstallMarketMcp(platform, found);
+          await Promise.all([reload(), loadMarket()]);
+          setReport(null);
+          setNotice(fill(tmk.uninstalled, { name: found.name }));
+          return;
+        }
+      }
+      await save((text) => removeServer(text, s.name));
+    });
   };
 
   if (!file && !loadError) return <p className="text-sm text-muted">{tm.loading}</p>;

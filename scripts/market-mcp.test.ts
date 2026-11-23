@@ -1,4 +1,5 @@
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -314,7 +315,9 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
     const out = join(temp(), "prebuilt");
     prepare({ root: repoRoot, arch: "x64", runtimeDir: "R", out, run: () => {} });
     const runtimeDir = temp();
-    symlinkSync(process.execPath, join(runtimeDir, "node.exe"));
+    // Windows 上普通账户不能建符号链接：复制一份
+    if (process.platform === "win32") copyFileSync(process.execPath, join(runtimeDir, "node.exe"));
+    else symlinkSync(process.execPath, join(runtimeDir, "node.exe"));
     const core = temp();
     const list = JSON.stringify({
       servers: ["datetime", "amap-weather"].map((name) => ({

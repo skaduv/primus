@@ -275,6 +275,7 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
           entry: "index.mjs",
           server: name,
           command: MOCK_NODE_EXE,
+          installedDir: entry.dir,
         });
       installed.set(name, entry);
       return structuredClone(entry);

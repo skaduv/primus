@@ -93,6 +93,8 @@ jobs:
         with:
           name: market-prebuilt-${{ matrix.arch }}
           path: market-prebuilt/${{ matrix.arch }}
+          # 依赖里 . 开头的运行时数据（如 node_modules/x/.data）要一起进工件；生成器另行排除 .bin
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 3
 

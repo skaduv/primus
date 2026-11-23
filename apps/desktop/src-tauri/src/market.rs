@@ -120,6 +120,30 @@ const REPLACED_MARK: &str = ".replaced-";
 const REMOVED_MARK: &str = ".removed-";
 /// 替换成功后、删除旧版本前先改成的名字：`.<名>.discarded-<编号>`（已被新版本取代，对账只删不恢复）。
 const DISCARDED_MARK: &str = ".discarded-";
+/// 改不成 `.discarded-` 名字时写进旧版本目录的标记文件：替换已经完成，对账只删不恢复。
+const DISCARDED_FILE: &str = ".primus-discarded";
+
+/// 单测注入的故障：目标文件名含其中任一片段的改名、写入失败（与进程权限无关，结果确定）。
+#[cfg(test)]
+pub(super) mod fault {
+    use std::cell::RefCell;
+    thread_local! {
+        pub(crate) static FAIL: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+    pub(crate) fn hit(path: &std::path::Path) -> bool {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        FAIL.with(|f| f.borrow().iter().any(|m| name.contains(m)))
+    }
+}
+
+/// 市场目录的改名（单测可注入失败）。
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if fault::hit(to) {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    fs::rename(from, to)
+}
 
 /// 市场用到的目录与内置运行时（目录都在 `users/<SID>/` 之下，同一卷）。
 #[derive(Debug, Clone)]
