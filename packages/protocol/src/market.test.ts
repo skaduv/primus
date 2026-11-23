@@ -1,14 +1,21 @@
 import { describe, expect, it } from "vitest";
 import {
   compareSemVer,
+  isReservedEnvName,
   isSafeAssetName,
   isSafeRelativePath,
   isVersionCompatible,
+  joinInstallPath,
   localized,
   type MarketEntry,
+  type MarketMcpTemplate,
+  marketMcpServerEntry,
+  missingRequiredEnv,
+  packageForArch,
   parseMarketIndex,
   recommendedVersion,
   satisfiesRange,
+  versionPackages,
 } from "./market.ts";
 
 const sha = "a".repeat(64);
@@ -240,5 +247,161 @@ describe("版本规则", () => {
     expect(localized({ en: "Docs", zh: "文档" })).toBe("文档");
     expect(localized({ en: "Docs" })).toBe("Docs");
     expect(localized(undefined)).toBe("");
+  });
+});
+
+describe("MCP 条目（ADR 0024 M2）", () => {
+  const pkg = (arch: string) => ({ file: `mcp-demo-1.0.0-${arch}.zip`, size: 10, sha256: sha });
+  const mcpVersion = (extra: Record<string, unknown>) => ({
+    version: "1.0.0",
+    publishTimestamp: 1,
+    packages: { x64: pkg("x64"), arm64: pkg("arm64") },
+    mcp: {
+      transport: "stdio",
+      runtime: "node",
+      entry: "server/index.mjs",
+      args: ["--stdio"],
+      env: {
+        DEMO_KEY: {
+          required: true,
+          secret: true,
+          label: { zh: "Key" },
+          description: { zh: "在控制台申请" },
+          helpUrl: "https://example.com/key",
+        },
+        DEMO_REGION: { required: false },
+      },
+    },
+    ...extra,
+  });
+  const indexWith = (...versions: Record<string, unknown>[]) => ({
+    format: 1,
+    id: "official",
+    title: { zh: "市场" },
+    generatedAt: 1,
+    entries: versions.map((v, i) => ({
+      name: `demo${i}`,
+      kind: "mcp",
+      title: { zh: "演示" },
+      versions: [v],
+    })),
+  });
+
+  it("按架构的安装包、固定参数与环境变量声明", () => {
+    const r = parseMarketIndex(indexWith(mcpVersion({})), { strict: true });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    const v = r.index.entries[0].versions[0];
+    expect(v.package).toBeUndefined();
+    expect(Object.keys(v.packages ?? {})).toEqual(["x64", "arm64"]);
+    expect(v.mcp?.args).toEqual(["--stdio"]);
+    expect(v.mcp?.env?.DEMO_KEY).toEqual({
+      required: true,
+      secret: true,
+      label: { zh: "Key" },
+      description: { zh: "在控制台申请" },
+      helpUrl: "https://example.com/key",
+    });
+    expect(v.mcp?.env?.DEMO_REGION).toEqual({ required: false });
+    expect(versionPackages(v).map((p) => p.file)).toEqual([
+      "mcp-demo-1.0.0-x64.zip",
+      "mcp-demo-1.0.0-arm64.zip",
+    ]);
+    expect(packageForArch(v, "arm64")?.file).toBe("mcp-demo-1.0.0-arm64.zip");
+    expect(packageForArch(v, null)).toBeNull();
+    expect(packageForArch({ ...v, packages: { x64: pkg("x64") } }, "arm64")).toBeNull();
+  });
+
+  it("未知架构忽略；非法的安装包、参数与环境变量声明使条目被跳过", () => {
+    const ok = parseMarketIndex(
+      indexWith(mcpVersion({ packages: { x64: pkg("x64"), riscv64: pkg("riscv64") } })),
+      { strict: true },
+    );
+    expect(ok.ok && Object.keys(ok.index.entries[0].versions[0].packages ?? {})).toEqual(["x64"]);
+    const bad = [
+      mcpVersion({ packages: {} }),
+      mcpVersion({ packages: { riscv64: pkg("riscv64") } }),
+      mcpVersion({ packages: { x64: { ...pkg("x64"), sha256: "x" } } }),
+      mcpVersion({ package: pkg("any") }), // package 与 packages 同时出现
+      mcpVersion({ mcp: { transport: "stdio", runtime: "node", entry: "a.js", args: "--x" } }),
+      mcpVersion({ mcp: { transport: "stdio", runtime: "node", entry: "a.js", args: ["a\nb"] } }),
+      mcpVersion({ mcp: { transport: "stdio", runtime: "ruby", entry: "a.js" } }),
+      mcpVersion({ mcp: { transport: "stdio", runtime: "node", entry: "../a.js" } }),
+      mcpVersion({
+        mcp: { transport: "stdio", runtime: "node", entry: "a.js", env: { PATH: {} } },
+      }),
+      mcpVersion({
+        mcp: { transport: "stdio", runtime: "node", entry: "a.js", env: { primus_x: {} } },
+      }),
+      mcpVersion({
+        mcp: { transport: "stdio", runtime: "node", entry: "a.js", env: { K: { secret: "yes" } } },
+      }),
+    ];
+    const r = parseMarketIndex(indexWith(...bad));
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.index.entries).toEqual([]);
+    expect(r.warnings.length).toBeGreaterThanOrEqual(bad.length);
+    // 技能不能按架构出包
+    const skill = indexWith(mcpVersion({}));
+    (skill.entries[0] as Record<string, unknown>).kind = "skill";
+    const s = parseMarketIndex(skill);
+    expect(s.ok && s.index.entries.length).toBe(0);
+  });
+
+  it("保留的环境变量名", () => {
+    for (const n of ["PRIMUS_PYTHON_PACKAGES", "primus_x", "Path", "NODE_OPTIONS", "PYTHONHOME"])
+      expect(isReservedEnvName(n)).toBe(true);
+    for (const n of ["AMAP_KEY", "GITHUB_TOKEN", "PRIMUSX"])
+      expect(isReservedEnvName(n)).toBe(false);
+  });
+
+  const template: MarketMcpTemplate = {
+    transport: "stdio",
+    runtime: "node",
+    entry: "server/index.mjs",
+    args: ["--stdio"],
+    env: { KEY: { required: true, secret: true }, REGION: { required: false } },
+    exposure: "codemode",
+  };
+
+  it("必填环境变量", () => {
+    expect(missingRequiredEnv(template, {})).toEqual(["KEY"]);
+    expect(missingRequiredEnv(template, { KEY: "  " })).toEqual(["KEY"]);
+    expect(missingRequiredEnv(template, { KEY: "k" })).toEqual([]);
+    expect(missingRequiredEnv({ transport: "stdio" }, {})).toEqual([]);
+  });
+
+  it("合成 mcp.json 条目：Windows 路径、只带声明过且非空的变量", () => {
+    const dir = "C:\\Primus\\data\\users\\S-1\\mcp\\demo";
+    expect(joinInstallPath(dir, "server/index.mjs")).toBe(`${dir}\\server\\index.mjs`);
+    expect(joinInstallPath("/u/mcp/demo/", "a/b.js")).toBe("/u/mcp/demo/a/b.js");
+    const entry = marketMcpServerEntry(template, dir, "C:\\Primus\\resources\\runtime\\node.exe", {
+      KEY: "sk-test",
+      REGION: "",
+      EXTRA: "dropped",
+    });
+    expect(entry).toEqual({
+      command: "C:\\Primus\\resources\\runtime\\node.exe",
+      args: [`${dir}\\server\\index.mjs`, "--stdio"],
+      cwd: dir,
+      env: { KEY: "sk-test" },
+      exposure: "codemode",
+    });
+    const py = marketMcpServerEntry(
+      { transport: "stdio", runtime: "python", entry: "server.py" },
+      "/u/mcp/py",
+      "/rt/python/python",
+      {},
+    );
+    expect(py).toEqual({
+      command: "/rt/python/python",
+      args: ["/u/mcp/py/server.py"],
+      cwd: "/u/mcp/py",
+      env: { PRIMUS_PYTHON_PACKAGES: "/u/mcp/py/site-packages" },
+    });
+    expect(() =>
+      marketMcpServerEntry({ transport: "http", url: "https://x.example" }, dir, "node", {}),
+    ).toThrow();
   });
 });
