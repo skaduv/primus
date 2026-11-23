@@ -128,6 +128,8 @@ export function MarketView() {
 
   /** 最近一次读到的索引：对账时据此找已安装版本的模板 */
   const indexRef = useRef<MarketIndex | null>(null);
+  /** 最近一次提交的已安装记录：配置读取失败时据此保留仍对应同一次安装的已知损坏标记 */
+  const installedRef = useRef<ReadonlyMap<string, MarketInstalled>>(new Map());
   /** 已安装列表的代次：每次开始读列表前加一，只有最新一次的结果能提交 */
   const listGen = useRef(0);
   /** 正在进行的安装、卸载或保存（同步加锁：第一次 await 之前就拒绝重复操作） */
@@ -141,7 +143,10 @@ export function MarketView() {
     // 只提交最新一次读到的列表：读完列表后又有安装 / 卸载（会重新读列表）时，旧快照作废，也不再拿它改写 mcp.json
     const stale = () => gen !== listGen.current;
     if (stale()) return;
-    setInstalled(new Map(list.map((e) => [e.name, e])));
+    const prevInstalled = installedRef.current;
+    const nextInstalled = new Map(list.map((e) => [e.name, e]));
+    installedRef.current = nextInstalled;
+    setInstalled(nextInstalled);
     if (!list.some((e) => e.kind === "mcp")) {
       setLostServers(new Set());
       return;
@@ -152,12 +157,38 @@ export function MarketView() {
       // 只记错误类型：解析 mcp.json 的错误说明可能带出原文片段（其中有明文保存的 Key）
       console.warn(fill(tm.reconcileFailed, { message: e instanceof Error ? e.name : "" }));
     }
-    const file = await platform.mcpConfigRead().catch(() => null);
-    if (stale()) return;
-    if (!file) {
-      setLostServers(new Set());
+    let file: Awaited<ReturnType<Platform["mcpConfigRead"]>>;
+    try {
+      file = await platform.mcpConfigRead();
+    } catch (e) {
+      if (stale()) return;
+      // 配置读取失败不能证明条目已恢复：保留仍对应同一次安装的已知损坏状态，并提示用户重试
+      setLostServers((prev) => {
+        const kept = new Set<string>();
+        for (const name of prev) {
+          const oldRec = prevInstalled.get(name);
+          const curRec = nextInstalled.get(name);
+          if (
+            oldRec &&
+            curRec &&
+            curRec.kind === "mcp" &&
+            !curRec.missing &&
+            oldRec.version === curRec.version &&
+            oldRec.dir === curRec.dir &&
+            oldRec.installId === curRec.installId
+          ) {
+            kept.add(name);
+          }
+        }
+        return kept;
+      });
+      setActionError({
+        title: tm.configCheckFailed,
+        message: errorText(e, tm.configCheckFailed),
+      });
       return;
     }
+    if (stale()) return;
     const lost = missingServers(file.text, list);
     const index = indexRef.current;
     const templateFor = (inst: MarketInstalled) =>

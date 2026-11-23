@@ -635,7 +635,12 @@ async function installLocked(
   const values = given ?? (await platform.marketEnvGet(entry.name));
   const missing = missingRequiredEnv(template, values);
   if (missing.length) throw new Error(fill(t.missingEnv, { names: missing.join("、") }));
-  const saved = envValues(template, values);
+  const rawSaved = envValues(template, values);
+  // 应用迁移后未先对账就更新：用安装记录中的旧目录迁移已保存的环境路径，避免写入旧路径且 marketConfigMark 清掉 previousDirs 后无法再迁移
+  const saved =
+    cur && !cur.missing
+      ? (rebaseEnvValues(rawSaved, migrationSources(cur), cur.dir) ?? rawSaved)
+      : rawSaved;
   // 值能否存进 env.json（含整个文件的上限）由薄壳在换文件之前校验：装好新版本才被拒绝会让更新停在半路
   await platform.marketEnvCheck(entry.name, saved);
   // 先确认没有同名的手写服务器（用户级与共享的 ~/.agents/mcp.json），写进去也不超过 mcp.json 的大小上限，
@@ -791,8 +796,11 @@ export async function saveMarketEnv(
     const now = await currentRecord(platform, inst.name);
     if (!now || now.missing || now.configPending || !sameInstall(now, inst))
       throw new Error(t.changed);
-    // 条目必须仍属于这个安装（否则请修复），确认后才开始改
-    if (!marketServerEntry((await platform.mcpConfigRead()).text, now)) throw new Error(t.changed);
+    // 条目必须仍属于这个安装（否则请修复），且写入后的 mcp.json 不超过 1 MiB，确认后才标记待写或写 env.json
+    const before = await platform.mcpConfigRead();
+    if (!marketServerEntry(before.text, now)) throw new Error(t.changed);
+    if (utf8Length(applyMarketEnv(before.text, now, template, saved)) > MCP_JSON_LIMIT)
+      throw new Error(t.mcpJsonTooLarge);
     // 值能否存进 env.json 先校验（不标记、不改任何东西）
     await platform.marketEnvCheck(inst.name, saved);
     await platform.marketConfigMark(inst.name, now.installId ?? "", true);

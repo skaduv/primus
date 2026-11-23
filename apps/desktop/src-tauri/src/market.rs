@@ -124,14 +124,18 @@ const OPS_DIR: &str = "ops";
 #[cfg(test)]
 pub(super) mod fault {
     use std::cell::{Cell, RefCell};
+    /// 专用模拟崩溃载荷，供测试只捕获指定故障点的恐慌，不吞掉其他意外恐慌。
+    pub(crate) struct CrashPoint(pub(crate) &'static str);
     thread_local! {
         pub(crate) static FAIL: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
         pub(crate) static CRASH: Cell<Option<&'static str>> = const { Cell::new(None) };
     }
     pub(crate) fn step(point: &str) -> std::io::Result<()> {
-        if CRASH.with(Cell::get) == Some(point) {
+        if let Some(expected) = CRASH.with(Cell::get)
+            && expected == point
+        {
             CRASH.with(|c| c.set(None));
-            panic!("模拟崩溃：{point}");
+            std::panic::panic_any(CrashPoint(expected));
         }
         if FAIL.with(|f| f.borrow().contains(&point)) {
             return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
@@ -420,12 +424,12 @@ fn write_durable(file: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
     fs::File::open(dir).and_then(|d| d.sync_all())
 }
 
 #[cfg(windows)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     // FILE_FLAG_BACKUP_SEMANTICS：打开目录句柄所必需
     let _ = fs::OpenOptions::new()

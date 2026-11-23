@@ -82,7 +82,10 @@ pub(crate) fn env_set(
 ) -> Result<(), MarketError> {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(text) = next_env_file(dirs, name, values)? {
-        write_atomic(&env_path(dirs), &text)?;
+        write_durable(&env_path(dirs), &text)?;
+    } else if values.is_empty() && dirs.cache.is_dir() {
+        // 若上次清值已完成改名但在同步目录时失败，重试读到相同内容也重新确认目录持久化
+        sync_dir(&dirs.cache)?;
     }
     Ok(())
 }
@@ -119,8 +122,12 @@ fn next_env_file(
         }
     }
     let mut all = read_env_file(dirs)?;
+    // 条目名在市场内不区分大小写唯一：清值（卸载，含 Windows 下 mcp.json 路径拼写大小写不同的 missing 条目）
+    // 时按大小写不敏感移除对应键，避免明文保存值残留
     let changed = if values.is_empty() {
-        all.remove(name).is_some()
+        let before = all.len();
+        all.retain(|k, _| !k.eq_ignore_ascii_case(name));
+        all.len() != before
     } else {
         all.insert(name.to_owned(), values.clone()).as_ref() != Some(values)
     };

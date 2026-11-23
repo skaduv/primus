@@ -144,6 +144,18 @@ describe("条目状态与兼容性", () => {
     ).toBe("broken");
     const lost = new Map([["amap-weather", { ...mcp, missing: true }]]);
     expect(entryState(amap, lost, "0.1.7").status).toBe("broken");
+    // 远程 http 传输的 MCP 版本不参与推荐（安装流程只支持 stdio）
+    const httpOnly = {
+      ...amap,
+      versions: amap.versions.map((v) => ({
+        ...v,
+        mcp: { transport: "http" as const, url: "https://example.com/mcp" },
+      })),
+    };
+    expect(entryState(httpOnly, none, "0.1.7", { arch: "x64" })).toMatchObject({
+      status: "incompatible",
+      target: null,
+    });
     // 插件仍未支持
     expect(entryState({ ...amap, kind: "plugin" }, none, "0.1.7").status).toBe("unsupported");
   });

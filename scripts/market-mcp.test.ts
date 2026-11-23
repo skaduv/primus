@@ -499,6 +499,30 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
       "mcp/clock/server/index.mjs": server1,
     });
     const planX64 = smokePlan({ root, arch: "x64", previous: pub2.index });
+    // __proto__ 作为合法条目名同样能按当前版本精确定位（不因原型链丢键回退到历史首项）
+    const protoRoot = temp();
+    write(protoRoot, {
+      "mcp/__proto__/market.yaml": yaml("1.0.0", ""),
+      "mcp/__proto__/server/index.mjs": server1,
+    });
+    const protoPub1 = buildMarket({ root: protoRoot, generatedAt: 1 });
+    write(protoRoot, {
+      "mcp/__proto__/market.yaml": yaml("2.0.0", "arch: [x64]\n"),
+      "mcp/__proto__/server/index.mjs": server2,
+    });
+    const protoPub2 = buildMarket({ root: protoRoot, generatedAt: 2, previous: protoPub1.index });
+    write(protoRoot, {
+      "mcp/__proto__/market.yaml": yaml("1.0.0", ""),
+      "mcp/__proto__/server/index.mjs": server1,
+    });
+    expect(
+      smokePlan({ root: protoRoot, arch: "arm64", previous: protoPub2.index })[0],
+    ).toMatchObject({
+      name: "__proto__",
+      version: "1.0.0",
+      pkg: { file: "mcp-__proto__-1.0.0-arm64.zip" },
+      zip: null,
+    });
     const planArm64 = smokePlan({ root, arch: "arm64", previous: pub2.index });
     expect(planX64[0]).toMatchObject({
       name: "clock",
@@ -528,18 +552,24 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
       "mcp/py/market.yaml":
         "title: Py\ndescription: x\nversion: 1.0.0\ncategory: dev\nruntime: python\nentry: app.py\n",
       "mcp/py/server/app.py": "print(1)\n",
-      "mcp/py/server/requirements.txt": "mcp>=1.0\n",
+      "mcp/py/server/requirements.txt": "# 注释\nhttps://user:secret-token@example.com/pkg.whl\n",
     });
     const ran: string[] = [];
-    expect(() =>
+    let errMsg = "";
+    try {
       prepare({
         root: bad,
         arch: "x64",
         runtimeDir: "R",
         out: join(temp(), "out"),
         run: (cmd: string) => ran.push(cmd),
-      }),
-    ).toThrow("包名==版本");
+      });
+    } catch (e) {
+      errMsg = e instanceof Error ? e.message : String(e);
+    }
+    expect(errMsg).toContain("第 2 行");
+    expect(errMsg).toContain("包名==版本");
+    expect(errMsg).not.toContain("secret-token");
     expect(ran).toEqual([]);
 
     const ok = temp();

@@ -141,8 +141,10 @@ export function smokePlan({ root, prebuilt, arch, previous }) {
   return index.entries
     .filter((e) => e.kind === "mcp")
     .map((e) => {
-      const currentVer = currentVersions[e.name];
-      const v = e.versions.find((x) => x.version === currentVer) ?? e.versions[0];
+      const currentVer = currentVersions.get(e.name);
+      if (!currentVer) throw new Error(`发布计划缺少 MCP 条目 ${e.name} 的当前版本`);
+      const v = e.versions.find((x) => x.version === currentVer);
+      if (!v) throw new Error(`发布计划的索引中找不到 ${e.name} ${currentVer}`);
       const pkg = v.packages[arch];
       return {
         name: e.name,
@@ -198,10 +200,10 @@ export function prepare({ root, arch, runtimeDir, out, run = runSync }) {
     if (runtime === "python") {
       const req = join(dest, "requirements.txt");
       if (existsSync(req)) {
-        const { invalid } = parsePythonRequirements(readText(req));
-        if (invalid.length)
+        const { invalidLines } = parsePythonRequirements(readText(req));
+        if (invalidLines.length)
           throw new Error(
-            `mcp/${name}/server/requirements.txt 的“${invalid[0]}”应写成 包名==版本（锁定精确版本）`,
+            `mcp/${name}/server/requirements.txt 第 ${invalidLines[0]} 行应写成 包名==版本（锁定精确版本）`,
           );
       }
     }
@@ -270,6 +272,7 @@ export function smokeStdio(entry, timeoutMs = SMOKE_TIMEOUT_MS) {
     );
     const send = (msg) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
     child.on("error", (e) => finish(new Error(`无法启动：${e.message}`)));
+    child.stdin.on("error", (e) => finish(new Error(`无法写入 stdin：${e.message}`)));
     // 等 close（而非 exit）：保证 stdout / stderr 的 data 与 end 全部派发完后再判定进程提前退出，
     // 避免缺少换行结尾的残余帧与 exit 竞态
     child.on("close", (code) => {

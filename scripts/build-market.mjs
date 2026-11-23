@@ -568,26 +568,29 @@ function mcpDeps(serverDir, runtime, fail) {
   }
   if (has("package.json")) fail("Python 运行时的 MCP 不能有 package.json");
   if (!has("requirements.txt")) return false;
-  const { lines, invalid } = parsePythonRequirements(
+  const { lines, invalidLines } = parsePythonRequirements(
     readFileSync(join(serverDir, "requirements.txt"), "utf8"),
   );
-  for (const line of invalid)
-    fail(`server/requirements.txt 的“${line}”应写成 包名==版本（锁定精确版本）`);
+  for (const lineNo of invalidLines)
+    fail(`server/requirements.txt 第 ${lineNo} 行应写成 包名==版本（锁定精确版本）`);
   return lines.length > 0;
 }
 
 const PYTHON_PIN_RE =
   /^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9._,-]+\])?==[A-Za-z0-9.!+_-]+(\s*;.+)?$/;
 
-/** 解析并校验 requirements.txt：每条有效依赖必须用 == 锁定精确版本（生成器与 market-mcp prepare 共用） */
+/** 解析并校验 requirements.txt：每条有效依赖必须用 == 锁定精确版本，错误只返回 1-based 行号避免把可能含凭证的原文写入日志 */
 export function parsePythonRequirements(text) {
-  const lines = text
-    .replace(/^\uFEFF/, "")
-    .split(/\r?\n/)
-    .map((l) => l.replace(/#.*$/, "").trim())
-    .filter(Boolean);
-  const invalid = lines.filter((line) => !PYTHON_PIN_RE.test(line));
-  return { lines, invalid };
+  const lines = [];
+  const invalidLines = [];
+  const raw = text.replace(/^\uFEFF/, "").split(/\r?\n/);
+  for (let i = 0; i < raw.length; i++) {
+    const line = raw[i].replace(/#.*$/, "").trim();
+    if (!line) continue;
+    lines.push(line);
+    if (!PYTHON_PIN_RE.test(line)) invalidLines.push(i + 1);
+  }
+  return { lines, invalidLines };
 }
 
 /** 递归列出目录下的文件（跳过 . 开头的项，`keepDot` 认可的除外），目录不存在时返回 null */
@@ -810,8 +813,8 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
 
   const files = [];
   const entries = [];
-  /** 生成器当前处理的源清单版本（条目名 → 版本号），供 smokePlan 直接定位而不从排序历史推断 */
-  const currentVersions = {};
+  /** 生成器当前处理的源清单版本（条目名 → 版本号），用 Map 保留包括 __proto__ 在内的所有合法条目名 */
+  const currentVersions = new Map();
   const items = [
     ...names.skill.map((name) => ["skill", name]),
     ...names.mcp.map((name) => ["mcp", name]),
@@ -934,7 +937,7 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
       versions.push({ ...fresh, publishTimestamp });
       for (const b of built) files.push({ name: b.pkg.file, data: b.zip });
     }
-    currentVersions[name] = ver;
+    currentVersions.set(name, ver);
     versions.sort((a, b) => compareSemVer(b.version, a.version));
     entries.push({ ...item.entry, versions });
     if (item.icon) files.push(item.icon);

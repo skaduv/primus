@@ -190,7 +190,10 @@ export function entryState(
 ): EntryState {
   const usable = {
     ...entry,
-    versions: entry.versions.filter((v) => hasPackageFor(v, options.arch)),
+    versions: entry.versions.filter(
+      (v) =>
+        hasPackageFor(v, options.arch) && (entry.kind !== "mcp" || v.mcp?.transport === "stdio"),
+    ),
   };
   const target = recommendedVersion(usable, appVersion);
   const mine = installed.get(entry.name);

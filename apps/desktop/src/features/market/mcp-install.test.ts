@@ -1259,4 +1259,73 @@ describe("市场 MCP 状态机：每个故障点都能由重试回到一致状�
     await installMarketMcp(p, entry2, version2, null, rec);
     expect(servers(f.text()).amap.args).toEqual([`${DIR}\\index.mjs`, "--v2"]);
   });
+
+  it("应用迁移后未先对账直接更新：先迁移已保存的环境路径，两处配置均指向新目录", async () => {
+    const oldDir = "C:\\OldApp\\data\\users\\S-1\\mcp\\amap";
+    const envTpl: MarketMcpTemplate = {
+      ...template,
+      env: {
+        AMAP_KEY: { required: true },
+        DATA_FILE: { required: false },
+        EXTERNAL: { required: false },
+      },
+    };
+    const envV1: MarketVersion = { ...version, mcp: envTpl };
+    const envV2: MarketVersion = { ...version2, mcp: { ...envTpl, args: ["--v2"] } };
+    const envEntry: MarketEntry = { ...entry, versions: [envV2, envV1] };
+    const oldEntry = {
+      command: "C:\\OldApp\\resources\\runtime\\node.exe",
+      args: [`${oldDir}\\index.mjs`],
+      cwd: oldDir,
+      env: {
+        AMAP_KEY: "secret-key",
+        DATA_FILE: `${oldDir}\\data\\cache.db`,
+        EXTERNAL: "D:\\MyData\\keep.db",
+      },
+    };
+    const f = fakePlatform(docOf(oldEntry));
+    const rec = inst({ dir: DIR, installedDir: oldDir, command: NODE });
+    f.installed.push(rec);
+    f.env.set("amap", {
+      AMAP_KEY: "secret-key",
+      DATA_FILE: `${oldDir}\\data\\cache.db`,
+      EXTERNAL: "D:\\MyData\\keep.db",
+    });
+    const p = f.platform as unknown as Platform;
+    // 未调用 reconcileMarketMcp 直接更新
+    await installMarketMcp(p, envEntry, envV2, null, rec);
+    expect(f.env.get("amap")).toEqual({
+      AMAP_KEY: "secret-key",
+      DATA_FILE: `${DIR}\\data\\cache.db`,
+      EXTERNAL: "D:\\MyData\\keep.db",
+    });
+    expect(servers(f.text()).amap.env).toEqual({
+      AMAP_KEY: "secret-key",
+      DATA_FILE: `${DIR}\\data\\cache.db`,
+      EXTERNAL: "D:\\MyData\\keep.db",
+    });
+  });
+
+  it("saveMarketEnv 合并后超过 1 MiB 时在标记 configPending 与写 env.json 前拒绝", async () => {
+    const baseEntry = v1Entry(DIR);
+    const base = `${JSON.stringify({ mcpServers: { amap: baseEntry, pad: { command: "npx", description: "" } } }, null, 2)}\n`;
+    const padLen = 1024 * 1024 - new TextEncoder().encode(base).length - 50;
+    const nearLimit = `${JSON.stringify(
+      { mcpServers: { amap: baseEntry, pad: { command: "npx", description: "x".repeat(padLen) } } },
+      null,
+      2,
+    )}\n`;
+    const f = fakePlatform(nearLimit);
+    const rec = inst({ version: "1.0.0", sha256: v1sha });
+    f.installed.push(rec);
+    f.env.set("amap", { AMAP_KEY: "1" });
+    await expect(
+      saveMarketEnv(f.platform as unknown as Platform, rec, version, {
+        AMAP_KEY: "k".repeat(200),
+      }),
+    ).rejects.toThrow("1 MiB");
+    expect(f.platform.marketConfigMark).not.toHaveBeenCalled();
+    expect(f.platform.marketEnvSet).not.toHaveBeenCalled();
+    expect(f.env.get("amap")).toEqual({ AMAP_KEY: "1" });
+  });
 });

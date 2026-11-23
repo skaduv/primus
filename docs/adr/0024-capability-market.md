@@ -159,7 +159,7 @@ primus/                      （skaduv/primus，私有）
   5. 发布：与安装包同样用 `PRIMUS_RELEASES_TOKEN`，上传到 `skaduv/primus-releases` 的固定 Release **`market`**（prerelease、不设 Latest），
      同名附件覆盖、不在清单中的旧附件删除。客户端索引地址固定为
      `https://github.com/skaduv/primus-releases/releases/download/market/index.json`（写在 `builtin.rs`，与 `FEED_BASE` 同处管理）。
-- 已发布的版本号不复用：同名同版本的包内容变了，构建失败（避免已安装用户的 SHA-256 对不上）。旧版本的包保留，供“安装旧版本”与回退。
+- 已发布的版本号不复用：同名同版本的包内容变了（MCP 要求源码摘要 `sourceSha256`、架构集合与启动契约均未变，仅展示文案可微调），构建失败（避免已安装用户的 SHA-256 或架构清单对不上）。旧版本的包保留，供“安装旧版本”与回退。
 - 国内访问 GitHub 慢或不通时没有镜像兜底，这是已知风险（第 11 节）。
 
 ## 7. 安装、校验与密钥
@@ -298,8 +298,9 @@ primus/                      （skaduv/primus，私有）
 与本 ADR 正文的差异：
 
 - **按架构出包的索引写法**：第 5 节示例里 MCP 版本只有一个 `package`；实现为 `packages: { x64, arm64 }`（与 `package`
-  二选一，生成器总是写 `packages`），另加 `sourceSha256`：依赖在 CI 上重装的字节未必相同，同名同版本源码没变就沿用
-  已发布的安装包，源码变了而版本号没升才失败（第 6 节“已发布的版本号不复用”按源码判断）。旧客户端（M1）会因缺 `package`
+  二选一，生成器总是写 `packages`），另加 `sourceSha256`：依赖在 CI 上重装的字节未必相同，同名同版本在**源码摘要
+  `sourceSha256`、架构集合与 MCP 启动契约均未变**时沿用已发布的安装包；任一项变化（包括新增架构如 `[x64]` → `[x64, arm64]`）
+  都必须升版本号，仅修改展示文案（`label`、`description`、`helpUrl`）无需升版本。旧客户端（M1）会因缺 `package`
   跳过这些条目，不影响技能。
 - **环境变量声明**：第 5 节只有 `required` / `label` / `helpUrl`；增加 `description` 与 `secret`（密码框）。M2 不做 `headers`
   （远程 MCP 随插件在 M3）。M2 只支持带内置运行时的本地 stdio MCP，`transport: http` 的版本安装时以 `unsupported` 拒绝。
@@ -429,8 +430,11 @@ primus/                      （skaduv/primus，私有）
 | 替换 | 提交、删旧目录、删记录 | 新版本就位 + 记录或残留 | 收尾删旧目录 / 记录 |
 | 卸载 | 写记录、改名 | 安装与值原样（失败时前端放回条目；崩溃时条目已删，显示“已损坏”） | 重试卸载，或修复补回条目 |
 | 卸载 | 清值、删目录、删记录 | 旧目录 + 记录（或残留） | 收尾补清值、删目录 |
-| 安装 / 更新 / 修复 | `market_install` 之后的保存值、写 `mcp.json`、`market_config_mark` | 新文件就位、配置待写（全新安装失败时已回滚） | 界面显示修复；修复同版本不重新下载，补写值与配置 |
+| 全新安装 | `market_install` 之后的保存值、写 `mcp.json`、`market_config_mark` | 自动按卸载回滚：回滚成功时无残留；回滚失败且安装仍在时，停在配置待写 | 回滚成功可直接重试安装；回滚失败时到市场页修复或再次卸载 |
+| 更新 / 修复 | `market_install` 之后的保存值、写 `mcp.json`、`market_config_mark` | 新文件就位、配置待写 | 界面显示修复；修复同版本不重新下载，补写值与配置 |
 | 保存值 | 标记之后任一步 | 配置待写（`env.json` 是新值或原值） | 修复按 `env.json` 补写 |
+
+边界说明：状态机面向**进程异常退出与操作失败**的恢复（操作记录与安装记录先 `fsync` 再原子改名，Windows 目录同步尽力而为），不做解压目录上万文件的硬件断电级逐文件 `fsync`；市场条目以 `<用户根>/mcp/<名>` 及其 `install.json` 为单一真相源，不额外引入独立安装注册表。
 
 测试按这张表逐个故障点、逐种中断方式（失败 / 崩溃）、逐种恢复方式（对账 / 直接重试）断言收敛到一致的稳定状态：薄壳
 `market/tests.rs`（`replacement_recovers_from_every_failure_and_crash_point`、`uninstall_recovers_from_every_failure_and_crash_point`），

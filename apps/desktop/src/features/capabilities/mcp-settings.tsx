@@ -322,19 +322,17 @@ export function McpSettings() {
       return;
     }
     void run(s.name, tm.saveFailed, async () => {
-      // 市场状态还没读到（或读取失败）时先确认来源：市场安装的服务器要走卸载（删目录与保存的值），不能只删配置；
-      // 确认不了来源就报错，由用户重试
-      if (!market) {
-        const platform = await getPlatform();
-        const found = marketRecords(
-          fileRef.current?.text ?? null,
-          await platform.marketInstalledList(),
-        ).get(s.name);
-        if (found) {
-          // 确认框按普通删除显示的说明：不扩大成卸载（会删安装目录与保存的值），读到来源后请用户按卸载的说明再确认
-          await loadMarket();
-          throw new Error(fill(tmk.originChanged, { name: found.name }));
-        }
+      // 删除前始终重新核实来源（市场页签刚安装的新条目可能尚未同步到本页签缓存的 market 快照）：
+      // 市场安装的服务器要走卸载（删目录与保存的值），不能只删配置；确认不了来源就报错，由用户重试
+      const platform = await getPlatform();
+      const found = marketRecords(
+        fileRef.current?.text ?? null,
+        await platform.marketInstalledList(),
+      ).get(s.name);
+      if (found) {
+        // 确认框按普通删除显示的说明：不扩大成卸载（会删安装目录与保存的值），读到来源后请用户按卸载的说明再确认
+        await loadMarket();
+        throw new Error(fill(tmk.originChanged, { name: found.name }));
       }
       await save((text) => removeServer(text, s.name));
     });

@@ -533,7 +533,7 @@ enum Settle {
     Retry,
 }
 
-/// 在 `fail` 的步骤上注入错误、在 `crash` 的步骤前模拟崩溃，运行 `f`；崩溃时返回 None。
+/// 在 `fail` 的步骤上注入错误、在 `crash` 的步骤前模拟崩溃，运行 `f`；仅捕获与 `crash` 匹配的专用崩溃载荷，其他恐慌重新抛出。
 fn faulted<T>(
     fail: &[&'static str],
     crash: Option<&'static str>,
@@ -541,10 +541,22 @@ fn faulted<T>(
 ) -> Option<T> {
     super::fault::FAIL.with(|v| *v.borrow_mut() = fail.to_vec());
     super::fault::CRASH.with(|c| c.set(crash));
-    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     super::fault::FAIL.with(|v| v.borrow_mut().clear());
     super::fault::CRASH.with(|c| c.set(None));
-    out
+    match res {
+        Ok(v) => Some(v),
+        Err(payload) => {
+            if let Some(expected) = crash
+                && payload
+                    .downcast_ref::<super::fault::CrashPoint>()
+                    .is_some_and(|p| p.0 == expected)
+            {
+                return None;
+            }
+            std::panic::resume_unwind(payload);
+        }
+    }
 }
 
 /// `name` 的 `.<名>.old-*` 临时目录。
@@ -995,6 +1007,17 @@ fn uninstall_retry_confirms_completion_even_if_user_recreated_dir_after_old_was_
     uninstall(&d, "skill", "demo").unwrap();
     assert!(!d.cache.join("ops/skill-demo.json").exists());
     assert_eq!(fs::read(d.skills.join("demo/mine.txt")).unwrap(), b"keep");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn uninstall_missing_mcp_clears_env_case_insensitively() {
+    let (root, d) = dirs("missing-case-env");
+    let values = std::collections::BTreeMap::from([("KEY".to_owned(), "secret".to_owned())]);
+    env_set(&d, "demo", &values).unwrap();
+    // 缺失目录卸载时即便传入不同大小写的目录拼写（Windows 场景），也能清掉 env.json 里的原键
+    uninstall(&d, "mcp", "DEMO").unwrap();
+    assert!(env_get(&d, "demo").unwrap().is_empty());
     fs::remove_dir_all(root).unwrap();
 }
 

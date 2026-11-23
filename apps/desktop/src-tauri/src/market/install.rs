@@ -17,7 +17,7 @@ const MCP_LIMITS: skill_archive::Limits = skill_archive::Limits {
     archive: 256 * 1024 * 1024,
     entries: 20_000,
     file: 128 * 1024 * 1024,
-    total: 512 * 1024 * 1024,
+    total: 256 * 1024 * 1024,
 };
 
 /// 本进程内放置与卸载目录的互斥（下载与校验不在锁内）。
