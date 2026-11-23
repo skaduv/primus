@@ -1,7 +1,8 @@
 # ADR 0024：能力市场——技能、MCP 与插件的浏览与一键安装
 
 - 状态：提议（2026-11-22，第 2 版：按用户决定改为“源码仓三目录 + 用户根目录三目录”、只校验 SHA-256、密钥明文本地、连接器并入插件）；
-  **M1（技能市场）已实现**（2026-11-22，见第 13 节）；同日用户补充决定：能力中心不做任何工作区与信任相关的操作（第 2 节第 6 条）
+  **M1（技能市场）已实现**（2026-11-22，见第 13 节，PR #91 已合并到 `main`）；**M2（MCP）已实现**（2026-11-22，见第 14 节，
+  本地分支 `feat/market-m2`，待评审）；同日用户补充决定：能力中心不做任何工作区与信任相关的操作（第 2 节第 6 条）
 - 基于：`dev` 分支 5af0638（设置中心八分组之后）
 - 修订（采纳后）：技术方案第 4.2 节（数据目录）、第 13 章、第 16 章、第 17 章、第 18 章、第 22.3 节（发布）、附录 A、附录 B；
   ADR 0017“不做市场”一条作废；AGENTS.md 第 2.5 节增加“市场条目的环境变量明文保存”的例外说明
@@ -241,7 +242,7 @@ primus/                      （skaduv/primus，私有）
 
 ## 13. M1 实现记录（2026-11-22）
 
-已实现（`dev` 分支）：
+已实现（分支 `feat/market-m1`，PR #91 已合并到 `main`）：
 
 - 仓库根 `skills/`（首批 4 个第一方中文技能：周报撰写、会议纪要、中文校对与润色、提交信息）、`mcp/`、`plugins/`（只有 README，
   M2 / M3 之前出现条目即构建失败）；`market.yaml` 规范写在 `skills/README.md`：已知键严格、**未知键报错**（防拼写错误），
@@ -266,4 +267,63 @@ primus/                      （skaduv/primus，私有）
   `bulb` / `server` / `puzzle` / `download` 代替。
 - 市场列表是两列卡片网格而非虚拟滚动：首批条目很少，条目上百时再改虚拟滚动。
 - AGENTS.md 第 2.5 节的明文环境变量例外与 `primus:market-suggest` 类型分别随 M2、M3 加入（M1 不保存任何环境变量）。
+
+## 14. M2 实现记录（2026-11-22）
+
+已实现（本地分支 `feat/market-m2`，基于已合并 M1 的 `main`）：
+
+- `mcp/<名>/market.yaml` 规范写在 `mcp/README.md`：技能共有的键之外有 `runtime`（`node` / `python`）、`entry`（`server/`
+  内的相对路径）、`args`（固定参数）、`arch`（`[x64, arm64]`，缺省两者）、`exposure` 与 `env`（变量名 → `label`、
+  `description`、`required`、`secret`、`helpUrl`，只声明不带值）；未知键报错，保留名（`PRIMUS_` 开头、`PATH`、
+  `NODE_OPTIONS`、`PYTHONPATH` 等）拒绝。`server/` 的内容即安装包根目录。首批两个第一方示例：`datetime`（零依赖、
+  不需要 Key）与 `amap-weather`（零依赖、需要高德 Web 服务 Key，`secret: true`）。
+- `packages/protocol/src/market.ts`：MCP 版本的 `packages`（架构 → 安装包，与 `package` 二选一，未知架构忽略）、
+  `sourceSha256`；模板的 `args` 与环境变量的 `description` / `secret`；`versionPackages`、`packageForArch`、
+  `missingRequiredEnv`、`isReservedEnvName` 与 `marketMcpServerEntry`（由模板合成 `mcp.json` 条目，前端安装与 CI 冒烟共用）。
+- `scripts/build-market.mjs`：MCP 校验与按架构打包（`mcp-<名>-<版本>-<arch>.zip`，确定性 zip）、密钥扫描（含预装的依赖）、
+  上限 20,000 个文件 / 单文件 128 MiB / 单包 256 MiB；有依赖的条目用 `--prebuilt <目录>/<arch>/<名>/`，核对其中源码与仓库
+  逐字节一致、多出的文件只在 `node_modules/` / `site-packages/` 下。`scripts/market-mcp.mjs`：`prepare`（复制 `server/`
+  并装依赖）与 `smoke`（第 6 节第 3 步，见下）。`.github/workflows/market.yml` 新增 `mcp` 作业（x64：`windows-2025`，
+  ARM64：`windows-11-arm`），仍只从 `main` 发布。
+- 薄壳：`market.rs` 拆出 `market/install.rs`（安装 / 卸载 / 已安装列表，技能与 MCP 共用）与 `market/mcp.rs`（`env.json`、
+  启动对账、`mcp.json` 中已丢失目录的条目）。`market_install` / `market_uninstall` 支持 `kind = mcp`（解到
+  `<用户根>\mcp\<名>`，`skill_archive.rs` 的安全规则、上限改为可配置的 `Limits`），`install.json` 记下运行时、入口与服务器名；
+  新命令 `market_env_get` / `market_env_set`；`app_info` 增加 `arch`。
+- 前端：`features/market/mcp-install.ts`（合成、合并与写入 `mcp.json`，复用 `mcp-config.ts` 的 `setServer` / `nameConflict`
+  与 `parseMcpList`）、`mcp-env-form.tsx`（详情抽屉的环境变量表单，`secret` 用密码框，始终提示明文保存）；市场卡片的 MCP
+  有必填项未填时先打开详情；安装后自动测试连接，详情里可“测试连接”“保存并重新连接”；MCP 页签标“来自市场 · v版本”，可更新、
+  卸载（删除按钮对市场条目同样走卸载）。能力中心仍没有任何工作区与信任操作。
+- AGENTS.md 第 2.5 节加“能力市场环境变量明文存本地”例外；技术方案第 4.2、13.6、17.5、22.3 节与附录 B 同步。
+
+与本 ADR 正文的差异：
+
+- **按架构出包的索引写法**：第 5 节示例里 MCP 版本只有一个 `package`；实现为 `packages: { x64, arm64 }`（与 `package`
+  二选一，生成器总是写 `packages`），另加 `sourceSha256`：依赖在 CI 上重装的字节未必相同，同名同版本源码没变就沿用
+  已发布的安装包，源码变了而版本号没升才失败（第 6 节“已发布的版本号不复用”按源码判断）。旧客户端（M1）会因缺 `package`
+  跳过这些条目，不影响技能。
+- **环境变量声明**：第 5 节只有 `required` / `label` / `helpUrl`；增加 `description` 与 `secret`（密码框）。M2 不做 `headers`
+  （远程 MCP 随插件在 M3）。M2 只支持带内置运行时的本地 stdio MCP，`transport: http` 的版本安装时以 `unsupported` 拒绝。
+- **冒烟（第 6 节第 3 步）**：除 Core `mcp list --json` 外，先直接按 MCP stdio 协议 `initialize` → `tools/list` 实测（需要
+  Key 的服务器用占位值，必须能启动并列出至少一个工具）。冒烟只在 Windows 运行器上真实执行；可单测的逻辑（条目合成、
+  装依赖命令、结果判定，以及在 Linux 上用当前 node 对示例条目的真实 stdio 冒烟）在 `scripts/market-mcp.test.ts`。
+- **Node 依赖**：内置 `node.exe` 没有 npm，`prepare` 用运行器上 setup-node 的 npm 执行 `npm ci --omit=dev
+  --ignore-scripts`（不是“与发布版相同的 Node”装依赖，但运行与冒烟用的是内置 `node.exe`）；不跑安装脚本，原生模块须以
+  预编译的可选依赖提供。不打 esbuild 单文件。
+- **Python 依赖**：内置 `python.exe -m pip install --target site-packages --no-compile --only-binary=:all:`；运行时靠在
+  `mcp.json` 条目里设 `PRIMUS_PYTHON_PACKAGES=<安装目录>\site-packages`，由内置 Python 的 `sitecustomize.py`（ADR 0010）
+  加入 `sys.path`，不另写启动器；`PRIMUS_` 前缀因此对条目声明保留。本次没有 Python 示例条目，Python 路径只有单测覆盖。
+- **`mcp.json` 由前端写、薄壳只读**：第 7.3 节“启动对账（薄壳）……`node.exe` 路径不一致时改写”改为：薄壳启动时只做文件
+  层面（恢复替换中断前的旧版本、清理 `.` 开头的临时目录与暂存），并在已安装列表里给出 `mcp.json` 中指向已删除目录的服务器
+  （`missing`）；改写 `command` 由前端在打开市场或 MCP 页签时完成（`serde_json` 未开 `preserve_order`，薄壳改写会打乱
+  用户 `mcp.json` 的键顺序）。`mcp.json` 里缺少市场条目的服务器标“已损坏”，“重新安装”即修复。
+- **同名手写服务器**：第 7.3 节“安装前提示改名或替换”简化为拒绝安装并提示到 MCP 页签改名或删除。
+- **更新时的用户改动**：不询问；启动相关字段（`command`、`args`、`cwd`、`env`）以模板与保存的值为准，其余字段
+  （`enabled`、`exposure`、`description`、`timeout`、`toolExposure` 等）保留用户的改动。
+- **卸载时的 `env.json`**：第 7.3 节“询问是否一并删除”改为一并删除（M2 验收要求卸载后无残留）；目录已被手动删掉的条目
+  卸载时只清 `mcp.json` 条目与 `env.json`。
+- **全新安装失败的回滚**：写 `mcp.json`（含一次冲突重试）失败时调用 `market_uninstall` 删除目录与保存的值；更新失败停在
+  新装好的文件上（旧版本目录在替换成功时已删除），由用户重试或卸载。
+- 薄壳 `market.rs` + 子模块非测试代码约 1,180 行（含文档注释），超过第 8 节“≤ 700 行”的目标（MCP 安装、`env.json` 与对账都在其中）；
+  已按职责拆成三个文件。
+- 正在运行的 MCP 占用文件时（Windows），更新 / 卸载的改名失败，提示关闭相关会话后重试；Core 会话不会因此自动重启 MCP。
 
