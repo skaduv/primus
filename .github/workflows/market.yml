@@ -10,6 +10,7 @@
 # - MCP（M2）：mcp 作业在 x64（windows-2025）与 ARM64（windows-11-arm）运行器上构建 Agent Core 与内置运行时
 #   （scripts/build-core.mjs），用 scripts/market-mcp.mjs prepare 按架构预装依赖、smoke 实测能启动并列出工具
 #   （直接按 MCP stdio 协议，再用 Core 命令行 mcp list --json），产物作为工件交给 publish 作业的生成器（--prebuilt）。
+#   源码没变、发布时沿用的已发布安装包（--published）同样下载、核对 SHA-256、解压后做相同的冒烟。
 #   冒烟失败则不发布。插件的加载检查在 M3 加入。
 name: Market
 
@@ -77,8 +78,9 @@ jobs:
       - name: 预装依赖
         run: node scripts/market-mcp.mjs prepare --arch ${{ matrix.arch }} --runtime dist/runtime --out market-prebuilt
 
+      # 新预装的副本与发布时会沿用的已发布安装包都要通过（--published：已发布 Release 的公开下载地址）
       - name: 冒烟（启动、列出工具；Core mcp list --json）
-        run: node scripts/market-mcp.mjs smoke --arch ${{ matrix.arch }} --runtime dist/runtime --prebuilt market-prebuilt --core dist/agent-core
+        run: node scripts/market-mcp.mjs smoke --arch ${{ matrix.arch }} --runtime dist/runtime --prebuilt market-prebuilt --core dist/agent-core --published https://github.com/${{ env.MARKET_REPO }}/releases/download/${{ env.MARKET_TAG }}
 
       - uses: actions/upload-artifact@v7.0.2
         with:

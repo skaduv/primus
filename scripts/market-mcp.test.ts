@@ -1,9 +1,11 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { buildMarket, deterministicZip } from "./build-market.mjs";
 import {
   checkCoreList,
+  extractPackage,
   parseArgs,
   prepare,
   prepareCommands,
@@ -11,6 +13,7 @@ import {
   SMOKE_PLACEHOLDER,
   smoke,
   smokeEntry,
+  smokeReused,
   smokeStdio,
 } from "./market-mcp.mjs";
 
@@ -79,6 +82,70 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
     ]);
   });
 
+  it("prepare：用 YAML 解析清单，按 arch 过滤（ARM64 跳过只支持 x64 的条目），带引号与行尾注释的 runtime 也认", () => {
+    const root = temp();
+    write(root, {
+      "mcp/x64only/market.yaml": "runtime: python\narch: [x64]\n",
+      "mcp/x64only/server/server.py": "print(1)",
+      "mcp/x64only/server/requirements.txt": "mcp==1.0.0\n",
+      "mcp/quoted/market.yaml": 'runtime: "python"\n',
+      "mcp/quoted/server/server.py": "print(1)",
+      "mcp/quoted/server/requirements.txt": "mcp==1.0.0\n",
+      "mcp/comment/market.yaml": "runtime: python # 用内置 Python\narch:\n  - x64\n  - arm64\n",
+      "mcp/comment/server/server.py": "print(1)",
+      "mcp/comment/server/requirements.txt": "mcp==1.0.0\n",
+      "mcp/node/market.yaml": "runtime: node\n",
+      "mcp/node/server/index.mjs": "x",
+      "mcp/node/server/package.json": JSON.stringify({ dependencies: { a: "1.0.0" } }),
+    });
+    const py = join("R", "python", "python.exe");
+    const run = (arch: string) => {
+      const out = join(temp(), "prebuilt");
+      const calls: [string, string][] = [];
+      const done = prepare({
+        root,
+        arch,
+        runtimeDir: "R",
+        out,
+        run: (cmd: string, _args: string[], cwd: string) =>
+          calls.push([cmd.replace(/\.cmd$/, ""), cwd]),
+      });
+      return { out, calls, done };
+    };
+    const arm = run("arm64");
+    expect(arm.done).toEqual(["comment", "node", "quoted"]);
+    expect(existsSync(join(arm.out, "arm64/x64only"))).toBe(false);
+    expect(arm.calls).toEqual([
+      [py, join(arm.out, "arm64/comment")],
+      ["npm", join(arm.out, "arm64/node")],
+      [py, join(arm.out, "arm64/quoted")],
+    ]);
+    const x64 = run("x64");
+    expect(x64.done).toEqual(["comment", "node", "quoted", "x64only"]);
+    expect(x64.calls).toContainEqual([py, join(x64.out, "x64/x64only")]);
+
+    write(root, { "mcp/broken/market.yaml": "runtime: [\n", "mcp/broken/server/a.mjs": "x" });
+    expect(() => run("x64")).toThrow("mcp/broken/market.yaml");
+  });
+
+  it("prepare：只有 optionalDependencies 的 Node 条目同样装依赖", () => {
+    const root = temp();
+    write(root, {
+      "mcp/opt/market.yaml": "runtime: node\n",
+      "mcp/opt/server/index.mjs": "x",
+      "mcp/opt/server/package.json": JSON.stringify({ optionalDependencies: { a: "1.0.0" } }),
+    });
+    const calls: string[] = [];
+    prepare({
+      root,
+      arch: "x64",
+      runtimeDir: "R",
+      out: join(temp(), "prebuilt"),
+      run: (cmd: string) => calls.push(cmd.replace(/\.cmd$/, "")),
+    });
+    expect(calls).toEqual(["npm"]);
+  });
+
   it("冒烟用的条目：声明的环境变量填占位值，与安装时的合成方式相同", () => {
     const entry = smokeEntry(
       {
@@ -119,6 +186,87 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
     });
   });
 
+  it("沿用的已发布安装包：核对 SHA-256、解压后同样冒烟，启动不了或字节不符时失败", async () => {
+    const server = readFileSync(join(repoRoot, "mcp/datetime/server/index.mjs"), "utf8");
+    const root = temp();
+    const yaml =
+      "title: 时间\ndescription: x\nversion: 1.0.0\ncategory: life\nruntime: node\nentry: index.mjs\n";
+    write(root, { "mcp/clock/market.yaml": yaml, "mcp/clock/server/index.mjs": server });
+    const published = buildMarket({ root, generatedAt: 1 });
+    const assets = new Map(
+      published.files.map((f: { name: string; data: Buffer }) => [f.name, f.data]),
+    );
+    const base = {
+      root,
+      arch: "x64",
+      runtimeDir: "R",
+      command: () => process.execPath,
+    };
+    // 没有已发布的索引：没有可沿用的包
+    expect(await smokeReused({ ...base, previous: null, download: async () => null })).toEqual([]);
+    const ok = await smokeReused({
+      ...base,
+      previous: published.index,
+      download: async (file: string) => assets.get(file) ?? null,
+    });
+    expect(ok).toEqual([
+      { name: "clock", reused: true, tools: ["current_time", "format_time", "date_diff"] },
+    ]);
+
+    // 已发布的旧包（源码 SHA-256 与仓库相同、会被沿用）已经启动不了：失败
+    const brokenRoot = temp();
+    write(brokenRoot, {
+      "mcp/clock/market.yaml": yaml,
+      "mcp/clock/server/index.mjs": "process.exit(3);\n",
+    });
+    const broken = buildMarket({ root: brokenRoot, generatedAt: 1 });
+    const brokenIndex = structuredClone(broken.index);
+    brokenIndex.entries[0].versions[0].sourceSha256 =
+      published.index.entries[0].versions[0].sourceSha256;
+    const brokenAssets = new Map(
+      broken.files.map((f: { name: string; data: Buffer }) => [f.name, f.data]),
+    );
+    const [bad] = await smokeReused({
+      ...base,
+      previous: brokenIndex,
+      download: async (file: string) => brokenAssets.get(file) ?? null,
+    });
+    expect(bad).toMatchObject({ name: "clock", reused: true });
+    expect(bad.error).toContain("提前退出");
+
+    // 下载到的字节与索引不符、或 Release 上没有：失败
+    const [tampered] = await smokeReused({
+      ...base,
+      previous: published.index,
+      download: async () => Buffer.from("x"),
+    });
+    expect(tampered.error).toContain("SHA-256");
+    const [gone] = await smokeReused({
+      ...base,
+      previous: published.index,
+      download: async () => null,
+    });
+    expect(gone.error).toContain("没有");
+
+    // 版本升了（源码变了）：不沿用，不冒烟旧包
+    write(root, { "mcp/clock/market.yaml": yaml.replace("1.0.0", "1.1.0") });
+    expect(
+      await smokeReused({ ...base, previous: published.index, download: async () => null }),
+    ).toEqual([]);
+  });
+
+  it("解压安装包：拒绝不安全的路径与 CRC 不符", () => {
+    const dest = join(temp(), "out");
+    extractPackage(deterministicZip([{ path: "a/b.txt", data: Buffer.from("hi") }]), dest);
+    expect(readFileSync(join(dest, "a/b.txt"), "utf8")).toBe("hi");
+    expect(() =>
+      extractPackage(deterministicZip([{ path: "../x", data: Buffer.from("x") }]), temp()),
+    ).toThrow("不安全");
+    const zip = deterministicZip([{ path: "c.txt", data: Buffer.from("abc") }]);
+    zip[zip.indexOf("abc")] = 0x41;
+    expect(() => extractPackage(zip, temp())).toThrow("CRC");
+  });
+
   it("冒烟失败：进程退出、非 JSON 输出", async () => {
     await expect(
       smokeStdio({ command: process.execPath, args: ["-e", "process.exit(3)"] }, 5000),
@@ -155,5 +303,21 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
     expect(() => parseArgs(["smoke", "--arch", "x64", "--runtime", "r"])).toThrow("--prebuilt");
     expect(() => parseArgs(["prepare", "--arch", "x86", "--runtime", "r", "--out", "o"])).toThrow();
     expect(() => parseArgs(["publish"])).toThrow();
+    expect(
+      parseArgs([
+        "smoke",
+        "--arch",
+        "arm64",
+        "--runtime",
+        "r",
+        "--prebuilt",
+        "p",
+        "--published",
+        "https://example.com/market",
+      ]).published,
+    ).toBe("https://example.com/market");
+    expect(() =>
+      parseArgs(["prepare", "--arch", "x64", "--runtime", "r", "--out", "o", "--published", "x"]),
+    ).toThrow("--published");
   });
 });

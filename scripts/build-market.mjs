@@ -12,7 +12,7 @@
 //   密钥扫描（仓库里不得出现真实 Key）、链接（拒绝）、数量与大小上限（与薄壳 skill_archive.rs 一致）。
 // - 技能与 MCP（M2）；plugins/ 下出现条目即失败（M3 加入）。
 // - MCP（mcp/README.md）：market.yaml 另有运行时、入口、参数、架构、环境变量声明；`server/` 的内容即安装包根目录。
-//   有依赖（package.json 的 dependencies / requirements.txt）的条目需要 --prebuilt：`<目录>/<arch>/<名>/` 是 CI 在
+//   有依赖（package.json 的 dependencies 或 optionalDependencies / requirements.txt）的条目需要 --prebuilt：`<目录>/<arch>/<名>/` 是 CI 在
 //   对应架构的 Windows 上用内置运行时装好依赖（scripts/market-mcp.mjs prepare）并冒烟通过的副本；生成器核对其中的
 //   源码与仓库逐字节一致、多出的文件只在 node_modules/（Node）或 site-packages/（Python）下，再按架构打包
 //   `mcp-<名>-<版本>-<arch>.zip`。没有依赖的条目直接打包源码。索引记下源码的 SHA-256（sourceSha256）：同名同版本
@@ -228,10 +228,26 @@ function listFiles(dir, rel, errors, out) {
 }
 
 /** 读 market.yaml 并校验与技能共有的键：返回 { meta, common }，问题经 fail 报告 */
+/** 读条目目录下的 market.yaml（YAML 解析）；读不出或不是有效的 YAML 时抛出。scripts/market-mcp.mjs 也用它 */
+export function readManifest(dir) {
+  return parseYaml(readFileSync(join(dir, "market.yaml"), "utf8")) ?? {};
+}
+
+/** MCP 清单声明的架构（缺省为全部架构）；不合法的写法原样返回，由 readMcp 报错 */
+export function manifestArches(meta) {
+  return (meta && typeof meta === "object" ? meta.arch : undefined) ?? [...MARKET_ARCHES];
+}
+
+/** Node 依赖：package.json 的 dependencies 与 optionalDependencies（预编译的原生模块以可选依赖提供） */
+export function nodeDependencyNames(pkg) {
+  const names = (v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.keys(v) : []);
+  return [...new Set([...names(pkg?.dependencies), ...names(pkg?.optionalDependencies)])];
+}
+
 function readMeta(dir, keys, fail) {
   let meta = {};
   try {
-    meta = parseYaml(readFileSync(join(dir, "market.yaml"), "utf8")) ?? {};
+    meta = readManifest(dir);
   } catch (e) {
     fail(`market.yaml 读不出或不是有效的 YAML（${e instanceof Error ? e.message : e}）`);
   }
@@ -431,7 +447,7 @@ function mcpEnv(value, fail) {
   return out;
 }
 
-/** 依赖清单：Node 看 package.json 的 dependencies（需要 package-lock.json），Python 看 requirements.txt（版本须用 == 锁定） */
+/** 依赖清单：Node 看 package.json 的 dependencies 与 optionalDependencies（需要 package-lock.json），Python 看 requirements.txt（版本须用 == 锁定） */
 function mcpDeps(serverDir, runtime, fail) {
   const has = (f) => {
     try {
@@ -450,7 +466,7 @@ function mcpDeps(serverDir, runtime, fail) {
       fail("server/package.json 不是有效的 JSON");
       return false;
     }
-    const deps = Object.keys(pkg?.dependencies ?? {});
+    const deps = nodeDependencyNames(pkg);
     if (deps.length && !has("package-lock.json"))
       fail("server/package.json 有依赖时必须提交 package-lock.json（CI 用 npm ci 按锁定版本安装）");
     return deps.length > 0;
@@ -500,7 +516,7 @@ function readMcp(root, name, errors, prebuilt, onlyArch) {
     fail("market.yaml entry 应为 server/ 内的相对路径（/ 分隔），如 index.mjs");
   if (meta.args !== undefined && (!Array.isArray(meta.args) || !meta.args.every(isSafeArg)))
     fail("market.yaml args 应为字符串数组（每项不超过 1024 个字符，不含控制字符）");
-  const arches = meta.arch ?? [...MARKET_ARCHES];
+  const arches = manifestArches(meta);
   if (
     !Array.isArray(arches) ||
     !arches.length ||

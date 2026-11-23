@@ -4,9 +4,10 @@
 //
 //   node scripts/market-mcp.mjs prepare --arch <x64|arm64> --runtime dist/runtime --out market-prebuilt
 //   node scripts/market-mcp.mjs smoke --arch <x64|arm64> --runtime dist/runtime --prebuilt market-prebuilt
-//     [--core dist/agent-core]
+//     [--core dist/agent-core] [--published <已发布 Release 的下载地址>]
 //
-// - prepare：把每个 MCP 的 server/（不含 . 开头的项与依赖目录）复制到 `<out>/<arch>/<名>/`，有依赖的再装依赖：
+// - prepare：先用生成器同一个 YAML 解析读出每个 MCP 的 market.yaml，跳过不支持 `--arch` 的条目（`arch` 声明）；
+//   再把 server/（不含 . 开头的项与依赖目录）复制到 `<out>/<arch>/<名>/`，有依赖的再装依赖：
 //   Node 用运行器上的 npm 执行 `npm ci --omit=dev --ignore-scripts`（内置 node.exe 没有 npm；不跑安装脚本，原生模块
 //   须以预编译的可选依赖提供）；Python 用内置 `python.exe -m pip install --target site-packages --no-compile
 //   --only-binary=:all:`（只装轮子、不写字节码）。生成器 build-market.mjs 再核对源码一致、按架构打包。
@@ -15,10 +16,13 @@
 //   1. 直接按 MCP stdio 协议拉起：initialize → tools/list，至少列出一个工具；
 //   2. 给出 --core 时再用 Core 命令行 `cli.js mcp list --json`（临时的 PRIMUS_CODING_AGENT_DIR）实测：
 //      状态为 connected 且列出工具。
-//   任何一个 MCP 失败即退出码 1。
+//   3. 给出 --published 时，发布会沿用的已发布安装包（同名同版本、源码 SHA-256 未变，生成器不重新打包）同样
+//      下载、核对大小与 SHA-256、解压后做第 1、2 步，免得依赖或内置运行时变了而旧包已无法启动却照常发布。
+//   任何一个 MCP 失败即退出码 1（mcp 作业失败，publish 作业不会运行）。
 // 单测：scripts/market-mcp.test.ts（用当前 node 实测示例条目）。
 
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   cpSync,
   existsSync,
@@ -30,14 +34,30 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { localized, MARKET_ARCHES, marketMcpServerEntry } from "../packages/protocol/src/market.ts";
-import { buildMarket, DEP_DIRS } from "./build-market.mjs";
+import { crc32 } from "node:zlib";
+import {
+  isSafeRelativePath,
+  localized,
+  MARKET_ARCHES,
+  MARKET_PACKAGE_LIMITS,
+  marketMcpServerEntry,
+  parseMarketIndex,
+} from "../packages/protocol/src/market.ts";
+import {
+  buildMarket,
+  DEP_DIRS,
+  manifestArches,
+  nodeDependencyNames,
+  readManifest,
+} from "./build-market.mjs";
 
 /** 冒烟时给声明的环境变量填的占位值（不是真实 Key；需要 Key 的 MCP 在 tools/list 阶段不应校验它） */
 export const SMOKE_PLACEHOLDER = "primus-smoke-placeholder";
 const SMOKE_TIMEOUT_MS = 30_000;
+/** 已发布索引的读取上限（与薄壳 market.rs 的 INDEX_MAX_BYTES 一致） */
+const MAX_PUBLISHED_INDEX = 4 * 1024 * 1024;
 
 /** 内置运行时的可执行文件（Windows 运行器上的 dist/runtime 布局，与薄壳 CoreLayout 一致） */
 export function runtimeExe(runtimeDir, runtime) {
@@ -76,13 +96,13 @@ export function prepareCommands(runtime, { runtimeDir, hasDeps }) {
   ];
 }
 
-/** server/ 的内容是否需要装依赖（与生成器的判断一致：有 dependencies 或 requirements.txt 非空） */
+/** server/ 的内容是否需要装依赖（与生成器的判断一致：有 dependencies / optionalDependencies 或 requirements.txt 非空） */
 export function hasDeps(serverDir, runtime) {
   if (runtime === "node") {
     const file = join(serverDir, "package.json");
     if (!existsSync(file)) return false;
     try {
-      return Object.keys(JSON.parse(readText(file)).dependencies ?? {}).length > 0;
+      return nodeDependencyNames(JSON.parse(readText(file))).length > 0;
     } catch {
       return false;
     }
@@ -106,10 +126,16 @@ export function mcpEntries(root, prebuilt, arch) {
   const { index } = buildMarket({ root, generatedAt: 0, prebuilt, onlyArch: arch });
   return index.entries
     .filter((e) => e.kind === "mcp")
-    .map((e) => ({ name: e.name, title: localized(e.title), template: e.versions[0].mcp }));
+    .map((e) => ({
+      name: e.name,
+      title: localized(e.title),
+      version: e.versions[0].version,
+      sourceSha256: e.versions[0].sourceSha256,
+      template: e.versions[0].mcp,
+    }));
 }
 
-/** prepare：复制 server/ 并装依赖到 `<out>/<arch>/<名>/` */
+/** prepare：复制 server/ 并装依赖到 `<out>/<arch>/<名>/`；清单不支持 `arch` 的条目跳过 */
 export function prepare({ root, arch, runtimeDir, out, run = runSync }) {
   const mcpRoot = join(root, "mcp");
   const names = existsSync(mcpRoot)
@@ -122,9 +148,18 @@ export function prepare({ root, arch, runtimeDir, out, run = runSync }) {
   for (const name of names) {
     const server = join(mcpRoot, name, "server");
     if (!existsSync(server)) continue;
-    const runtime = /^\s*runtime:\s*python\s*$/m.test(readText(join(mcpRoot, name, "market.yaml")))
-      ? "python"
-      : "node";
+    // 与生成器同一个 YAML 解析：带引号、行尾注释的写法也能读对；清单写错时由生成器报出具体问题
+    let meta;
+    try {
+      meta = readManifest(join(mcpRoot, name));
+    } catch (e) {
+      throw new Error(
+        `mcp/${name}/market.yaml 读不出或不是有效的 YAML（${e instanceof Error ? e.message : e}）`,
+      );
+    }
+    const arches = manifestArches(meta);
+    if (Array.isArray(arches) && !arches.includes(arch)) continue;
+    const runtime = meta?.runtime === "python" ? "python" : "node";
     const dest = join(out, arch, name);
     rmSync(dest, { recursive: true, force: true });
     mkdirSync(dest, { recursive: true });
@@ -294,27 +329,167 @@ function smokeCore(name, entry, { node, core }) {
   }
 }
 
+/** 一个 MCP 的冒烟：stdio 握手与 tools/list，给出 core 时再用 Core 命令行实测；返回工具名，失败时抛出 */
+async function smokeOne(name, template, dir, { runtimeDir, core, command }) {
+  const exe = command?.(template.runtime) ?? runtimeExe(runtimeDir, template.runtime);
+  const entry = smokeEntry(template, dir, exe);
+  const tools = await smokeStdio(entry);
+  if (!tools.length) throw new Error("tools/list 没有返回任何工具");
+  if (core) {
+    const err = smokeCore(name, entry, { node: runtimeExe(runtimeDir, "node"), core });
+    if (err) throw new Error(err);
+  }
+  return tools;
+}
+
+const errorMessage = (e) => (e instanceof Error ? e.message : String(e));
+
 /** smoke：逐个冒烟，返回 [{ name, tools?, error? }] */
 export async function smoke({ root, arch, runtimeDir, prebuilt, core, command }) {
   const results = [];
   for (const { name, template } of mcpEntries(root, prebuilt, arch)) {
-    const dir = resolve(prebuilt, arch, name);
-    const exe = command?.(template.runtime) ?? runtimeExe(runtimeDir, template.runtime);
-    const entry = smokeEntry(template, dir, exe);
     try {
-      const tools = await smokeStdio(entry);
-      if (!tools.length) throw new Error("tools/list 没有返回任何工具");
-      if (core) {
-        const err = smokeCore(name, entry, { node: runtimeExe(runtimeDir, "node"), core });
-        if (err) throw new Error(err);
-      }
+      const tools = await smokeOne(name, template, resolve(prebuilt, arch, name), {
+        runtimeDir,
+        core,
+        command,
+      });
       results.push({ name, tools });
     } catch (e) {
-      results.push({ name, error: e instanceof Error ? e.message : String(e) });
+      results.push({ name, error: errorMessage(e) });
     }
   }
   return results;
 }
+
+/**
+ * 发布时会沿用的已发布安装包：与生成器（build-market.mjs）的判断一致，同名同版本、已发布版本记下的 sourceSha256 与
+ * 仓库源码相同，且已发布的版本有 `arch` 的包。返回 [{ name, template（仓库里当前的模板，即发布后索引里的写法）, pkg }]
+ */
+export function reusedPackages(entries, previous, arch) {
+  const published = new Map(
+    (previous?.entries ?? []).filter((e) => e.kind === "mcp").map((e) => [e.name, e]),
+  );
+  const out = [];
+  for (const e of entries) {
+    const same = published.get(e.name)?.versions.find((v) => v.version === e.version);
+    const pkg = same?.packages?.[arch];
+    if (pkg && same.sourceSha256 && same.sourceSha256 === e.sourceSha256)
+      out.push({ name: e.name, template: e.template, pkg });
+  }
+  return out;
+}
+
+/**
+ * 解压市场安装包（生成器写出的 stored zip，见 build-market.mjs 的 deterministicZip）到 `dest`：
+ * 只接受不压缩的条目，路径须是安全的相对路径，逐个核对 CRC-32
+ */
+export function extractPackage(data, dest) {
+  const fail = (m) => {
+    throw new Error(`安装包无法解压：${m}`);
+  };
+  let eocd = -1;
+  for (let at = data.length - 22; at >= Math.max(0, data.length - 22 - 0xffff); at--) {
+    if (data.readUInt32LE(at) === 0x06054b50) {
+      eocd = at;
+      break;
+    }
+  }
+  if (eocd < 0) fail("找不到中央目录");
+  const count = data.readUInt16LE(eocd + 10);
+  let at = data.readUInt32LE(eocd + 16);
+  mkdirSync(dest, { recursive: true });
+  for (let i = 0; i < count; i++) {
+    if (at + 46 > data.length || data.readUInt32LE(at) !== 0x02014b50) fail("中央目录损坏");
+    const flags = data.readUInt16LE(at + 8);
+    const method = data.readUInt16LE(at + 10);
+    const crc = data.readUInt32LE(at + 16);
+    const size = data.readUInt32LE(at + 20);
+    const nameLen = data.readUInt16LE(at + 28);
+    const extraLen = data.readUInt16LE(at + 30);
+    const commentLen = data.readUInt16LE(at + 32);
+    const local = data.readUInt32LE(at + 42);
+    const name = data.subarray(at + 46, at + 46 + nameLen).toString("utf8");
+    at += 46 + nameLen + extraLen + commentLen;
+    if (flags & 1 || method !== 0) fail(`${name} 不是未加密、未压缩的条目`);
+    const isDir = name.endsWith("/");
+    const path = isDir ? name.slice(0, -1) : name;
+    if (!isSafeRelativePath(path)) fail(`条目路径不安全：${name}`);
+    const target = join(dest, ...path.split("/"));
+    if (isDir) {
+      mkdirSync(target, { recursive: true });
+      continue;
+    }
+    if (local + 30 > data.length || data.readUInt32LE(local) !== 0x04034b50)
+      fail(`${name} 的本地头损坏`);
+    const start = local + 30 + data.readUInt16LE(local + 26) + data.readUInt16LE(local + 28);
+    if (start + size > data.length) fail(`${name} 超出安装包末尾`);
+    const body = data.subarray(start, start + size);
+    if (crc32(body) !== crc) fail(`${name} 的 CRC-32 不符`);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, body);
+  }
+}
+
+/** 从已发布的 Release（`base` 为下载地址）取附件；404 时返回 null */
+export async function fetchPublished(base, file, maxBytes) {
+  const res = await fetch(`${base.replace(/\/+$/, "")}/${encodeURIComponent(file)}`, {
+    redirect: "follow",
+    signal: AbortSignal.timeout(120_000),
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`下载 ${file} 失败（HTTP ${res.status}）`);
+  const data = Buffer.from(await res.arrayBuffer());
+  if (data.length > maxBytes) throw new Error(`${file} 超过 ${maxBytes} 字节`);
+  return data;
+}
+
+/**
+ * 冒烟发布会沿用的已发布安装包（`previous` 为已发布的 index.json 原文对象，没有时什么也不做）：下载（`download(file)`
+ * 返回字节或 null），核对大小与 SHA-256，解压到临时目录，再做与新包相同的冒烟。返回 [{ name, reused: true, tools?, error? }]
+ */
+export async function smokeReused({
+  root,
+  arch,
+  runtimeDir,
+  prebuilt,
+  core,
+  command,
+  previous,
+  download,
+}) {
+  if (!previous) return [];
+  const parsed = parseMarketIndex(previous);
+  if (!parsed.ok) throw new Error(`已发布的索引无法解析：${parsed.errors.join("；")}`);
+  const reused = reusedPackages(mcpEntries(root, prebuilt, arch), parsed.index, arch);
+  const results = [];
+  const work = mkdtempSync(join(tmpdir(), "primus-market-reused-"));
+  try {
+    for (const { name, template, pkg } of reused) {
+      try {
+        const data = await download(pkg.file);
+        if (!data) throw new Error(`已发布的 Release 上没有 ${pkg.file}`);
+        if (data.length !== pkg.size || sha256(data) !== pkg.sha256)
+          throw new Error(`已发布的 ${pkg.file} 大小或 SHA-256 与索引不符`);
+        const dir = join(work, arch, name);
+        extractPackage(data, dir);
+        const tools = await smokeOne(name, template, dir, { runtimeDir, core, command });
+        results.push({ name, reused: true, tools });
+      } catch (e) {
+        results.push({
+          name,
+          reused: true,
+          error: `沿用的已发布安装包 ${pkg.file}：${errorMessage(e)}`,
+        });
+      }
+    }
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+  return results;
+}
+
+const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 
 export function parseArgs(argv) {
   const [command, ...rest] = argv;
@@ -327,6 +502,7 @@ export function parseArgs(argv) {
     "--prebuilt": "prebuilt",
     "--core": "core",
     "--root": "root",
+    "--published": "published",
   };
   const opts = { command };
   for (let i = 0; i < rest.length; i++) {
@@ -339,6 +515,8 @@ export function parseArgs(argv) {
   if (!opts.runtimeDir) throw new Error("缺少 --runtime");
   if (command === "prepare" && !opts.out) throw new Error("prepare 需要 --out");
   if (command === "smoke" && !opts.prebuilt) throw new Error("smoke 需要 --prebuilt");
+  if (opts.published !== undefined && (command !== "smoke" || !/^https:\/\//.test(opts.published)))
+    throw new Error("--published 只用于 smoke，应为 https 下载地址");
   return opts;
 }
 
@@ -351,19 +529,33 @@ async function main() {
     console.error(`✓ ${opts.arch}：预装 ${done.length} 个 MCP（${done.join("、") || "无"}）`);
     return;
   }
-  const results = await smoke({
+  const common = {
     root,
     arch: opts.arch,
     runtimeDir,
     prebuilt: resolve(opts.prebuilt),
     core: opts.core ? resolve(opts.core) : undefined,
-  });
+  };
+  const results = await smoke(common);
+  if (opts.published) {
+    // 已发布的索引：404（Release 或索引还不存在）为首次发布，没有可沿用的包；其他错误一律失败
+    const raw = await fetchPublished(opts.published, "index.json", MAX_PUBLISHED_INDEX);
+    const previous = raw ? JSON.parse(raw.toString("utf8")) : null;
+    results.push(
+      ...(await smokeReused({
+        ...common,
+        previous,
+        download: (file) => fetchPublished(opts.published, file, MARKET_PACKAGE_LIMITS.mcp),
+      })),
+    );
+  }
   let failed = 0;
   for (const r of results) {
+    const label = r.reused ? `${r.name}（沿用的已发布包）` : r.name;
     if (r.error) {
       failed++;
-      console.error(`✗ ${r.name}：${r.error}`);
-    } else console.error(`✓ ${r.name}：${r.tools.join("、")}`);
+      console.error(`✗ ${label}：${r.error}`);
+    } else console.error(`✓ ${label}：${r.tools.join("、")}`);
   }
   if (failed) process.exit(1);
 }

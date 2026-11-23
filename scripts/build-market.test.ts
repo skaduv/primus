@@ -463,6 +463,49 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
     expect(errors.some((e) => e.includes("arm64/deps/extra.js 不是源码"))).toBe(true);
   });
 
+  it("只有 optionalDependencies 的 Node MCP 也算有依赖：用预装副本打包，不直接打包源码", () => {
+    const optPkg = JSON.stringify({
+      name: "opt",
+      private: true,
+      optionalDependencies: { n: "1.0.0" },
+    });
+    const noLock = repo(mcp("opt", { files: { "server/package.json": optPkg } }));
+    expect(errorsOf(() => buildMarket({ root: noLock, generatedAt: 1 }))).toContainEqual(
+      expect.stringContaining("package-lock.json"),
+    );
+    const files = { "server/package.json": optPkg, "server/package-lock.json": "{}" };
+    const root = repo(mcp("opt", { files }));
+    expect(errorsOf(() => buildMarket({ root, generatedAt: 1 }))).toEqual([
+      expect.stringContaining("需要 --prebuilt"),
+      expect.stringContaining("需要 --prebuilt"),
+    ]);
+    const prebuilt = repo({});
+    for (const arch of ["x64", "arm64"]) {
+      const all: Record<string, string> = {
+        "index.mjs": "console.log('mcp');\n",
+        "package.json": optPkg,
+        "package-lock.json": "{}",
+        [`node_modules/n-${arch}/index.node`]: arch,
+      };
+      for (const [p, t] of Object.entries(all)) {
+        mkdirSync(dirname(join(prebuilt, arch, "opt", p)), { recursive: true });
+        writeFileSync(join(prebuilt, arch, "opt", p), t);
+      }
+    }
+    const result = buildMarket({ root, generatedAt: 1, prebuilt });
+    const v = result.index.entries[0].versions[0];
+    const arm = result.files.find((f) => f.name === v.packages.arm64.file);
+    expect(readZip(arm?.data as Buffer)).toContainEqual([
+      "node_modules/n-arm64/index.node",
+      "arm64",
+    ]);
+    // 真正零依赖的条目仍直接打包源码
+    const plain = buildMarket({ root: repo(mcp("plain")), generatedAt: 1 });
+    const pv = plain.index.entries[0].versions[0];
+    const x64 = plain.files.find((f) => f.name === pv.packages.x64.file);
+    expect(readZip(x64?.data as Buffer).map(([p]) => p)).toEqual(["index.mjs"]);
+  });
+
   it("仓库里的官方条目都能通过构建（含示例 MCP）", () => {
     const result = buildMarket({ root: join(import.meta.dirname, ".."), generatedAt: 1 });
     const kinds = result.index.entries.map(

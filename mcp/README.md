@@ -11,7 +11,7 @@ mcp/
    ├─ README.md       可选：详情页显示的说明，不进安装包
    ├─ icon.svg        可选：图标（market.yaml 的 icon 指向它），不进安装包
    └─ server/         必需：stdio 服务器的源码，内容即安装包的根目录（entry 相对它）
-      ├─ package.json + package-lock.json    Node 有依赖时（dependencies 非空必须有锁文件）
+      ├─ package.json + package-lock.json    Node 有依赖时（dependencies 或 optionalDependencies 非空必须有锁文件）
       └─ requirements.txt                    Python 有依赖时（每行 包名==版本）
 ```
 
@@ -31,7 +31,9 @@ mcp/
 - 每个声明的架构出一个包：`mcp-<名>-<版本>-<x64|arm64>.zip`（确定性 zip）。没有依赖的条目两个包内容相同。
 - 冒烟：CI 用与用户机器相同的方式合成 `mcp.json` 条目（声明的环境变量填占位值），先直接按 MCP stdio 协议
   `initialize` → `tools/list`，再用 Core 命令行 `mcp list --json` 实测，**至少列出一个工具**，否则不发布。
-  所以需要 Key 的服务器在没有真实 Key 时也要能启动并列出工具（调用工具时再提示缺 Key）。
+  所以需要 Key 的服务器在没有真实 Key 时也要能启动并列出工具（调用工具时再提示缺 Key）。源码没变、发布时沿用的
+  已发布安装包同样下载、核对 SHA-256 后重新冒烟（依赖或内置运行时变了时旧包也必须还能启动）。`arch` 不含当前架构的
+  条目在该架构上不预装、不冒烟。
 - 本地检查：`pnpm build:market`（无依赖的条目直接打包）；有依赖的条目在 Windows 上先
   `node scripts/market-mcp.mjs prepare --arch x64 --runtime dist/runtime --out market-prebuilt`，再
   `node scripts/build-market.mjs --prebuilt market-prebuilt`。
@@ -93,7 +95,7 @@ env:
 
 - 条目名规则、与 `skills/`、`plugins/` 不区分大小写不重名，与技能相同；
 - 条目目录下只能有 `market.yaml`、`README.md`、图标与 `server/`；入口文件必须在 `server/` 里；
-- 依赖清单：Node 有 `dependencies` 时必须有 `package-lock.json`，Python 的 `requirements.txt` 每行 `包名==版本`；
+- 依赖清单：Node 有 `dependencies` 或 `optionalDependencies` 时必须有 `package-lock.json`，Python 的 `requirements.txt` 每行 `包名==版本`；
   运行时与清单不匹配（Node 带 `requirements.txt` 等）拒绝；
 - 预装副本（`--prebuilt <目录>/<arch>/<名>/`）里的源码必须与仓库逐字节一致，多出的文件只能在 `node_modules/`
   （Node）或 `site-packages/`（Python）下；
