@@ -4,6 +4,7 @@
 // 拒绝、之后读取返回缓存并带上原因；卸载 MCP 同时删掉 env.json 里它的值。
 
 import type { MarketKind } from "@primus/protocol";
+import { strings } from "../../strings";
 import {
   MARKET_INTEGRITY,
   MARKET_NETWORK,
@@ -300,28 +301,32 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
       if (!had || had.missing) {
         installed.delete(name);
         if (kind === "mcp") return;
-        throw new PlatformError(`${name} 没有安装`);
+        throw new PlatformError(strings.settings.market.mcp.notInstalled.replace("{name}", name));
       }
       installed.delete(name);
     },
     marketEnvGet: async (name) => structuredClone(env.get(name) ?? {}),
     marketEnvSet: async (name, values) => {
+      const tm = strings.settings.market.mcp;
       for (const k of Object.keys(values))
-        if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(k)) throw new PlatformError(`环境变量名无效：${k}`);
+        if (k === "__proto__" || !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(k))
+          throw new PlatformError(tm.invalidEnvName.replace("{name}", k));
       if (Object.keys(values).length) env.set(name, structuredClone(values));
       else env.delete(name);
     },
     marketEnvCheck: async (_name, values) => {
+      const tm = strings.settings.market.mcp;
       for (const [k, v] of Object.entries(values)) {
-        if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(k)) throw new PlatformError(`环境变量名无效：${k}`);
+        if (k === "__proto__" || !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(k))
+          throw new PlatformError(tm.invalidEnvName.replace("{name}", k));
         if (new TextEncoder().encode(v).length > 32 * 1024 || v.includes("\0"))
-          throw new PlatformError(`环境变量 ${k} 的值过长或含有空字符`);
+          throw new PlatformError(tm.invalidEnvValue.replace("{name}", k));
       }
     },
     marketConfigMark: async (name, installId, pending) => {
       const had = installed.get(name);
       if (!had || had.missing || had.kind !== "mcp" || !installId || had.installId !== installId)
-        throw new PlatformError(`${name} 的安装已变化，请刷新后重试`);
+        throw new PlatformError(strings.settings.market.mcp.installChanged.replace("{name}", name));
       const {
         configPending: _pending,
         configEnvOnly: _envOnly,

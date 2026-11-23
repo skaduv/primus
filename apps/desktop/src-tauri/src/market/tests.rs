@@ -564,12 +564,18 @@ fn journal(d: &MarketDirs, name: &str) -> PathBuf {
     d.cache.join("ops").join(format!("mcp-{name}.json"))
 }
 
-/// 稳定状态：没有操作记录、没有临时目录；返回正式目录的版本（不在时为 None），并核对目录内容与记录一致。
+/// 稳定状态：没有操作记录、没有临时目录；返回正式目录的版本（仅确认目录不存在时为 None），并核对目录内容与记录一致。
 fn settled_version(d: &MarketDirs, name: &str) -> Option<String> {
     assert!(!journal(d, name).exists(), "操作记录已收尾");
     assert!(old_dirs(d, name).is_empty(), "没有临时目录");
     let target = d.mcp.join(name);
-    let record = read_record(&target)?;
+    match fs::symlink_metadata(&target) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => panic!("读取 {} 失败：{e}", target.display()),
+        Ok(_) => {}
+    }
+    let record = read_record(&target)
+        .unwrap_or_else(|| panic!("正式目录 {} 仍在但缺少有效安装记录", target.display()));
     let marker = format!("server/v{}.txt", record.version);
     assert!(
         target.join(&marker).is_file(),
@@ -903,9 +909,68 @@ fn reconcile_only_deletes_leftovers_it_owns_and_keeps_unreadable_records() {
     }
     assert!(d.skills.join(".kind.old-5").exists());
     assert_eq!(fs::read_dir(d.tmp.join("market-stage")).unwrap().count(), 0);
-    assert!(install(&d, "mcp", "bad", "1.0.0", &mcp_located(&v1), &v1).is_err());
+    let err = install(&d, "mcp", "bad", "1.0.0", &mcp_located(&v1), &v1)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("暂勿删除"), "{err}");
+    assert!(!err.contains("请删除该文件后重试"), "{err}");
     assert!(uninstall(&d, "mcp", "bad").is_err());
+    assert!(d.mcp.join(".bad.old-6").exists(), "损坏日志期间保留旧目录");
     assert_eq!(reconcile(&d), super::mcp::Reconciled::default());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn uninstall_recovery_clears_env_even_if_user_recreated_target_dir() {
+    let (root, d) = dirs("uninstall-user-recreated");
+    let values = std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]);
+    let v1 = versioned_zip("1.0.0");
+    install(&d, "mcp", "demo", "1.0.0", &mcp_located(&v1), &v1).unwrap();
+    env_set(&d, "demo", &values).unwrap();
+    // 目录已改名到 .demo.old-*，清值前崩溃
+    let r = faulted(&[], Some("remove.env"), || uninstall(&d, "mcp", "demo"));
+    assert!(r.is_none());
+    assert_eq!(old_dirs(&d, "demo").len(), 1);
+    assert!(!d.mcp.join("demo").exists());
+    // 用户在原路径新建了自己的目录
+    fs::create_dir_all(d.mcp.join("demo")).unwrap();
+    fs::write(d.mcp.join("demo/mine.txt"), b"keep").unwrap();
+    let done = reconcile(&d);
+    assert_eq!(done.finished, 1);
+    assert!(!journal(&d, "demo").exists());
+    assert!(old_dirs(&d, "demo").is_empty());
+    assert!(
+        env_get(&d, "demo").unwrap().is_empty(),
+        "原安装的保存值应被清除"
+    );
+    assert_eq!(
+        fs::read(d.mcp.join("demo/mine.txt")).unwrap(),
+        b"keep",
+        "用户新建的目录原样保留"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn skill_uninstall_retry_returns_ok_when_finishing_pending_remove() {
+    let (root, d) = dirs("skill-uninstall-retry");
+    let zip = skill_zip("---\nname: demo\ndescription: d\n---\n");
+    let pkg = pkg_of(&zip);
+    install_skill(&d, "demo", "1.0.0", &pkg, &zip).unwrap();
+    // 技能已移走并删掉旧目录，但删操作记录失败
+    let err = faulted(&["remove.unjournal"], None, || {
+        uninstall(&d, "skill", "demo")
+    })
+    .unwrap()
+    .unwrap_err();
+    assert!(err.to_string().contains("清理没有完成"), "{err}");
+    // 重试完成收尾：返回成功而不是“没有安装”
+    uninstall(&d, "skill", "demo").unwrap();
+    assert!(!d.skills.join("demo").exists());
+    assert!(!d.cache.join("ops/skill-demo.json").exists());
+    // 没有待收尾卸载且确实未安装时，仍返回“没有安装”
+    let again = uninstall(&d, "skill", "demo").unwrap_err();
+    assert!(again.to_string().contains("没有安装"), "{again}");
     fs::remove_dir_all(root).unwrap();
 }
 

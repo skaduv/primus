@@ -492,15 +492,17 @@ fn remove_pending(file: &Path, point: &str) -> io::Result<()> {
     }
 }
 
-/// 收尾的结果（对账只用来计数）。
+/// 收尾的结果（供对账计数与卸载重试判定）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Settled {
     /// 没有进行中的操作
     Idle,
-    /// 替换没完成：旧版本已改回正式目录
+    /// 替换或卸载没完成：旧版本已改回正式目录，或卸载尚未移走原目录
     RolledBack,
-    /// 替换或卸载已补完
-    Finished,
+    /// 替换已补完
+    Replaced,
+    /// 卸载已补完
+    Removed,
 }
 
 /// 按操作记录把同名条目收尾到稳定状态（启动对账、同名的每个操作开头、替换与卸载自己的后半段都调用它；幂等）：
@@ -509,17 +511,19 @@ pub(super) enum Settled {
 /// - 替换、未提交、正式目录不在：新版本没就位，把旧目录改回正式目录；
 /// - 替换、未提交、正式目录在却不是市场安装：归属说不清，什么也不动、报错（下次再看）；
 /// - 替换、已提交或正式目录是市场安装：新版本已就位，先记“已提交”再删旧目录（删不完的留作残留，对账只删不恢复）；
-/// - 卸载、正式目录还在：卸载还没移走它，视为没有发生（只删记录）；
-/// - 卸载、正式目录已移走：MCP 清掉 `env.json` 里的值，再删旧目录。
+/// - 卸载、旧目录不在且正式目录仍在：卸载还没移走它，视为没有发生（只删记录）；
+/// - 卸载、旧目录已存在或正式目录已移走：MCP 清掉 `env.json` 里的值，再删旧目录（不动原路径上用户新建的目录）。
 ///
 /// 记录只在这些都做完后删除；任何一步失败都保留记录并报错，下次重试或启动时从头再走一遍。
 pub(super) fn recover(dirs: &MarketDirs, kind: &str, name: &str) -> Result<Settled, MarketError> {
     let journal = pending_path(dirs, kind, name);
+    let parent = kind_dir(dirs, kind);
     let mut pending: Pending = match fs::read(&journal) {
         Ok(raw) => serde_json::from_slice(&raw).map_err(|_| {
             invalid(format!(
-                "{name} 的操作记录已损坏（{}），请删除该文件后重试",
-                journal.display()
+                "{name} 的操作记录已损坏（{}），请暂勿删除该文件以免清理仍可恢复的旧目录：先在 {} 中检查正式目录“{name}”与“.{name}{OLD_MARK}*”旧目录；若正式目录已丢失且存在旧目录，请先将旧目录改回“{name}”恢复，确认目录正常后再移除该操作记录并重试",
+                journal.display(),
+                parent.display()
             ))
         })?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -528,10 +532,12 @@ pub(super) fn recover(dirs: &MarketDirs, kind: &str, name: &str) -> Result<Settl
         }
         Err(e) => return Err(e.into()),
     };
-    let parent = kind_dir(dirs, kind);
     let target = parent.join(name);
     let old = old_dir(parent, name, &pending.id);
-    let mut settled = Settled::Finished;
+    let mut settled = match pending.op {
+        PendingOp::Replace => Settled::Replaced,
+        PendingOp::Remove => Settled::Removed,
+    };
     match pending.op {
         PendingOp::Replace if present(&old)? => {
             if !pending.committed && !present(&target)? {
@@ -554,8 +560,9 @@ pub(super) fn recover(dirs: &MarketDirs, kind: &str, name: &str) -> Result<Settl
             }
         }
         PendingOp::Replace => {}
-        // 正式目录还在：卸载没来得及把它移走（崩溃在改名前，或改名失败而记录没撤掉），视为没有发生，只删记录
-        PendingOp::Remove if present(&target)? => settled = Settled::RolledBack,
+        // 正式目录仍在且旧目录不在：卸载没来得及把它移走（崩溃在改名前，或改名失败而记录没撤掉），视为没有发生，只删记录；
+        // 若旧目录已在则原安装已移走（即使原路径上用户新建了目录），按已移走清值并删旧目录，不动原路径
+        PendingOp::Remove if !present(&old)? && present(&target)? => settled = Settled::RolledBack,
         PendingOp::Remove => {
             if kind == "mcp" {
                 step("remove.env")?;
@@ -698,7 +705,9 @@ pub(super) fn remove_record_last(dir: &Path) -> io::Result<()> {
 pub(crate) fn uninstall(dirs: &MarketDirs, kind: &str, name: &str) -> Result<(), MarketError> {
     check_kind(kind, name)?;
     let _ops = OPS.lock().unwrap_or_else(|p| p.into_inner());
-    recover(dirs, kind, name)?;
+    if recover(dirs, kind, name)? == Settled::Removed {
+        return Ok(());
+    }
     let parent = kind_dir(dirs, kind);
     let target = parent.join(name);
     if !present(&target)? {

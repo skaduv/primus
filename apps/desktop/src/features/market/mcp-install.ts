@@ -272,12 +272,54 @@ export function reconcileCommands(
   return changed ? next : null;
 }
 
+/** 记录里不同于当前安装目录的旧目录（App 迁移后用于把旧目录内的路径迁到当前目录） */
+function migrationSources(inst: MarketOwner): string[] {
+  const curKey = pathKey(inst.dir);
+  const out: string[] = [];
+  for (const dir of [inst.installedDir, ...(inst.previousDirs ?? [])]) {
+    if (!dir || !/^(?:[A-Za-z]:[\\/]|[\\/])/.test(dir)) continue;
+    if (pathKey(dir) !== curKey && !out.some((d) => pathKey(d) === pathKey(dir))) out.push(dir);
+  }
+  return out;
+}
+
+/**
+ * 把 `env.json` 里指向旧安装目录的值迁到当前安装目录，使其与 `mcp.json` 的路径迁移一致；
+ * 普通密钥与不指向旧目录的值原样保留。没有改动时返回 null
+ */
+export function rebaseEnvValues(
+  saved: Record<string, string>,
+  fromDirs: readonly string[],
+  toDir: string,
+): Record<string, string> | null {
+  if (!fromDirs.length) return null;
+  let changed = false;
+  const next: Record<string, string> = {};
+  for (const [k, v] of Object.entries(saved)) {
+    let moved = v;
+    for (const from of fromDirs) {
+      const candidate = rebasePath(moved, from, toDir);
+      if (candidate !== moved) {
+        moved = candidate;
+        changed = true;
+        break;
+      }
+    }
+    next[k] = moved;
+  }
+  return changed ? next : null;
+}
+
 /**
  * 逐个在同名操作锁内对账（打开市场或 MCP 页签时调用）：锁内重读安装记录，与列表快照不是同一个安装（排队期间被
- * 更新、修复或卸载）就跳过，免得用旧快照的运行时路径改写刚更新的条目。返回是否改写过
+ * 更新、修复或卸载）就跳过，免得用旧快照的运行时路径改写刚更新的条目；若安装目录发生过迁移，先同步迁移 `env.json`
+ * 里指向旧安装目录的值，再改写 `mcp.json`（任意一步中断均可幂等重来）。返回是否改写过
  */
 export async function reconcileMarketMcp(
-  platform: Pick<Platform, "marketInstalledList" | "mcpConfigRead" | "mcpConfigWrite">,
+  platform: Pick<
+    Platform,
+    "marketInstalledList" | "mcpConfigRead" | "mcpConfigWrite" | "marketEnvGet" | "marketEnvSet"
+  >,
   installed: MarketInstalled[],
   stale: () => boolean = () => false,
 ): Promise<boolean> {
@@ -289,7 +331,20 @@ export async function reconcileMarketMcp(
       (await withMarketLock(inst.name, async () => {
         const now = await currentRecord(platform, inst.name);
         if (!now || !sameInstall(now, inst) || now.command !== inst.command) return false;
-        return updateMcpJson(platform, (text) => (stale() ? null : reconcileCommands(text, [now])));
+        const sources = migrationSources(now);
+        let envChanged = false;
+        if (sources.length && !stale()) {
+          const saved = await platform.marketEnvGet(now.name);
+          const nextEnv = rebaseEnvValues(saved, sources, now.dir);
+          if (nextEnv && !stale()) {
+            await platform.marketEnvSet(now.name, nextEnv);
+            envChanged = true;
+          }
+        }
+        const cfgChanged = await updateMcpJson(platform, (text) =>
+          stale() ? null : reconcileCommands(text, [now]),
+        );
+        return envChanged || cfgChanged;
       })) || changed;
   }
   return changed;
@@ -314,9 +369,9 @@ export function missingServers(text: string | null, installed: MarketInstalled[]
 }
 
 /**
- * `mcp.json` 里的启动参数（`args`、`cwd`）与已安装版本的模板不一致、或缺了模板的必填环境变量的市场 MCP（如更新时文件已换成新版本、写 `mcp.json`
- * 却失败，条目还停在旧版本的参数上）：界面标为“已损坏”，修复即按模板重写。`templateFor` 给出已安装版本的模板，
- * 索引里没有该版本时返回 null（不判断）。应在 reconcileCommands 之后调用
+ * `mcp.json` 里的运行时路径（`command`）与当前内置运行时不一致（如对账写入失败），或启动参数（`args`、`cwd`）
+ * 与已安装版本的模板不一致、缺了模板的必填环境变量的市场 MCP：界面标为“已损坏”，修复即按模板重写。`command` 检查
+ * 不依赖市场模板；其余检查在 `templateFor` 返回已安装版本模板时执行。应在 reconcileCommands 之后调用
  */
 export function staleServers(
   text: string | null,
@@ -332,8 +387,13 @@ export function staleServers(
     } catch {
       return out;
     }
+    if (!entry) continue;
+    if (!samePath(entry.command, inst.command)) {
+      out.add(inst.name);
+      continue;
+    }
     const tpl = templateFor(inst);
-    if (!entry || tpl?.transport !== "stdio" || !tpl.runtime || !tpl.entry) continue;
+    if (tpl?.transport !== "stdio" || !tpl.runtime || !tpl.entry) continue;
     const expected = marketMcpServerEntry(tpl, inst.dir, inst.command, {});
     if (
       !sameLaunchArgs(entry.args, expected.args) ||
@@ -506,23 +566,6 @@ async function installLocked(
   const conflict =
     installConflict(before.text, server, cur) ?? sharedConflict(before.agents?.text, server);
   if (conflict) throw new Error(conflict);
-  // 按最长的路径估算写入后的大小（运行时路径与安装目录要到薄壳装好才确定；已有安装沿用它的目录以认领原条目）
-  const probe: MarketInstalled = {
-    ...(cur ?? {
-      kind: "mcp",
-      name: entry.name,
-      version: "",
-      sha256: "",
-      installedAt: 0,
-      source: "",
-    }),
-    broken: false,
-    missing: false,
-    dir: cur ? cur.dir : `C:\\${"x".repeat(250)}\\${entry.name}`,
-    command: "x".repeat(260),
-  };
-  if (utf8Length(applyMarketServer(before.text, probe, template, saved)) > MCP_JSON_LIMIT)
-    throw new Error(t.mcpJsonTooLarge);
   // 修复同版本、文件完好、只差配置的安装：不重新下载，从写配置往前补
   const resume =
     cur !== null &&
@@ -530,6 +573,29 @@ async function installLocked(
     !cur.broken &&
     cur.configPending === true &&
     cur.version === version.version;
+  // 按实际写入方式预检大小：补写中断的保存值（configEnvOnly）且条目仍在时只改 env；
+  // 否则按最长路径估算完整条目大小（运行时路径与安装目录要到薄壳装好才确定；已有安装沿用它的目录以认领原条目）
+  let candidate: string;
+  if (resume && cur && cur.configEnvOnly === true && marketServerEntry(before.text, cur)) {
+    candidate = applyMarketEnv(before.text, cur, template, saved);
+  } else {
+    const probe: MarketInstalled = {
+      ...(cur ?? {
+        kind: "mcp",
+        name: entry.name,
+        version: "",
+        sha256: "",
+        installedAt: 0,
+        source: "",
+      }),
+      broken: false,
+      missing: false,
+      dir: cur ? cur.dir : `C:\\${"x".repeat(250)}\\${entry.name}`,
+      command: resume && cur?.command ? cur.command : "x".repeat(260),
+    };
+    candidate = applyMarketServer(before.text, probe, template, saved);
+  }
+  if (utf8Length(candidate) > MCP_JSON_LIMIT) throw new Error(t.mcpJsonTooLarge);
   // 薄壳在换文件前检查目标版本要的内置运行时（缺失时拒绝、不动已安装的版本）；新记录带 configPending，
   // 被取代的记录里的旧目录随它落盘为 previousDirs（迁移后的条目在配置写好前仍认得）
   const installed =

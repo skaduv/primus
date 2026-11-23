@@ -1,5 +1,6 @@
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -42,6 +43,13 @@ const write = (root: string, files: Record<string, string>) => {
     mkdirSync(dirname(join(root, p)), { recursive: true });
     writeFileSync(join(root, p), t);
   }
+};
+/** 仅包含零依赖官方示例（datetime 与 amap-weather）的固定市场目录，与仓库未来新增带依赖条目解耦 */
+const officialExamplesRoot = () => {
+  const root = temp();
+  for (const name of ["datetime", "amap-weather"])
+    cpSync(join(repoRoot, "mcp", name), join(root, "mcp", name), { recursive: true });
+  return root;
 };
 
 describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步）", () => {
@@ -182,10 +190,11 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
   });
 
   it("示例 MCP 实测：按 stdio 协议握手并列出工具", async () => {
+    const root = officialExamplesRoot();
     const out = join(temp(), "prebuilt");
-    prepare({ root: repoRoot, arch: "x64", runtimeDir: "R", out, run: () => {} });
+    prepare({ root, arch: "x64", runtimeDir: "R", out, run: () => {} });
     const results = await smoke({
-      root: repoRoot,
+      root,
       arch: "x64",
       runtimeDir: "R",
       prebuilt: out,
@@ -392,11 +401,150 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
         5000,
       ),
     ).rejects.toThrow("tools");
+    // 不支持的协议版本与 capabilities.tools 为 null / 数组均拒绝
+    await expect(
+      smokeStdio(
+        {
+          command: process.execPath,
+          args: ["-e", reply({ protocolVersion: "not-mcp", capabilities: { tools: {} } })],
+        },
+        5000,
+      ),
+    ).rejects.toThrow("protocolVersion");
+    await expect(
+      smokeStdio(
+        {
+          command: process.execPath,
+          args: ["-e", reply({ protocolVersion: "2025-06-18", capabilities: { tools: null } })],
+        },
+        5000,
+      ),
+    ).rejects.toThrow("tools");
+    await expect(
+      smokeStdio(
+        {
+          command: process.execPath,
+          args: ["-e", reply({ protocolVersion: "2025-06-18", capabilities: { tools: [] } })],
+        },
+        5000,
+      ),
+    ).rejects.toThrow("tools");
+    // 无效 JSON-RPC 信封（如 null）归为冒烟失败而不是未捕获异常
+    await expect(
+      smokeStdio({ command: process.execPath, args: ["-e", "console.log('null')"] }, 5000),
+    ).rejects.toThrow("无效 JSON-RPC 信封");
+    // 多字节 UTF-8 工具名跨 stdout chunk 边界仍完整解码
+    const splitUtf8 = `
+      const writeChunks = (s) => {
+        const b = Buffer.from(s + "\\n", "utf8");
+        const mid = b.indexOf(0xe6) + 1;
+        process.stdout.write(b.subarray(0, mid));
+        setTimeout(() => process.stdout.write(b.subarray(mid)), 10);
+      };
+      let buf = "";
+      process.stdin.on("data", (d) => {
+        buf += d;
+        for (const line of buf.split("\\n").slice(0, -1)) {
+          const m = JSON.parse(line);
+          if (m.method === "initialize")
+            console.log(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } } }));
+          else if (m.method === "tools/list")
+            writeChunks(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { tools: [{ name: "时间查询" }] } }));
+        }
+        buf = buf.slice(buf.lastIndexOf("\\n") + 1);
+      });`;
+    await expect(
+      smokeStdio({ command: process.execPath, args: ["-e", splitUtf8] }, 5000),
+    ).resolves.toEqual(["时间查询"]);
+  });
+
+  it("源清单恢复到已发布的旧版本时，smokePlan 按当前源版本而非历史最高版本选包", () => {
+    const server1 = readFileSync(join(repoRoot, "mcp/datetime/server/index.mjs"), "utf8");
+    const server2 = `${server1}\n// v2\n`;
+    const root = temp();
+    const yaml = (v: string, archLine: string) =>
+      `title: 时间\ndescription: x\nversion: ${v}\ncategory: life\nruntime: node\nentry: index.mjs\n${archLine}`;
+    // 先发布 1.0.0（x64 + arm64），再发布 2.0.0（仅 x64）
+    write(root, {
+      "mcp/clock/market.yaml": yaml("1.0.0", ""),
+      "mcp/clock/server/index.mjs": server1,
+    });
+    const pub1 = buildMarket({ root, generatedAt: 1 });
+    write(root, {
+      "mcp/clock/market.yaml": yaml("2.0.0", "arch: [x64]\n"),
+      "mcp/clock/server/index.mjs": server2,
+    });
+    const pub2 = buildMarket({ root, generatedAt: 2, previous: pub1.index });
+    // 把源清单恢复为未修改的 1.0.0：历史索引仍以 2.0.0 排首位，且 2.0.0 没有 arm64 包
+    write(root, {
+      "mcp/clock/market.yaml": yaml("1.0.0", ""),
+      "mcp/clock/server/index.mjs": server1,
+    });
+    const planX64 = smokePlan({ root, arch: "x64", previous: pub2.index });
+    const planArm64 = smokePlan({ root, arch: "arm64", previous: pub2.index });
+    expect(planX64[0]).toMatchObject({
+      name: "clock",
+      version: "1.0.0",
+      pkg: { file: "mcp-clock-1.0.0-x64.zip" },
+      zip: null,
+    });
+    expect(planArm64[0]).toMatchObject({
+      name: "clock",
+      version: "1.0.0",
+      pkg: { file: "mcp-clock-1.0.0-arm64.zip" },
+      zip: null,
+    });
+    // 用这两份计划对应的冒烟记录调用 publish，可以通过门禁
+    const smoked = {
+      x64: { [planX64[0].pkg.file]: planX64[0].pkg.sha256 },
+      arm64: { [planArm64[0].pkg.file]: planArm64[0].pkg.sha256 },
+    };
+    expect(
+      buildMarket({ root, generatedAt: 3, previous: pub2.index, smoked }).index.entries,
+    ).toHaveLength(1);
+  });
+
+  it("prepare 在调用 pip 前拒绝未锁定精确版本的 Python 依赖", () => {
+    const bad = temp();
+    write(bad, {
+      "mcp/py/market.yaml":
+        "title: Py\ndescription: x\nversion: 1.0.0\ncategory: dev\nruntime: python\nentry: app.py\n",
+      "mcp/py/server/app.py": "print(1)\n",
+      "mcp/py/server/requirements.txt": "mcp>=1.0\n",
+    });
+    const ran: string[] = [];
+    expect(() =>
+      prepare({
+        root: bad,
+        arch: "x64",
+        runtimeDir: "R",
+        out: join(temp(), "out"),
+        run: (cmd: string) => ran.push(cmd),
+      }),
+    ).toThrow("包名==版本");
+    expect(ran).toEqual([]);
+
+    const ok = temp();
+    write(ok, {
+      "mcp/py/market.yaml":
+        "title: Py\ndescription: x\nversion: 1.0.0\ncategory: dev\nruntime: python\nentry: app.py\n",
+      "mcp/py/server/app.py": "print(1)\n",
+      "mcp/py/server/requirements.txt": "mcp==1.0.0\n",
+    });
+    prepare({
+      root: ok,
+      arch: "x64",
+      runtimeDir: "R",
+      out: join(temp(), "out"),
+      run: (cmd: string) => ran.push(cmd),
+    });
+    expect(ran).toEqual([join("R", "python", "python.exe")]);
   });
 
   it("Core 命令行非零退出时，即使 stdout 已列出 connected 也判失败", async () => {
+    const root = officialExamplesRoot();
     const out = join(temp(), "prebuilt");
-    prepare({ root: repoRoot, arch: "x64", runtimeDir: "R", out, run: () => {} });
+    prepare({ root, arch: "x64", runtimeDir: "R", out, run: () => {} });
     const runtimeDir = temp();
     // Windows 上普通账户不能建符号链接：复制一份
     if (process.platform === "win32") copyFileSync(process.execPath, join(runtimeDir, "node.exe"));
@@ -412,7 +560,7 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
     });
     write(core, { "cli.js": `console.log(${JSON.stringify(list)}); process.exit(2);\n` });
     const results = await smoke({
-      root: repoRoot,
+      root,
       arch: "x64",
       runtimeDir,
       prebuilt: out,
@@ -424,7 +572,7 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
     );
     write(core, { "cli.js": `console.log(${JSON.stringify(list)});\n` });
     const ok = await smoke({
-      root: repoRoot,
+      root,
       arch: "x64",
       runtimeDir,
       prebuilt: out,

@@ -196,8 +196,13 @@ export function entryState(
   const mine = installed.get(entry.name);
   const inst = mine && mine.kind === entry.kind ? mine : null;
   if (inst) {
-    // 配置待写（安装、更新或保存值没走完）同样按已损坏处理：修复即从中断处补完
-    if (inst.broken || inst.missing || inst.configPending || options.missingServers?.has(inst.name))
+    // 配置待写且文件完好时优先补写已安装版本（不换包、保留用户自加 env），补写后再提供索引推荐版本的更新；
+    // 索引里已找不到该版本、或文件损坏 / 丢失时退回兼容的推荐版本重新安装
+    if (inst.configPending && !inst.broken && !inst.missing) {
+      const current = entry.versions.find((v) => v.version === inst.version) ?? null;
+      return { status: "broken", target: current ?? target, installed: inst };
+    }
+    if (inst.broken || inst.missing || options.missingServers?.has(inst.name))
       return { status: "broken", target, installed: inst };
     if (target && compareSemVer(target.version, inst.version) > 0)
       return { status: "update", target, installed: inst };

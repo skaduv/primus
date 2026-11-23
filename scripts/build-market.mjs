@@ -45,10 +45,10 @@ import { crc32 } from "node:zlib";
 import { parse as parseYaml } from "yaml";
 import {
   compareSemVer,
-  ENV_NAME_RE,
   isReservedEnvName,
   isSafeArg,
   isSafeRelativePath,
+  isValidEnvName,
   isValidRange,
   MARKET_ARCHES,
   MARKET_NAME_RE,
@@ -410,10 +410,13 @@ export function caseCollisions(paths) {
   return out;
 }
 
-/** 读出要打包的文件并扫描密钥、检查上限：返回 [{ path, data }] */
+/** 读出要打包的文件并扫描密钥、检查上限（在读取任何文件内容前先检查数量、路径与大小上限）：返回 [{ path, data }] */
 function packFiles(files, limits, fail) {
-  if (files.length > limits.entries) fail(`文件超过 ${limits.entries} 个`);
-  const packed = [];
+  let rejectRead = false;
+  if (files.length > limits.entries) {
+    fail(`文件超过 ${limits.entries} 个`);
+    rejectRead = true;
+  }
   for (const [path, other] of caseCollisions(files.map((f) => f.path)))
     fail(`${path} 与 ${other} 只差大小写，Windows 上会互相覆盖`);
   let total = 0;
@@ -422,13 +425,23 @@ function packFiles(files, limits, fail) {
       fail(
         `${f.path}：路径不能被安装器解压（超过 1024 字节、含 Windows 不允许的字符或设备名、以点或空格结尾）`,
       );
-    if (f.size > limits.file) fail(`${f.path} 超过 ${limits.file / 1024 / 1024} MiB`);
+    if (f.size > limits.file) {
+      fail(`${f.path} 超过 ${limits.file / 1024 / 1024} MiB`);
+      rejectRead = true;
+    }
     total += f.size;
+  }
+  if (total > limits.total) {
+    fail(`文件合计超过 ${limits.total / 1024 / 1024} MiB`);
+    rejectRead = true;
+  }
+  if (rejectRead) return [];
+  const packed = [];
+  for (const f of files) {
     const data = readFileSync(f.abs);
     for (const hit of scanSecrets(data)) fail(`${f.path} 疑似包含${hit}，仓库里不得出现真实密钥`);
     packed.push({ path: f.path, data });
   }
-  if (total > limits.total) fail(`文件合计超过 ${limits.total / 1024 / 1024} MiB`);
   return packed;
 }
 
@@ -488,8 +501,8 @@ function mcpEnv(value, fail) {
   const out = {};
   for (const [name, spec] of Object.entries(value)) {
     const p = `market.yaml env.${name}`;
-    if (!ENV_NAME_RE.test(name)) {
-      fail(`${p}：变量名只能是字母或 _ 开头的字母、数字、_ 与 -`);
+    if (!isValidEnvName(name)) {
+      fail(`${p}：变量名只能是字母或 _ 开头的字母、数字、_ 与 -（不能为 __proto__）`);
       continue;
     }
     if (isReservedEnvName(name)) {
@@ -550,17 +563,26 @@ function mcpDeps(serverDir, runtime, fail) {
   }
   if (has("package.json")) fail("Python 运行时的 MCP 不能有 package.json");
   if (!has("requirements.txt")) return false;
-  const lines = readFileSync(join(serverDir, "requirements.txt"), "utf8")
+  const { lines, invalid } = parsePythonRequirements(
+    readFileSync(join(serverDir, "requirements.txt"), "utf8"),
+  );
+  for (const line of invalid)
+    fail(`server/requirements.txt 的“${line}”应写成 包名==版本（锁定精确版本）`);
+  return lines.length > 0;
+}
+
+const PYTHON_PIN_RE =
+  /^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9._,-]+\])?==[A-Za-z0-9.!+_-]+(\s*;.+)?$/;
+
+/** 解析并校验 requirements.txt：每条有效依赖必须用 == 锁定精确版本（生成器与 market-mcp prepare 共用） */
+export function parsePythonRequirements(text) {
+  const lines = text
+    .replace(/^\uFEFF/, "")
     .split(/\r?\n/)
     .map((l) => l.replace(/#.*$/, "").trim())
     .filter(Boolean);
-  for (const line of lines) {
-    if (
-      !/^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9._,-]+\])?==[A-Za-z0-9.!+_-]+(\s*;.+)?$/.test(line)
-    )
-      fail(`server/requirements.txt 的“${line}”应写成 包名==版本（锁定精确版本）`);
-  }
-  return lines.length > 0;
+  const invalid = lines.filter((line) => !PYTHON_PIN_RE.test(line));
+  return { lines, invalid };
 }
 
 /** 递归列出目录下的文件（跳过 . 开头的项，`keepDot` 认可的除外），目录不存在时返回 null */
@@ -577,10 +599,10 @@ function listDir(dir, fail, keepDot) {
 }
 
 /**
- * 读并校验一个 MCP 条目。`prebuilt` 为预装依赖的目录（`<目录>/<arch>/<名>/`），只有带依赖的条目需要。
- * 返回 { entry, version（含 mcp 模板与 sourceSha256）, packages: [{ arch, files }], icon, readme }
+ * 读并校验一个 MCP 条目的清单与源码（不读预装依赖目录，供 buildMarket 先判断能否复用已发布包）。
+ * 返回 { entry, version（含 mcp 模板与 sourceSha256）, arches, runtime, needsDeps, sourcePacked, icon, readme }
  */
-function readMcp(root, name, errors, prebuilt, onlyArch) {
+function readMcp(root, name, errors) {
   const dir = join(root, KIND_DIRS.mcp, name);
   const where = `mcp/${name}`;
   const local = [];
@@ -634,50 +656,6 @@ function readMcp(root, name, errors, prebuilt, onlyArch) {
   const sourcePacked = source ? packFiles(source, MCP_LIMITS, fail) : [];
   const sourceSha256 = sha256(deterministicZip(sourcePacked));
 
-  const packages = [];
-  if (!local.length) {
-    for (const arch of arches) {
-      if (onlyArch && arch !== onlyArch) continue;
-      if (!needsDeps) {
-        packages.push({ arch, files: sourcePacked });
-        continue;
-      }
-      if (!prebuilt) {
-        fail(
-          `有依赖，需要 --prebuilt 提供 ${arch} 上预装好依赖的副本（scripts/market-mcp.mjs prepare）`,
-        );
-        continue;
-      }
-      const depDir = DEP_DIRS[runtime];
-      // 依赖目录里 `.` 开头的数据要保留；npm 的 .bin（命令行入口，Unix 上是链接）运行时用不到，不打包
-      const built = listDir(
-        join(prebuilt, arch, name),
-        fail,
-        (p) => p.startsWith(`${depDir}/`) && !p.split("/").includes(".bin"),
-      );
-      if (!built) {
-        fail(`预装目录里没有 ${arch}/${name}`);
-        continue;
-      }
-      const byPath = new Map(built.map((f) => [f.path, f]));
-      for (const f of sourcePacked) {
-        const b = byPath.get(f.path);
-        if (!b || !readFileSync(b.abs).equals(f.data))
-          fail(`预装的 ${arch}/${name}/${f.path} 与仓库里的源码不一致`);
-      }
-      const sourcePaths = new Set(sourcePacked.map((f) => f.path));
-      for (const f of built) {
-        if (!sourcePaths.has(f.path) && !f.path.startsWith(`${depDir}/`))
-          fail(`预装的 ${arch}/${name}/${f.path} 不是源码，也不在 ${depDir}/ 下`);
-      }
-      // 合计大小不在这里查：源码没变时沿用已发布的包，本次重装出的包不发布；要发布新包时 buildMarket 再按 zip 大小
-      // （stored zip 不小于文件合计）检查上限
-      packages.push({
-        arch,
-        files: packFiles(built, { ...MCP_LIMITS, total: Number.POSITIVE_INFINITY }, fail),
-      });
-    }
-  }
   errors.push(...local);
   if (local.length) return null;
   const { entry, version, icon } = entryOf("mcp", name, common, meta.category);
@@ -688,7 +666,62 @@ function readMcp(root, name, errors, prebuilt, onlyArch) {
   version.mcp = mcp;
   version.sourceSha256 = sourceSha256;
   // arches：清单声明的全部架构（只打一个架构的冒烟也按它判断能否沿用已发布的包）
-  return { entry, version, packages, arches, icon, readme: common.readme };
+  return {
+    entry,
+    version,
+    arches,
+    runtime,
+    needsDeps,
+    sourcePacked,
+    icon,
+    readme: common.readme,
+  };
+}
+
+/** 需要发布新包时才读取并校验 MCP 各架构的预装依赖，在读取文件内容前按 256 MiB 拒绝超限输入 */
+function loadMcpPackages(item, name, prebuilt, onlyArch, errors) {
+  const where = `mcp/${name}`;
+  const local = [];
+  const fail = (m) => local.push(`${where}：${m}`);
+  const packages = [];
+  for (const arch of item.arches) {
+    if (onlyArch && arch !== onlyArch) continue;
+    if (!item.needsDeps) {
+      packages.push({ arch, files: item.sourcePacked });
+      continue;
+    }
+    if (!prebuilt) {
+      fail(
+        `有依赖，需要 --prebuilt 提供 ${arch} 上预装好依赖的副本（scripts/market-mcp.mjs prepare）`,
+      );
+      continue;
+    }
+    const depDir = DEP_DIRS[item.runtime];
+    // 依赖目录里 `.` 开头的数据要保留；npm 的 .bin（命令行入口，Unix 上是链接）运行时用不到，不打包
+    const built = listDir(
+      join(prebuilt, arch, name),
+      fail,
+      (p) => p.startsWith(`${depDir}/`) && !p.split("/").includes(".bin"),
+    );
+    if (!built) {
+      fail(`预装目录里没有 ${arch}/${name}`);
+      continue;
+    }
+    const byPath = new Map(built.map((f) => [f.path, f]));
+    for (const f of item.sourcePacked) {
+      const b = byPath.get(f.path);
+      if (!b || !readFileSync(b.abs).equals(f.data))
+        fail(`预装的 ${arch}/${name}/${f.path} 与仓库里的源码不一致`);
+    }
+    const sourcePaths = new Set(item.sourcePacked.map((f) => f.path));
+    for (const f of built) {
+      if (!sourcePaths.has(f.path) && !f.path.startsWith(`${depDir}/`))
+        fail(`预装的 ${arch}/${name}/${f.path} 不是源码，也不在 ${depDir}/ 下`);
+    }
+    packages.push({ arch, files: packFiles(built, MCP_LIMITS, fail) });
+  }
+  errors.push(...local);
+  return local.length ? null : packages;
 }
 
 /** MCP 模板里决定安装与启动行为的部分（规范化成字符串比较）；展示用的文案不算 */
@@ -763,33 +796,24 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
 
   const files = [];
   const entries = [];
+  /** 生成器当前处理的源清单版本（条目名 → 版本号），供 smokePlan 直接定位而不从排序历史推断 */
+  const currentVersions = {};
   const items = [
     ...names.skill.map((name) => ["skill", name]),
     ...names.mcp.map((name) => ["mcp", name]),
   ];
   for (const [kind, name] of items) {
     const where = `${KIND_DIRS[kind]}/${name}`;
-    const item =
-      kind === "skill"
-        ? readSkill(root, name, errors)
-        : readMcp(root, name, errors, prebuilt, onlyArch);
+    const item = kind === "skill" ? readSkill(root, name, errors) : readMcp(root, name, errors);
     if (!item) continue;
     // 只看一个架构（冒烟）：不支持该架构的 MCP 跳过
-    if (!item.packages.length) continue;
+    if (kind === "mcp" && onlyArch && !item.arches.includes(onlyArch)) continue;
     const ver = item.version.version;
-    // 安装包：技能一个（skill-<名>-<版本>.zip），MCP 每个架构一个（mcp-<名>-<版本>-<arch>.zip）
-    const built = item.packages.map(({ arch, files: packed }) => {
-      const zip = deterministicZip(packed);
-      const file = arch ? `${kind}-${name}-${ver}-${arch}.zip` : `${kind}-${name}-${ver}.zip`;
-      return { arch, zip, pkg: { file, size: zip.length, sha256: sha256(zip) } };
-    });
-    const fresh = { ...item.version };
-    if (kind === "mcp") fresh.packages = Object.fromEntries(built.map((b) => [b.arch, b.pkg]));
-    else fresh.package = built[0].pkg;
     const old = prevByName.get(name.toLowerCase());
     const versions = [];
     let publishTimestamp = generatedAt;
     let reuse = null;
+    let same = null;
     if (old) {
       if (old.kind !== kind || old.name !== name) {
         errors.push(
@@ -797,46 +821,29 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
         );
         continue;
       }
-      const same = old.versions.find((v) => v.version === ver);
+      same = old.versions.find((v) => v.version === ver) ?? null;
       // MCP 的安装契约（运行时、入口、参数、暴露方式、环境变量名与必填 / 密码属性）变了必须升版本：
       // 已安装同一版本的用户不会更新，新模板也不能配旧安装包。只改展示文案（label、description、helpUrl）可以复用
-      if (same && kind === "mcp" && mcpContract(same.mcp) !== mcpContract(fresh.mcp)) {
+      if (same && kind === "mcp" && mcpContract(same.mcp) !== mcpContract(item.version.mcp)) {
         errors.push(
           `${where}：版本 ${ver} 已发布，但 MCP 的启动模板变了（运行时、入口、参数、暴露方式或环境变量声明）；请在 market.yaml 里升版本号`,
         );
         continue;
       }
       if (same) {
-        const samePackages = () => {
-          const a = versionPackages(same);
-          const b = versionPackages(fresh);
-          return (
-            a.length === b.length &&
-            a.every(
-              (p, i) => p.sha256 === b[i].sha256 && p.size === b[i].size && p.file === b[i].file,
-            )
-          );
-        };
-        // 与清单声明的全部架构比较（onlyArch 时本次只打了一个架构的包）
-        const freshArches = item.arches ?? Object.keys(fresh.packages ?? {});
+        publishTimestamp = same.publishTimestamp;
+        // 先于读取预装文件与生成 ZIP 判断能否复用：MCP 源码与架构集合都没变时直接沿用已发布的安装包
         const sameArches =
+          kind === "mcp" &&
           JSON.stringify(Object.keys(same.packages ?? {}).sort()) ===
-          JSON.stringify([...freshArches].sort());
-        // MCP 的依赖在 CI 上重装：源码与架构都没变就沿用已发布的安装包
+            JSON.stringify([...item.arches].sort());
         if (
           kind === "mcp" &&
           same.sourceSha256 &&
-          same.sourceSha256 === fresh.sourceSha256 &&
+          same.sourceSha256 === item.version.sourceSha256 &&
           sameArches
         )
           reuse = same;
-        else if (!samePackages()) {
-          errors.push(
-            `${where}：版本 ${ver} 已发布，但内容变了；已发布的版本号不能复用，请在 market.yaml 里升版本号`,
-          );
-          continue;
-        }
-        publishTimestamp = same.publishTimestamp;
       } else {
         const highest = old.versions.reduce(
           (a, v) => (compareSemVer(v.version, a) > 0 ? v.version : a),
@@ -849,22 +856,49 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
       }
       versions.push(...old.versions.filter((v) => v.version !== ver));
     }
-    // 给出冒烟记录时，沿用的已发布包也必须正是 mcp 作业冒烟过的那个（两个作业之间 Release 上的索引变了也不放过）
-    const unsmokedReuse =
-      reuse && smoked
+    if (reuse) {
+      // 给出冒烟记录时，沿用的已发布包也必须正是 mcp 作业冒烟过的那个（两个作业之间 Release 上的索引变了也不放过）
+      const unsmokedReuse = smoked
         ? Object.entries(reuse.packages ?? {}).find(
             ([arch, p]) => smoked[arch]?.[p.file] !== p.sha256,
           )
         : undefined;
-    if (unsmokedReuse) {
-      errors.push(
-        `${where}：沿用的已发布安装包 ${unsmokedReuse[1].file} 没有经过本次冒烟，或与冒烟时的字节不同，不发布`,
-      );
-      continue;
-    }
-    if (reuse) versions.push({ ...fresh, packages: reuse.packages, publishTimestamp });
-    else {
-      // 只有要输出新安装包时才检查它的大小：沿用已发布的包时，本次重装出来的包不发布
+      if (unsmokedReuse) {
+        errors.push(
+          `${where}：沿用的已发布安装包 ${unsmokedReuse[1].file} 没有经过本次冒烟，或与冒烟时的字节不同，不发布`,
+        );
+        continue;
+      }
+      versions.push({ ...item.version, packages: reuse.packages, publishTimestamp });
+    } else {
+      const packages =
+        kind === "mcp" ? loadMcpPackages(item, name, prebuilt, onlyArch, errors) : item.packages;
+      if (!packages) continue;
+      // 安装包：技能一个（skill-<名>-<版本>.zip），MCP 每个架构一个（mcp-<名>-<版本>-<arch>.zip）
+      const built = packages.map(({ arch, files: packed }) => {
+        const zip = deterministicZip(packed);
+        const file = arch ? `${kind}-${name}-${ver}-${arch}.zip` : `${kind}-${name}-${ver}.zip`;
+        return { arch, zip, pkg: { file, size: zip.length, sha256: sha256(zip) } };
+      });
+      const fresh = { ...item.version };
+      if (kind === "mcp") fresh.packages = Object.fromEntries(built.map((b) => [b.arch, b.pkg]));
+      else fresh.package = built[0].pkg;
+      if (same) {
+        const a = versionPackages(same);
+        const b = versionPackages(fresh);
+        const identical =
+          a.length === b.length &&
+          a.every(
+            (p, i) => p.sha256 === b[i].sha256 && p.size === b[i].size && p.file === b[i].file,
+          );
+        if (!identical) {
+          errors.push(
+            `${where}：版本 ${ver} 已发布，但内容变了；已发布的版本号不能复用，请在 market.yaml 里升版本号`,
+          );
+          continue;
+        }
+      }
+      // 兜底检查 ZIP 头开销使总包超限的边界情况（原始文件大小总和已在 packFiles 读取内容前检查）
       const tooBig = built.find((b) => b.zip.length > MARKET_PACKAGE_LIMITS[kind]);
       if (tooBig) {
         errors.push(
@@ -886,6 +920,7 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
       versions.push({ ...fresh, publishTimestamp });
       for (const b of built) files.push({ name: b.pkg.file, data: b.zip });
     }
+    currentVersions[name] = ver;
     versions.sort((a, b) => compareSemVer(b.version, a.version));
     entries.push({ ...item.entry, versions });
     if (item.icon) files.push(item.icon);
@@ -913,7 +948,7 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
   const keep = new Set(files.map((f) => f.name));
   for (const e of entries)
     for (const v of e.versions) for (const p of versionPackages(v)) keep.add(p.file);
-  return { index, files, keep: [...keep].sort() };
+  return { index, files, keep: [...keep].sort(), currentVersions };
 }
 
 /** 冒烟记录的文件名（scripts/market-mcp.mjs smoke 写在 `<预装目录>/<arch>/` 下，随预装工件交给 publish 作业） */

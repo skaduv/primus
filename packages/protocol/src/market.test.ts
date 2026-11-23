@@ -4,6 +4,7 @@ import {
   isReservedEnvName,
   isSafeAssetName,
   isSafeRelativePath,
+  isValidEnvName,
   isVersionCompatible,
   joinInstallPath,
   localized,
@@ -349,11 +350,26 @@ describe("MCP 条目（ADR 0024 M2）", () => {
     expect(s.ok && s.index.entries.length).toBe(0);
   });
 
-  it("保留的环境变量名", () => {
+  it("保留与非法环境变量名（含 __proto__）", () => {
     for (const n of ["PRIMUS_PYTHON_PACKAGES", "primus_x", "Path", "NODE_OPTIONS", "PYTHONHOME"])
       expect(isReservedEnvName(n)).toBe(true);
     for (const n of ["AMAP_KEY", "GITHUB_TOKEN", "PRIMUSX"])
       expect(isReservedEnvName(n)).toBe(false);
+    expect(isValidEnvName("AMAP_KEY")).toBe(true);
+    expect(isValidEnvName("__proto__")).toBe(false);
+    const protoEnv = Object.defineProperty({}, "__proto__", {
+      value: { required: true },
+      enumerable: true,
+    });
+    const parsed = parseMarketIndex(
+      indexWith(
+        mcpVersion({
+          mcp: { transport: "stdio", runtime: "node", entry: "a.js", env: protoEnv },
+        }),
+      ),
+    );
+    expect(parsed.ok && parsed.index.entries.length).toBe(0);
+    expect(parsed.ok && parsed.warnings.some((w) => w.includes("__proto__"))).toBe(true);
   });
 
   const template: MarketMcpTemplate = {

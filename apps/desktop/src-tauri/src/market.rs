@@ -365,10 +365,32 @@ fn write_atomic(file: &Path, data: &[u8]) -> io::Result<()> {
     result
 }
 
+/// 创建目录并落盘新创建的各级父目录项，避免首次创建 `ops` 目录本身在断电后丢失。
+fn create_dir_all_durable(dir: &Path) -> io::Result<()> {
+    let mut created = Vec::new();
+    let mut cur = dir;
+    while !cur.exists() {
+        created.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => break,
+        }
+    }
+    fs::create_dir_all(dir)?;
+    for p in created.into_iter().rev() {
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            sync_dir(parent)?;
+        }
+    }
+    Ok(())
+}
+
 /// 先落盘再改名的写入：操作记录与安装记录用它，断电后要么是旧内容、要么是完整的新内容。
 fn write_durable(file: &Path, data: &[u8]) -> io::Result<()> {
     let dir = file.parent().ok_or_else(|| io::Error::other("路径无效"))?;
-    fs::create_dir_all(dir)?;
+    create_dir_all_durable(dir)?;
     let name = file.file_name().unwrap_or_default().to_string_lossy();
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let result = (|| {
@@ -381,21 +403,18 @@ fn write_durable(file: &Path, data: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return result;
     }
-    // 改名本身（目录项）也落盘：Unix 上 fsync 目录；Windows 上 NTFS 的元数据日志按顺序提交，之后的目录改名不会先于
-    // 这次改名生效，这里再尽力刷一次目录句柄（打不开或刷不了时不影响结果）
-    sync_dir(dir);
-    Ok(())
+    // 改名本身（目录项）也落盘：Unix 上 fsync 目录并向上传播失败；Windows 上 NTFS 的元数据日志按顺序提交，
+    // 之后的目录改名不会先于这次改名生效，这里再尽力刷一次目录句柄（打不开或刷不了时不影响结果）
+    sync_dir(dir)
 }
 
 #[cfg(unix)]
-fn sync_dir(dir: &Path) {
-    if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
-        eprintln!("[market] 落盘目录 {} 失败：{e}", dir.display());
-    }
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir).and_then(|d| d.sync_all())
 }
 
 #[cfg(windows)]
-fn sync_dir(dir: &Path) {
+fn sync_dir(dir: &Path) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     // FILE_FLAG_BACKUP_SEMANTICS：打开目录句柄所必需
     let _ = fs::OpenOptions::new()
@@ -403,6 +422,7 @@ fn sync_dir(dir: &Path) {
         .custom_flags(0x0200_0000)
         .open(dir)
         .and_then(|d| d.sync_all());
+    Ok(())
 }
 
 fn write_cache(file: &Path, data: &[u8], meta: &CacheMeta) -> io::Result<()> {

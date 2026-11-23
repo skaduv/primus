@@ -657,6 +657,11 @@ describe("市场 MCP 的安装与卸载流程", () => {
       "amap",
     ]);
     expect([...staleServers(edit({ env: { AMAP_KEY: "k" } }), [inst()], byVersion)]).toEqual([]);
+    // 对账写入失败后 command 仍指向旧运行时：即使没有市场模板也标为损坏；一致时不标
+    const staleCmd = edit({ command: "C:\\OldPrimus\\resources\\runtime\\node.exe" });
+    expect([...staleServers(staleCmd, [inst()], () => null)]).toEqual(["amap"]);
+    const sameCmdCase = edit({ command: NODE.toLowerCase().replace(/\\/g, "/") });
+    expect([...staleServers(sameCmdCase, [inst()], () => null)]).toEqual([]);
   });
 
   it("连接测试：未列出、失败与已连接", async () => {
@@ -1061,5 +1066,83 @@ describe("市场 MCP 状态机：每个故障点都能由重试回到一致状�
     expect(now?.configEnvOnly).toBeUndefined();
     await installMarketMcp(p, dropEntry, dropV, null, now ?? null);
     expect(servers(f.text()).amap.env).toEqual({ AMAP_KEY: "k" });
+  });
+
+  it("目录迁移对账时同步迁移 env.json 中指向旧目录的值，后续更新不会撤销迁移", async () => {
+    const oldDir = "C:\\OldApp\\data\\users\\S-1\\mcp\\amap";
+    const envTpl: MarketMcpTemplate = {
+      ...template,
+      env: {
+        AMAP_KEY: { required: true },
+        DATA_FILE: { required: false },
+        EXTERNAL: { required: false },
+      },
+    };
+    const envV1: MarketVersion = { ...version, mcp: envTpl };
+    const envV2: MarketVersion = { ...version2, mcp: { ...envTpl, args: ["--v2"] } };
+    const envEntry: MarketEntry = { ...entry, versions: [envV2, envV1] };
+    const oldEntry = {
+      command: "C:\\OldApp\\resources\\runtime\\node.exe",
+      args: [`${oldDir}\\index.mjs`],
+      cwd: oldDir,
+      env: {
+        AMAP_KEY: "secret-key",
+        DATA_FILE: `${oldDir}\\data\\cache.db`,
+        EXTERNAL: "D:\\MyData\\keep.db",
+      },
+    };
+    const f = fakePlatform(docOf(oldEntry));
+    f.installed.push(inst({ dir: DIR, installedDir: oldDir, command: NODE }));
+    f.env.set("amap", {
+      AMAP_KEY: "secret-key",
+      DATA_FILE: `${oldDir}\\data\\cache.db`,
+      EXTERNAL: "D:\\MyData\\keep.db",
+    });
+    const p = f.platform as unknown as Platform;
+    expect(await reconcileMarketMcp(p, [...f.installed])).toBe(true);
+    expect(f.env.get("amap")).toEqual({
+      AMAP_KEY: "secret-key",
+      DATA_FILE: `${DIR}\\data\\cache.db`,
+      EXTERNAL: "D:\\MyData\\keep.db",
+    });
+    expect(servers(f.text()).amap.env).toEqual({
+      AMAP_KEY: "secret-key",
+      DATA_FILE: `${DIR}\\data\\cache.db`,
+      EXTERNAL: "D:\\MyData\\keep.db",
+    });
+    // 幂等：再次对账不再改动
+    expect(await reconcileMarketMcp(p, [...f.installed])).toBe(false);
+    // 随后更新（values=null 沿用 env.json）：不会写回旧目录路径
+    await installMarketMcp(p, envEntry, envV2, null, f.installed[0] ?? null);
+    expect(servers(f.text()).amap.env).toEqual({
+      AMAP_KEY: "secret-key",
+      DATA_FILE: `${DIR}\\data\\cache.db`,
+      EXTERNAL: "D:\\MyData\\keep.db",
+    });
+  });
+
+  it("接近 1 MiB 的 mcp.json 修复 configEnvOnly 时按 applyMarketEnv 预检，不因占位命令误拒", async () => {
+    const baseEntry = v1Entry(DIR);
+    // 构造一个已接近 1 MiB、仅剩约 80 字节余量的 mcp.json（不够塞进 260 字符占位 command，但等长 env 替换可写入）
+    const base = `${JSON.stringify({ mcpServers: { amap: baseEntry, pad: { command: "npx", description: "" } } }, null, 2)}\n`;
+    const padLen = 1024 * 1024 - new TextEncoder().encode(base).length - 80;
+    const nearLimit = `${JSON.stringify(
+      { mcpServers: { amap: baseEntry, pad: { command: "npx", description: "x".repeat(padLen) } } },
+      null,
+      2,
+    )}\n`;
+    const f = fakePlatform(nearLimit);
+    const pendingRec = inst({
+      version: "1.0.0",
+      sha256: v1sha,
+      configPending: true,
+      configEnvOnly: true,
+    });
+    f.installed.push(pendingRec);
+    f.env.set("amap", { AMAP_KEY: "2" });
+    const p = f.platform as unknown as Platform;
+    await installMarketMcp(p, entry, version, null, pendingRec);
+    expect(servers(f.text()).amap.env).toEqual({ AMAP_KEY: "2" });
+    expect(f.installed[0]?.configPending).toBeUndefined();
   });
 });

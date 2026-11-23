@@ -51,10 +51,11 @@ fn read_env_file(dirs: &MarketDirs) -> Result<EnvFile, MarketError> {
     })
 }
 
-/// 环境变量名：字母或 `_` 开头，字母、数字、`_`、`-`（与索引的声明规则一致）。
+/// 环境变量名：字母或 `_` 开头，字母、数字、`_`、`-`，拒绝 `__proto__`（与索引的声明规则一致）。
 fn valid_env_name(name: &str) -> bool {
     let mut chars = name.chars();
-    name.len() <= ENV_MAX_NAME
+    name != "__proto__"
+        && name.len() <= ENV_MAX_NAME
         && chars
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
@@ -171,7 +172,7 @@ pub(crate) fn reconcile(dirs: &MarketDirs) -> Reconciled {
             };
             match recover(dirs, kind, name) {
                 Ok(Settled::RolledBack) => done.restored += 1,
-                Ok(Settled::Finished) => done.finished += 1,
+                Ok(Settled::Replaced | Settled::Removed) => done.finished += 1,
                 Ok(Settled::Idle) => {}
                 Err(e) => eprintln!("[market] {name} 的中断操作没能收尾，下次再试：{e}"),
             }

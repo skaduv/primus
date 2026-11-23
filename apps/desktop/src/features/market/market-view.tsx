@@ -369,13 +369,23 @@ export function MarketView() {
       setNotice(null);
       try {
         await saveMarketEnv(await getPlatform(), inst, version, values);
-        setNotice(fill(tm.saved, { name: localized(entry.title) }));
-        await testConnection(inst);
       } catch (e) {
         setActionError({ title: tm.saveFailed, message: errorText(e, tm.saveFailed) });
         // 可能已停在“配置待写”：重读列表，界面改为提供修复（校验失败、什么也没改时照常可继续编辑）
         await refreshInstalled().catch(() => {});
+        return;
       }
+      setNotice(fill(tm.saved, { name: localized(entry.title) }));
+      // 重读安装记录：清掉保存期间并发刷新可能读到的 configPending，刷新失败时不把已提交的保存报为保存失败
+      try {
+        await refreshInstalled();
+      } catch (e) {
+        setActionError({
+          title: tm.refreshAfterSaveFailed,
+          message: errorText(e, tm.refreshAfterSaveFailed),
+        });
+      }
+      await testConnection(inst);
     });
 
   const index = loaded?.index ?? null;

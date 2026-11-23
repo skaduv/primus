@@ -131,6 +131,11 @@ export const MARKET_ASSET_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const KEY_RE = /^[A-Za-z0-9_-]{1,64}$/;
 export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,127}$/;
+
+/** 环境变量 / 请求头名是否合法：拒绝 `__proto__`，避免普通对象赋值静默丢弃声明 */
+export function isValidEnvName(name: string): boolean {
+  return name !== "__proto__" && ENV_NAME_RE.test(name);
+}
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?$/;
 
@@ -364,7 +369,7 @@ function fields(
   const out: Record<string, MarketMcpField> = {};
   for (const [name, spec] of Object.entries(v)) {
     const p = `${path}.${name}`;
-    if (!ENV_NAME_RE.test(name)) {
+    if (!isValidEnvName(name)) {
       issues.add(p, "名字无效");
       continue;
     }

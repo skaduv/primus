@@ -326,6 +326,78 @@ describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {
     expect(install).not.toHaveBeenCalled();
     expect((await mcpJson(platform)).datetime).toEqual({ command: "node", args: ["mine.js"] });
   });
+
+  it("保存环境变量成功后刷新安装记录（清掉并发刷新读到的 configPending），仅刷新失败不报保存失败", async () => {
+    const dir = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock\\mcp\\amap-weather";
+    const market = createMockMarket({
+      installed: [
+        {
+          kind: "mcp",
+          name: "amap-weather",
+          version: "1.0.0",
+          sha256: "a".repeat(64),
+          installedAt: 1,
+          source: "official",
+          dir,
+          broken: false,
+          runtime: "node",
+          entry: "index.mjs",
+          server: "amap-weather",
+          command: MOCK_NODE_EXE,
+          installId: "inst-1",
+        },
+      ],
+      env: { "amap-weather": { AMAP_KEY: "old-key" } },
+    });
+    let failNextList = false;
+    const platform = setup({
+      ...market,
+      marketInstalledList: async () => {
+        if (failNextList) {
+          failNextList = false;
+          throw new Error("list-boom");
+        }
+        return market.marketInstalledList();
+      },
+    });
+    const file = await platform.mcpConfigRead();
+    const doc = JSON.parse(file.text ?? "{}");
+    doc.mcpServers = {
+      ...(doc.mcpServers ?? {}),
+      "amap-weather": {
+        command: MOCK_NODE_EXE,
+        args: [`${dir}\\index.mjs`],
+        cwd: dir,
+        env: { AMAP_KEY: "old-key" },
+      },
+    };
+    await platform.mcpConfigWrite(JSON.stringify(doc), file.version);
+    const listSpy = vi.spyOn(platform, "marketInstalledList");
+    const [open] = await screen.findAllByRole("button", { name: "查看 高德天气 的详情" });
+    if (!open) throw new Error("没有详情按钮");
+    fireEvent.click(open);
+    const dialog = within(await screen.findByRole("dialog"));
+    const input = (await dialog.findByLabelText(/^高德/)) as HTMLInputElement;
+    await waitFor(() => expect(input.disabled).toBe(false));
+    const beforeCalls = listSpy.mock.calls.length;
+    fireEvent.change(input, { target: { value: "new-key" } });
+    fireEvent.click(dialog.getByRole("button", { name: strings.settings.market.mcp.save }));
+    // 保存成功后调用了刷新安装列表，且出现保存成功提示
+    await waitFor(() => expect(listSpy.mock.calls.length).toBeGreaterThan(beforeCalls + 1));
+    await screen.findByText(/已保存.*高德天气/);
+    // 再保存一次，且模拟保存后的状态刷新失败：保留成功提示，提示刷新失败而不是保存失败
+    const origMark = platform.marketConfigMark.bind(platform);
+    vi.spyOn(platform, "marketConfigMark").mockImplementation(async (n, id, pending) => {
+      const res = await origMark(n, id, pending);
+      if (!pending) failNextList = true;
+      return res;
+    });
+    fireEvent.change(input, { target: { value: "new-key-2" } });
+    fireEvent.click(dialog.getByRole("button", { name: strings.settings.market.mcp.save }));
+    const alert = await screen.findByRole("alert", { hidden: true });
+    expect(alert.textContent).toContain(strings.settings.market.mcp.refreshAfterSaveFailed);
+    expect(alert.textContent).not.toContain(strings.settings.market.mcp.saveFailed);
+  });
 });
 
 describe("设置·能力中心页签", () => {

@@ -281,7 +281,7 @@ primus/                      （skaduv/primus，私有）
   `sourceSha256`；模板的 `args` 与环境变量的 `description` / `secret`；`versionPackages`、`packageForArch`、
   `missingRequiredEnv`、`isReservedEnvName` 与 `marketMcpServerEntry`（由模板合成 `mcp.json` 条目，前端安装与 CI 冒烟共用）。
 - `scripts/build-market.mjs`：MCP 校验与按架构打包（`mcp-<名>-<版本>-<arch>.zip`，确定性 zip）、密钥扫描（含预装的依赖）、
-  上限 20,000 个文件 / 单文件 128 MiB / 单包 256 MiB；有依赖的条目用 `--prebuilt <目录>/<arch>/<名>/`，核对其中源码与仓库
+  上限 20,000 个文件 / 单文件 128 MiB / 单包 256 MiB；有依赖的条目用 `--prebuilt <目录>`（副本放在 `<目录>/<arch>/<名>/`），核对其中源码与仓库
   逐字节一致、多出的文件只在 `node_modules/` / `site-packages/` 下。`scripts/market-mcp.mjs`：`prepare`（复制 `server/`
   并装依赖）与 `smoke`（第 6 节第 3 步，见下）。`.github/workflows/market.yml` 新增 `mcp` 作业（x64：`windows-2025`，
   ARM64：`windows-11-arm`），仍只从 `main` 发布。

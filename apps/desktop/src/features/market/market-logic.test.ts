@@ -147,4 +147,33 @@ describe("条目状态与兼容性", () => {
     // 插件仍未支持
     expect(entryState({ ...amap, kind: "plugin" }, none, "0.1.7").status).toBe("unsupported");
   });
+
+  it("配置待写且文件完好时优先修复已安装版本，目录丢失或损坏时仍用兼容的推荐版本", () => {
+    const amap = find("amap-weather");
+    const v1 = amap.versions[0];
+    if (!v1) throw new Error("v1");
+    const v2 = { ...v1, version: "2.0.0", publishTimestamp: v1.publishTimestamp + 10 };
+    const upgraded = { ...amap, versions: [v2, v1] };
+    const pendingV1: MarketInstalled = {
+      ...installed("amap-weather", "1.0.0"),
+      kind: "mcp",
+      configPending: true,
+      configEnvOnly: true,
+    };
+    // v1 保存值中断后索引推出 v2：修复目标仍是 v1（先补写 env、保留用户自加字段），补完后再提示更新到 v2
+    expect(
+      entryState(upgraded, new Map([["amap-weather", pendingV1]]), "0.1.7", { arch: "x64" }),
+    ).toMatchObject({ status: "broken", target: { version: "1.0.0" } });
+    // 目录丢失或损坏：仍用兼容的推荐版本 v2 重新安装
+    expect(
+      entryState(upgraded, new Map([["amap-weather", { ...pendingV1, missing: true }]]), "0.1.7", {
+        arch: "x64",
+      }),
+    ).toMatchObject({ status: "broken", target: { version: "2.0.0" } });
+    expect(
+      entryState(upgraded, new Map([["amap-weather", { ...pendingV1, broken: true }]]), "0.1.7", {
+        arch: "x64",
+      }),
+    ).toMatchObject({ status: "broken", target: { version: "2.0.0" } });
+  });
 });

@@ -38,8 +38,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
+import { SUPPORTED_PROTOCOL_VERSIONS } from "../agent-core/packages/mcp/src/protocol/types.ts";
 import {
   localized,
   MARKET_ARCHES,
@@ -52,6 +54,7 @@ import {
   DEP_DIRS,
   manifestArches,
   nodeDependencyNames,
+  parsePythonRequirements,
   readManifest,
   smokedFile,
 } from "./build-market.mjs";
@@ -113,12 +116,7 @@ export function hasDeps(serverDir, runtime) {
     }
   }
   const req = join(serverDir, "requirements.txt");
-  return (
-    existsSync(req) &&
-    readText(req)
-      .split(/\r?\n/)
-      .some((l) => l.replace(/#.*$/, "").trim())
-  );
+  return existsSync(req) && parsePythonRequirements(readText(req)).lines.length > 0;
 }
 
 /** 读 UTF-8 文本（去掉 BOM） */
@@ -132,7 +130,7 @@ function readText(file) {
  * zip }，`zip` 为要发布的新包字节（生成器的输出），沿用已发布的包时为 null（`pkg` 是已发布的那个）
  */
 export function smokePlan({ root, prebuilt, arch, previous }) {
-  const { index, files } = buildMarket({
+  const { index, files, currentVersions } = buildMarket({
     root,
     generatedAt: 0,
     prebuilt,
@@ -143,8 +141,8 @@ export function smokePlan({ root, prebuilt, arch, previous }) {
   return index.entries
     .filter((e) => e.kind === "mcp")
     .map((e) => {
-      // 版本只增不减：仓库里的当前版本总是排在最前
-      const v = e.versions[0];
+      const currentVer = currentVersions[e.name];
+      const v = e.versions.find((x) => x.version === currentVer) ?? e.versions[0];
       const pkg = v.packages[arch];
       return {
         name: e.name,
@@ -197,6 +195,16 @@ export function prepare({ root, arch, runtimeDir, out, run = runSync }) {
         );
       },
     });
+    if (runtime === "python") {
+      const req = join(dest, "requirements.txt");
+      if (existsSync(req)) {
+        const { invalid } = parsePythonRequirements(readText(req));
+        if (invalid.length)
+          throw new Error(
+            `mcp/${name}/server/requirements.txt 的“${invalid[0]}”应写成 包名==版本（锁定精确版本）`,
+          );
+      }
+    }
     for (const [cmd, args] of prepareCommands(runtime, {
       runtimeDir,
       hasDeps: hasDeps(dest, runtime),
@@ -236,6 +244,8 @@ export function smokeStdio(entry, timeoutMs = SMOKE_TIMEOUT_MS) {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     let buf = "";
     let stderr = "";
     let settled = false;
@@ -265,67 +275,89 @@ export function smokeStdio(entry, timeoutMs = SMOKE_TIMEOUT_MS) {
     child.on("error", (e) => finish(new Error(`无法启动：${e.message}`)));
     child.on("exit", (code) => {
       closed = true;
+      stderr += stderrDecoder.end();
       finish(new Error(`进程提前退出（${code}）${stderr ? `：${stderr.trim().slice(-500)}` : ""}`));
     });
     child.stderr.on("data", (d) => {
-      stderr += d;
+      stderr += typeof d === "string" ? d : stderrDecoder.write(d);
     });
+    const handleLine = (line) => {
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        finish(new Error(`stdout 出现非 JSON-RPC 内容：${line.slice(0, 200)}`));
+        return false;
+      }
+      if (!msg || typeof msg !== "object" || Array.isArray(msg) || msg.jsonrpc !== "2.0") {
+        finish(new Error(`stdout 出现无效 JSON-RPC 信封：${line.slice(0, 200)}`));
+        return false;
+      }
+      // 服务器发来的请求或通知（有 method）：握手期间可能 ping，按规范回空结果；别的请求回“不支持”，通知忽略
+      if (typeof msg.method === "string") {
+        if (msg.id !== undefined && msg.id !== null)
+          send(
+            msg.method === "ping"
+              ? { id: msg.id, result: {} }
+              : { id: msg.id, error: { code: -32601, message: "Method not found" } },
+          );
+        return true;
+      }
+      if (msg.error) {
+        finish(
+          new Error(
+            `${msg.id === 1 ? "initialize" : "tools/list"} 返回错误：${msg.error?.message ?? String(msg.error)}`,
+          ),
+        );
+        return false;
+      }
+      if (msg.id === 1) {
+        // 握手须真正完成：返回客户端支持的协议版本，并声明非 null 非数组对象的 tools 能力
+        const result = msg.result;
+        if (
+          typeof result?.protocolVersion !== "string" ||
+          !SUPPORTED_PROTOCOL_VERSIONS.includes(result.protocolVersion)
+        ) {
+          finish(
+            new Error(
+              `initialize 返回的 protocolVersion 不受支持：${String(result?.protocolVersion ?? "")}`,
+            ),
+          );
+          return false;
+        }
+        const toolsCap = result.capabilities?.tools;
+        if (!toolsCap || typeof toolsCap !== "object" || Array.isArray(toolsCap)) {
+          finish(new Error("initialize 返回的 capabilities 没有声明 tools"));
+          return false;
+        }
+        send({ method: "notifications/initialized" });
+        send({ id: 2, method: "tools/list", params: {} });
+      } else if (msg.id === 2) {
+        const tools = Array.isArray(msg.result?.tools) ? msg.result.tools.map((t) => t?.name) : [];
+        finish(
+          null,
+          tools.filter((t) => typeof t === "string"),
+        );
+        return false;
+      }
+      return true;
+    };
     child.stdout.on("data", (d) => {
-      buf += d;
+      buf += typeof d === "string" ? d : stdoutDecoder.write(d);
       let at = buf.indexOf("\n");
       while (at >= 0) {
         const line = buf.slice(0, at).trim();
         buf = buf.slice(at + 1);
         at = buf.indexOf("\n");
         if (!line) continue;
-        let msg;
-        try {
-          msg = JSON.parse(line);
-        } catch {
-          finish(new Error(`stdout 出现非 JSON-RPC 内容：${line.slice(0, 200)}`));
-          return;
-        }
-        // 服务器发来的请求或通知（有 method）：握手期间可能 ping，按规范回空结果；别的请求回“不支持”，通知忽略
-        if (typeof msg.method === "string") {
-          if (msg.id !== undefined && msg.id !== null)
-            send(
-              msg.method === "ping"
-                ? { id: msg.id, result: {} }
-                : { id: msg.id, error: { code: -32601, message: "Method not found" } },
-            );
-          continue;
-        }
-        if (msg.error) {
-          finish(
-            new Error(
-              `${msg.id === 1 ? "initialize" : "tools/list"} 返回错误：${msg.error.message}`,
-            ),
-          );
-          return;
-        }
-        if (msg.id === 1) {
-          // 握手须真正完成：返回协商的协议版本，并声明 tools 能力
-          const result = msg.result;
-          if (typeof result?.protocolVersion !== "string" || !result.protocolVersion) {
-            finish(new Error("initialize 没有返回协商的 protocolVersion"));
-            return;
-          }
-          if (!result.capabilities || typeof result.capabilities.tools !== "object") {
-            finish(new Error("initialize 返回的 capabilities 没有声明 tools"));
-            return;
-          }
-          send({ method: "notifications/initialized" });
-          send({ id: 2, method: "tools/list", params: {} });
-        } else if (msg.id === 2) {
-          const tools = Array.isArray(msg.result?.tools)
-            ? msg.result.tools.map((t) => t?.name)
-            : [];
-          finish(
-            null,
-            tools.filter((t) => typeof t === "string"),
-          );
-        }
+        if (!handleLine(line)) return;
       }
+    });
+    child.stdout.on("end", () => {
+      buf += stdoutDecoder.end();
+      const line = buf.trim();
+      buf = "";
+      if (line) handleLine(line);
     });
     send({
       id: 1,

@@ -1,5 +1,14 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -581,7 +590,7 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
     ]);
   });
 
-  it("预装依赖里 . 开头的数据目录照常打包（.bin 除外）；只差大小写的路径拒绝；沿用旧包时不检查新包大小", () => {
+  it("预装依赖里 . 开头的数据目录照常打包（.bin 除外）；只差大小写的路径拒绝", () => {
     const optPkg = JSON.stringify({ name: "d", private: true, dependencies: { n: "1.0.0" } });
     const files = { "server/package.json": optPkg, "server/package-lock.json": "{}" };
     const root = repo(mcp("dot", { files, yaml: mcpYaml("arch: [x64]\n") }));
@@ -632,12 +641,69 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
       );
   });
 
-  it("仓库里的官方条目都能通过构建（含示例 MCP）", () => {
-    const result = buildMarket({ root: join(import.meta.dirname, ".."), generatedAt: 1 });
+  it("拒绝 __proto__ 环境变量声明；先判断复用再读预装，超限新包在读取内容前拒绝", () => {
+    // market.yaml 里声明 __proto__ 不能被静默丢弃
+    const protoRoot = repo(
+      mcp("proto", {
+        yaml: mcpYaml("env:\n  __proto__:\n    required: true\n    label: 坏名字\n"),
+      }),
+    );
+    expect(errorsOf(() => buildMarket({ root: protoRoot, generatedAt: 1 })).join("\n")).toContain(
+      "__proto__",
+    );
+
+    // 首次发布带依赖 MCP，之后源码与架构未变：复用判断在读预装之前，不传 prebuilt 也直接复用
+    const depPkg = JSON.stringify({ name: "d", private: true, dependencies: { n: "1.0.0" } });
+    const files = { "server/package.json": depPkg, "server/package-lock.json": "{}" };
+    const root = repo(mcp("big", { files, yaml: mcpYaml("arch: [x64]\n") }));
+    const okPrebuilt = repo({
+      "x64/big/index.mjs": "console.log('mcp');\n",
+      "x64/big/package.json": depPkg,
+      "x64/big/package-lock.json": "{}",
+      "x64/big/node_modules/n/index.js": "module.exports = 1;\n",
+    });
+    const published = buildMarket({ root, generatedAt: 1, prebuilt: okPrebuilt });
+    // 不传 prebuilt 且不读取预装文件，沿用已发布包直接成功
+    const reused = buildMarket({ root, generatedAt: 2, previous: published.index });
+    expect(reused.index.entries[0].versions[0].packages.x64).toEqual(
+      published.index.entries[0].versions[0].packages.x64,
+    );
+    expect(reused.files.some((f: { name: string }) => f.name.endsWith(".zip"))).toBe(false);
+
+    // 同一份超限候选（3 个各 90 MiB，合计 270 MiB > 256 MiB，单个均小于 128 MiB）：
+    // 沿用旧包时不读取也不报错；首次发布（无 previous）在读取文件内容前即按总大小拒绝
+    const hugePrebuilt = repo({
+      "x64/big/index.mjs": "console.log('mcp');\n",
+      "x64/big/package.json": depPkg,
+      "x64/big/package-lock.json": "{}",
+      "x64/big/node_modules/n/a.bin": "",
+      "x64/big/node_modules/n/b.bin": "",
+      "x64/big/node_modules/n/c.bin": "",
+    });
+    for (const part of ["a.bin", "b.bin", "c.bin"])
+      truncateSync(join(hugePrebuilt, "x64/big/node_modules/n", part), 90 * 1024 * 1024);
+    expect(
+      buildMarket({ root, generatedAt: 3, previous: published.index, prebuilt: hugePrebuilt }).index
+        .entries,
+    ).toHaveLength(1);
+    expect(
+      errorsOf(() => buildMarket({ root, generatedAt: 3, prebuilt: hugePrebuilt })).join("\n"),
+    ).toContain("256 MiB");
+  });
+
+  it("固定示例夹具能通过构建并满足索引契约（含 datetime 与 amap-weather）", () => {
+    const repoRoot = join(import.meta.dirname, "..");
+    const fixture = repo(skill("sample-skill"));
+    for (const name of ["datetime", "amap-weather"]) {
+      cpSync(join(repoRoot, "mcp", name), join(fixture, "mcp", name), { recursive: true });
+    }
+    const result = buildMarket({ root: fixture, generatedAt: 1 });
     const kinds = result.index.entries.map(
       (e: { kind: string; name: string }) => `${e.kind}/${e.name}`,
     );
-    expect(kinds).toEqual(expect.arrayContaining(["mcp/datetime", "mcp/amap-weather"]));
+    expect(kinds).toEqual(
+      expect.arrayContaining(["skill/sample-skill", "mcp/datetime", "mcp/amap-weather"]),
+    );
     const amap = result.index.entries.find((e: { name: string }) => e.name === "amap-weather");
     expect(amap.versions[0].mcp.env.AMAP_KEY).toMatchObject({ required: true, secret: true });
     expect(parseArgs(["--prebuilt", "p"])).toEqual({ prebuilt: "p" });
