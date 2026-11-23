@@ -68,12 +68,13 @@ describe("市场 MCP 的 mcp.json 合成与合并", () => {
       "arm64",
       null,
     ]);
-    expect(isMarketServer({ command: NODE, args: [`${DIR}\\index.mjs`] }, DIR)).toBe(true);
+    const owner = { dir: DIR };
+    expect(isMarketServer({ command: NODE, args: [`${DIR}\\index.mjs`] }, owner)).toBe(true);
     // 大小写与分隔符不同也算（Windows 路径）
-    expect(isMarketServer({ args: ["c:/primus/data/users/s-1/mcp/amap/x.js"] }, DIR)).toBe(true);
-    expect(isMarketServer({ args: [`${DIR}2\\index.mjs`] }, DIR)).toBe(false);
-    expect(isMarketServer({ args: [DIR] }, DIR)).toBe(false);
-    expect(isMarketServer({ url: "https://x" }, DIR)).toBe(false);
+    expect(isMarketServer({ args: ["c:/primus/data/users/s-1/mcp/amap/x.js"] }, owner)).toBe(true);
+    expect(isMarketServer({ args: [`${DIR}2\\index.mjs`] }, owner)).toBe(false);
+    expect(isMarketServer({ args: [DIR] }, owner)).toBe(false);
+    expect(isMarketServer({ url: "https://x" }, owner)).toBe(false);
   });
 
   it("只保存声明过且非空的值", () => {
@@ -123,15 +124,18 @@ describe("市场 MCP 的 mcp.json 合成与合并", () => {
 
   it("同名（或只差 - 与 _）的手写服务器：拒绝，不改动", () => {
     const mine = JSON.stringify({ mcpServers: { amap: { command: "npx", args: ["amap"] } } });
-    expect(installConflict(mine, "amap", DIR)).toContain("mcp.json 中已有服务器“amap”");
+    expect(installConflict(mine, "amap", null)).toContain("mcp.json 中已有服务器“amap”");
+    expect(installConflict(mine, "amap", inst())).toContain("mcp.json 中已有服务器“amap”");
     expect(() => applyMarketServer(mine, inst(), template, { AMAP_KEY: "k" })).toThrow(
       "mcp.json 中已有服务器",
     );
     const clash = JSON.stringify({ mcpServers: { amap_x: { command: "npx" } } });
-    expect(installConflict(clash, "amap-x", DIR)).not.toBeNull();
+    expect(installConflict(clash, "amap-x", null)).not.toBeNull();
     // 自己的条目不算冲突
     const own = applyMarketServer(null, inst(), template, { AMAP_KEY: "k" });
-    expect(installConflict(own, "amap", DIR)).toBeNull();
+    expect(installConflict(own, "amap", inst())).toBeNull();
+    // 全新安装（没有安装记录）：同名的条目即使指向安装目录也算冲突
+    expect(installConflict(own, "amap", null)).not.toBeNull();
     expect(() => applyMarketServer(null, inst({ command: undefined }), template, {})).toThrow(
       "内置运行时",
     );
@@ -165,6 +169,75 @@ describe("市场 MCP 的 mcp.json 合成与合并", () => {
     expect([...missingServers("{", [inst()])]).toEqual([]);
     const records = marketRecords(own, [inst()]);
     expect([...records.keys()]).toEqual(["amap"]);
+  });
+});
+
+describe("安装根目录变了（App 换了安装位置）", () => {
+  const OLD = "D:\\Apps\\Primus\\data\\users\\S-1\\mcp\\amap";
+  const oldEntry = (patch: Record<string, unknown> = {}) => ({
+    command: "D:\\Apps\\Primus\\resources\\runtime\\node.exe",
+    args: [`${OLD}\\Index.mjs`, "--flag"],
+    cwd: OLD,
+    env: { AMAP_KEY: "k" },
+    enabled: false,
+    ...patch,
+  });
+  const doc = (entry: unknown) =>
+    JSON.stringify({ mcpServers: { mine: { command: "npx" }, amap: entry } });
+
+  it("按入口与 users/<SID>/mcp/<名> 认出旧路径的条目；结构不同的手写服务器不算", () => {
+    const owner = { dir: DIR, entry: "index.mjs" };
+    expect(isMarketServer(oldEntry(), owner)).toBe(true);
+    expect(isMarketServer(oldEntry(), { dir: DIR })).toBe(false); // 没有入口记录：只认当前目录
+    expect(isMarketServer({ args: ["D:\\x\\amap\\index.mjs"] }, owner)).toBe(false);
+    expect(
+      isMarketServer({ args: ["D:\\Apps\\data\\users\\S-2\\mcp\\amap\\index.mjs"] }, owner),
+    ).toBe(false);
+    expect(isMarketServer({ args: [`${OLD}\\other.mjs`] }, owner)).toBe(false);
+    expect(
+      isMarketServer({ args: [`${OLD}\\src\\main.py`] }, { dir: DIR, entry: "src/main.py" }),
+    ).toBe(true);
+  });
+
+  it("对账把 command 与指向旧目录的 args、cwd、env 改到当前安装目录，其余字段不动；更新、卸载、缺失判断都认得它", () => {
+    const text = doc(oldEntry());
+    const fixed = reconcileCommands(text, [inst()]);
+    expect(servers(fixed).amap).toEqual({
+      command: NODE,
+      args: [`${DIR}\\Index.mjs`, "--flag"],
+      cwd: DIR,
+      env: { AMAP_KEY: "k" },
+      enabled: false,
+    });
+    expect(servers(fixed).mine).toEqual({ command: "npx" });
+    expect(reconcileCommands(fixed, [inst()])).toBeNull();
+    // Python：site-packages 的路径（env）同样改到新目录
+    const py = inst({ runtime: "python", entry: "src/main.py" });
+    const pyOld = {
+      command: "python.exe",
+      args: [`${OLD}\\src\\main.py`],
+      cwd: OLD,
+      env: { PRIMUS_PYTHON_PACKAGES: `${OLD}\\site-packages`, K: "D:\\elsewhere" },
+    };
+    const pyFixed = servers(reconcileCommands(doc(pyOld), [py])).amap;
+    expect(pyFixed.args).toEqual([`${DIR}\\src\\main.py`]);
+    expect(pyFixed.env).toEqual({
+      PRIMUS_PYTHON_PACKAGES: `${DIR}\\site-packages`,
+      K: "D:\\elsewhere",
+    });
+
+    // 对账之前：不算冲突、不标为缺失，修复与卸载照常
+    expect(installConflict(text, "amap", inst())).toBeNull();
+    expect([...missingServers(text, [inst()])]).toEqual([]);
+    expect(servers(applyMarketServer(text, inst(), template, { AMAP_KEY: "k2" })).amap).toEqual({
+      command: NODE,
+      args: [`${DIR}\\index.mjs`],
+      cwd: DIR,
+      env: { AMAP_KEY: "k2" },
+      enabled: false,
+    });
+    expect(Object.keys(servers(removeMarketServer(text, inst())))).toEqual(["mine"]);
+    expect([...marketRecords(text, [inst()]).keys()]).toEqual(["amap"]);
   });
 });
 

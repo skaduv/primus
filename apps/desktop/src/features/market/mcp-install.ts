@@ -1,13 +1,16 @@
 // 能力市场·MCP 的安装、更新、修复、卸载与连接测试（ADR 0024 第 7.2、7.3 节）。薄壳只放文件（解压、install.json、
 // env.json）；`mcp.json` 的服务器条目在这里合成（`@primus/protocol` 的 marketMcpServerEntry，与 CI 冒烟同一套写法），
 // 用 mcp-config.ts 的校验与合并写入，保留原文其余内容与键顺序：
-// - 识别“市场条目”：`mcp.json` 里与已安装记录同名、`args[0]` 在其安装目录内的 stdio 服务器；
+// - 识别“市场条目”：`mcp.json` 里与已安装记录同名、`args[0]` 在其安装目录内的 stdio 服务器；安装根目录变了
+//   （App 换了安装位置、数据随之迁移）时，`args[0]` 仍是旧的绝对路径，只要它是 `<旧目录>/<入口>`、且旧目录的最后
+//   几段（`users/<SID>/mcp/<名>`）与当前安装目录相同，也认作这个市场条目；
 // - 安装：同名的手写服务器存在时拒绝（请用户先在 MCP 页签改名或删除）→ marketInstall → 保存填写的值（env.json，明文）
 //   → 写 `mcp.json`（版本冲突时重读重试一次；全新安装仍失败则卸载回滚）→ `mcp list` 测试连接；
 // - 更新 / 修复：同样写入，但保留用户在条目上改过的非启动字段（enabled、exposure、description、timeout 等），
 //   启动相关的 command / args / cwd / env 以市场模板为准；
 // - 卸载：先删 `mcp.json` 条目，再让薄壳删目录与 env.json 里的值，两处都不留残余；
 // - 对账：已安装的市场条目在 `mcp.json` 里的 command 与当前内置运行时路径不一致（安装目录变了）时改写；
+//   启动字段（args、cwd、env 的值）指向旧安装目录的，一并改到当前安装目录；
 //   缺少服务器条目的标为“已损坏”，由界面提供修复。
 
 import {
@@ -51,11 +54,62 @@ function pathKey(p: string): string {
   return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 
-/** 服务器条目是不是由这个安装目录启动的（`args[0]` 在目录内） */
-export function isMarketServer(entry: unknown, dir: string): boolean {
+/** 识别归属用的安装记录字段：安装目录与入口文件（安装目录内的相对路径，`/` 分隔） */
+export type MarketOwner = Pick<MarketInstalled, "dir" | "entry">;
+
+/**
+ * 安装目录的最后几段（`users/<SID>/mcp/<名>`）：安装根目录变了时旧路径的这几段不变，
+ * 与入口文件一起作为认出旧路径条目的依据（手写的服务器不会恰好放在别处的同一结构里）
+ */
+const OWNER_TAIL = 4;
+
+const segments = (p: string) => pathKey(p).split("/").filter(Boolean);
+
+/**
+ * 服务器条目由这个市场安装启动时，返回它启动用的安装目录（原文写法），否则为 null：
+ * - `args[0]` 在当前安装目录内：返回 `owner.dir`；
+ * - 安装根目录变了：`args[0]` 是 `<旧目录>/<入口>`，旧目录的最后 4 段（`users/<SID>/mcp/<名>`）与当前安装目录相同，
+ *   返回旧目录（对账据此把启动字段改到当前安装目录）。
+ */
+export function launchDir(entry: unknown, owner: MarketOwner): string | null {
   if (!isRecord(entry) || !Array.isArray(entry.args) || typeof entry.args[0] !== "string")
-    return false;
-  return pathKey(entry.args[0]).startsWith(`${pathKey(dir)}/`);
+    return null;
+  const first = entry.args[0];
+  if (pathKey(first).startsWith(`${pathKey(owner.dir)}/`)) return owner.dir;
+  const rel = segments(owner.entry ?? "");
+  const current = segments(owner.dir);
+  const parts = segments(first);
+  if (!rel.length || current.length < OWNER_TAIL || parts.length < rel.length + OWNER_TAIL)
+    return null;
+  if (parts.slice(-rel.length).join("/") !== rel.join("/")) return null;
+  const old = parts.slice(0, -rel.length);
+  if (old.slice(-OWNER_TAIL).join("/") !== current.slice(-OWNER_TAIL).join("/")) return null;
+  // 原文写法：去掉末尾的入口文件（每段前一个分隔符）
+  let cut = first.length;
+  for (let i = 0; i < rel.length; i++)
+    cut = Math.max(first.lastIndexOf("/", cut - 1), first.lastIndexOf("\\", cut - 1));
+  const dir = cut > 0 ? first.slice(0, cut) : "";
+  return segments(dir).join("/") === old.join("/") ? dir : null;
+}
+
+/** 服务器条目是不是由这个市场安装启动的（见 launchDir） */
+export function isMarketServer(entry: unknown, owner: MarketOwner): boolean {
+  return launchDir(entry, owner) !== null;
+}
+
+/** `value` 在 `from` 目录内（或就是它）时换成 `to` 下的同一相对路径（分隔符随 `to`）；否则原样返回 */
+function rebasePath(value: string, from: string, to: string): string {
+  const key = pathKey(value);
+  const base = pathKey(from);
+  if (key === base) return to;
+  if (!key.startsWith(`${base}/`)) return value;
+  // 相对部分取原文（保留大小写）
+  const rest = value
+    .split(/[\\/]+/)
+    .filter(Boolean)
+    .slice(segments(from).length);
+  const sep = to.includes("\\") ? "\\" : "/";
+  return [to.replace(/[\\/]+$/, ""), ...rest].join(sep);
 }
 
 function serversOf(text: string | null): Obj {
@@ -73,13 +127,21 @@ export function marketServerEntry(text: string | null, inst: MarketInstalled): O
   const servers = serversOf(text);
   const name = serverName(inst);
   const entry = Object.hasOwn(servers, name) ? servers[name] : undefined;
-  return isRecord(entry) && isMarketServer(entry, inst.dir) ? entry : null;
+  return isRecord(entry) && isMarketServer(entry, inst) ? entry : null;
 }
 
-/** 安装前检查：`mcp.json` 已有同名（或只差 - 与 _）却不是这个市场条目的服务器时返回说明 */
-export function installConflict(text: string | null, name: string, dir: string): string | null {
+/**
+ * 安装前检查：`mcp.json` 已有同名（或只差 - 与 _）却不是这个市场条目的服务器时返回说明。
+ * `owner` 为已安装的记录（更新、修复）；全新安装为 null
+ */
+export function installConflict(
+  text: string | null,
+  name: string,
+  owner: MarketOwner | null,
+): string | null {
   const servers = serversOf(text);
-  const mine = Object.hasOwn(servers, name) && isMarketServer(servers[name], dir);
+  const mine =
+    owner !== null && Object.hasOwn(servers, name) && isMarketServer(servers[name], owner);
   const conflict = nameConflict(parseMcpDocument(text), name, mine ? name : undefined);
   return conflict ? fill(t.conflict, { name, message: conflict }) : null;
 }
@@ -109,7 +171,7 @@ export function applyMarketServer(
 ): string {
   if (!inst.command) throw new Error(t.noRuntime);
   const name = serverName(inst);
-  const conflict = installConflict(text, name, inst.dir);
+  const conflict = installConflict(text, name, inst);
   if (conflict) throw new Error(conflict);
   const fresh = marketMcpServerEntry(template, inst.dir, inst.command, envValues(template, values));
   const old = marketServerEntry(text, inst);
@@ -130,13 +192,14 @@ export function removeMarketServer(text: string | null, inst: MarketInstalled): 
   const name = serverName(inst);
   if (!servers || !Object.hasOwn(servers, name)) return null;
   // 目录已丢失（missing）的条目只有 mcp.json 里的记录可依：同样按 args[0] 在安装目录内判断
-  if (!isMarketServer(servers[name], inst.dir)) return null;
+  if (!isMarketServer(servers[name], inst)) return null;
   delete servers[name];
   return serializeMcpDocument(doc);
 }
 
 /**
- * 对账：已安装的市场 MCP 在 `mcp.json` 里的 command 与薄壳给出的内置运行时路径不一致时改写（只改 command）。
+ * 对账：已安装的市场 MCP 在 `mcp.json` 里的 command 与薄壳给出的内置运行时路径不一致时改写；条目还指向旧的
+ * 安装目录（安装根目录变了）时，把 args、cwd 与 env 里在旧目录内的路径改到当前安装目录。其余字段不动。
  * 没有改动时返回 null
  */
 export function reconcileCommands(
@@ -148,8 +211,18 @@ export function reconcileCommands(
   for (const inst of installed) {
     if (inst.kind !== "mcp" || inst.missing || !inst.command) continue;
     const entry = marketServerEntry(next, inst);
-    if (!entry || entry.command === inst.command) continue;
-    next = setServer(next, serverName(inst), { ...entry, command: inst.command }, serverName(inst));
+    const from = entry ? launchDir(entry, inst) : null;
+    if (!entry || from === null) continue;
+    const fixed: Obj = { ...entry, command: inst.command };
+    if (pathKey(from) !== pathKey(inst.dir)) {
+      const move = (v: unknown) => (typeof v === "string" ? rebasePath(v, from, inst.dir) : v);
+      if (Array.isArray(entry.args)) fixed.args = entry.args.map(move);
+      if (typeof entry.cwd === "string") fixed.cwd = move(entry.cwd);
+      if (isRecord(entry.env))
+        fixed.env = Object.fromEntries(Object.entries(entry.env).map(([k, v]) => [k, move(v)]));
+    }
+    if (JSON.stringify(fixed) === JSON.stringify(entry)) continue;
+    next = setServer(next, serverName(inst), fixed, serverName(inst));
     changed = true;
   }
   return changed ? next : null;
@@ -167,7 +240,7 @@ export function missingServers(text: string | null, installed: MarketInstalled[]
   for (const inst of installed) {
     if (inst.kind !== "mcp" || inst.missing) continue;
     const entry = servers[serverName(inst)];
-    if (!Object.hasOwn(servers, serverName(inst)) || !isMarketServer(entry, inst.dir))
+    if (!Object.hasOwn(servers, serverName(inst)) || !isMarketServer(entry, inst))
       out.add(inst.name);
   }
   return out;
@@ -252,7 +325,7 @@ export async function installMarketMcp(
   const conflict = installConflict(
     before.text,
     previous ? serverName(previous) : entry.name,
-    previous?.dir ?? "\0",
+    previous,
   );
   if (conflict) throw new Error(conflict);
   const installed = await platform.marketInstall("mcp", entry.name, version.version);
@@ -314,7 +387,7 @@ export function marketRecords(
   }
   for (const v of views) {
     const inst = installed.find(
-      (i) => i.kind === "mcp" && serverName(i) === v.name && isMarketServer(v.entry, i.dir),
+      (i) => i.kind === "mcp" && serverName(i) === v.name && isMarketServer(v.entry, i),
     );
     if (inst) out.set(v.name, inst);
   }

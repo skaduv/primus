@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type Platform, setPlatformForTesting } from "@/lib/platform";
 import { createMockPlatform } from "@/lib/platform/mock";
-import { createMockMarket } from "@/lib/platform/mock/market";
+import { createMockMarket, MOCK_MARKET_INDEX, MOCK_NODE_EXE } from "@/lib/platform/mock/market";
 import { strings } from "@/lib/strings";
 import { CapabilitySettings, tabFromSearch } from "../settings/capability-settings";
 import { MarketView } from "./market-view";
@@ -179,6 +179,137 @@ describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {
     });
     fireEvent.click(repair);
     await waitFor(async () => expect((await mcpJson(platform)).datetime).toBeTruthy());
+  });
+
+  it("已保存的值读取完成前不能安装；读取失败时不当作空值提交，可重新读取", async () => {
+    let resolveEnv: (v: Record<string, string>) => void = () => {};
+    let fail = true;
+    const platform = setup();
+    const install = vi.spyOn(platform, "marketInstall");
+    const envGet = vi.spyOn(platform, "marketEnvGet").mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          if (fail) {
+            fail = false;
+            resolveEnv = resolve;
+            return;
+          }
+          reject(new Error("磁盘错误"));
+        }),
+    );
+    const [open] = await screen.findAllByRole("button", { name: "查看 日期时间 的详情" });
+    if (!open) throw new Error("没有详情按钮");
+    fireEvent.click(open);
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(await dialog.findByText(strings.settings.market.mcp.envLoading)).toBeTruthy();
+    const button = () => dialog.getByRole("button", { name: "安装 日期时间" }) as HTMLButtonElement;
+    const tz = () => dialog.getByLabelText(/^默认时区/) as HTMLInputElement;
+    expect(button().disabled).toBe(true);
+    expect(tz().disabled).toBe(true);
+    resolveEnv({ DATETIME_DEFAULT_TZ: "Asia/Shanghai" });
+    await waitFor(() => expect(tz().value).toBe("Asia/Shanghai"));
+    expect(button().disabled).toBe(false);
+    expect(install).not.toHaveBeenCalled();
+
+    // 重新打开：读取失败时禁止提交，并提供重新读取
+    fireEvent.click(dialog.getByRole("button", { name: t.detail.close }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(open);
+    const again = within(await screen.findByRole("dialog"));
+    expect((await again.findByRole("alert")).textContent).toContain("磁盘错误");
+    expect(
+      (again.getByRole("button", { name: "安装 日期时间" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    envGet.mockResolvedValue({});
+    fireEvent.click(again.getByRole("button", { name: strings.settings.market.mcp.envRetry }));
+    await waitFor(() =>
+      expect(
+        (again.getByRole("button", { name: "安装 日期时间" }) as HTMLButtonElement).disabled,
+      ).toBe(false),
+    );
+  });
+
+  it("从卡片安装时读不出已保存的值：不安装，打开详情并提示", async () => {
+    const platform = setup({
+      marketEnvGet: async () => {
+        throw new Error("磁盘错误");
+      },
+    });
+    const install = vi.spyOn(platform, "marketInstall");
+    fireEvent.click((await card("日期时间")).getByRole("button", { name: "安装 日期时间" }));
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+    expect(
+      (await screen.findAllByRole("alert")).some((a) => a.textContent?.includes("磁盘错误")),
+    ).toBe(true);
+    expect(install).not.toHaveBeenCalled();
+  });
+
+  it("有更新时表单按目标版本的模板填写，更新一并保存；不提供按旧版本模板的保存", async () => {
+    const index = structuredClone(MOCK_MARKET_INDEX);
+    const datetime = index.entries.find((e) => e.name === "datetime");
+    if (!datetime) throw new Error("datetime");
+    const v1 = structuredClone(datetime.versions[0]) as (typeof datetime.versions)[number] & {
+      mcp: { env: Record<string, unknown> };
+    };
+    v1.mcp.env = { OLD_KEY: { required: false, label: { zh: "旧变量" } } };
+    const v2 = structuredClone(v1);
+    v2.version = "2.0.0";
+    v2.publishTimestamp += 1;
+    v2.mcp.env = { NEW_KEY: { required: true, label: { zh: "新变量" } } };
+    datetime.versions = [v2, v1] as typeof datetime.versions;
+    const dir = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock\\mcp\\datetime";
+    const market = createMockMarket({
+      installed: [
+        {
+          kind: "mcp",
+          name: "datetime",
+          version: "1.0.0",
+          sha256: "a".repeat(64),
+          installedAt: 1,
+          source: "official",
+          dir,
+          broken: false,
+          runtime: "node",
+          entry: "index.mjs",
+          server: "datetime",
+          command: MOCK_NODE_EXE,
+        },
+      ],
+      env: { datetime: { OLD_KEY: "old" } },
+    });
+    const platform = setup({
+      ...market,
+      marketIndexFetch: async () => ({
+        text: JSON.stringify(index),
+        fromCache: false,
+        fetchedAt: 1,
+        error: null,
+      }),
+    });
+    const file = await platform.mcpConfigRead();
+    const doc = JSON.parse(file.text ?? "{}");
+    doc.mcpServers = {
+      ...(doc.mcpServers ?? {}),
+      datetime: { command: MOCK_NODE_EXE, args: [`${dir}\\index.mjs`], cwd: dir },
+    };
+    await platform.mcpConfigWrite(JSON.stringify(doc), file.version);
+    const install = vi.spyOn(platform, "marketInstall");
+    const [open] = await screen.findAllByRole("button", { name: "查看 日期时间 的详情" });
+    if (!open) throw new Error("没有详情按钮");
+    fireEvent.click(open);
+    const dialog = within(await screen.findByRole("dialog"));
+    const key = (await dialog.findByLabelText(/^新变量/)) as HTMLInputElement;
+    expect(dialog.queryByLabelText(/^旧变量/)).toBeNull();
+    expect(dialog.getByText(/以下是 v2\.0\.0 需要的值/)).toBeTruthy();
+    expect(dialog.queryByRole("button", { name: strings.settings.market.mcp.save })).toBeNull();
+    await waitFor(() => expect(key.disabled).toBe(false));
+    fireEvent.change(key, { target: { value: "new" } });
+    fireEvent.click(dialog.getByRole("button", { name: `${t.status.update} 日期时间` }));
+    await waitFor(() => expect(install).toHaveBeenCalledWith("mcp", "datetime", "2.0.0"));
+    await waitFor(async () =>
+      expect(await platform.marketEnvGet("datetime")).toEqual({ NEW_KEY: "new" }),
+    );
+    expect((await mcpJson(platform)).datetime.env).toEqual({ NEW_KEY: "new" });
   });
 
   it("mcp.json 已有同名的手写服务器时拒绝安装，不改动任何东西", async () => {

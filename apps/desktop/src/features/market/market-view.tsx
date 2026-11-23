@@ -200,7 +200,23 @@ export function MarketView() {
     if (entry.kind === "mcp") {
       // 从卡片安装：用已保存的值；必填项没填时先打开详情让用户填写
       const platform = await getPlatform();
-      const saved = values ?? (await platform.marketEnvGet(entry.name).catch(() => ({})));
+      let saved = values;
+      if (!saved) {
+        try {
+          saved = await platform.marketEnvGet(entry.name);
+        } catch (e) {
+          // 读不出已保存的值时不能当作空：安装会用空值覆盖它们。没有要填的变量时照常安装
+          if (Object.keys(version.mcp?.env ?? {}).length) {
+            setDetail(entry.name);
+            setActionError({
+              title: t.installFailed,
+              message: fill(tm.envLoadFailed, { message: errorText(e, "") }),
+            });
+            return;
+          }
+          saved = {};
+        }
+      }
       if (version.mcp && missingRequiredEnv(version.mcp, saved).length) {
         setDetail(entry.name);
         setNotice(fill(tm.fillFirst, { name: localized(entry.title) }));
@@ -283,13 +299,13 @@ export function MarketView() {
     }
   };
 
+  /** 修改当前安装的值：`version` 是表单所用的那个版本（当前安装的版本），字段、校验与写入都按它的模板 */
   const saveEnv = async (
     entry: MarketEntry,
     inst: MarketInstalled,
+    version: MarketVersion,
     values: Record<string, string>,
   ) => {
-    const version = entry.versions.find((v) => v.version === inst.version) ?? entry.versions[0];
-    if (!version) return;
     setBusy(entry.name);
     setActionError(null);
     setNotice(null);
@@ -467,7 +483,9 @@ export function MarketView() {
         onUninstall={() => detailEntry && void uninstall(detailEntry)}
         test={detailEntry ? tests[detailEntry.name] : undefined}
         onTest={(inst) => void testConnection(inst)}
-        onSaveEnv={(inst, values) => detailEntry && void saveEnv(detailEntry, inst, values)}
+        onSaveEnv={(inst, version, values) =>
+          detailEntry && void saveEnv(detailEntry, inst, version, values)
+        }
       />
     </div>
   );
@@ -739,33 +757,69 @@ function EntryDetail({
   onUninstall: () => void;
   test: TestState | undefined;
   onTest: (inst: MarketInstalled) => void;
-  onSaveEnv: (inst: MarketInstalled, values: Record<string, string>) => void;
+  onSaveEnv: (
+    inst: MarketInstalled,
+    version: MarketVersion,
+    values: Record<string, string>,
+  ) => void;
 }) {
   const open = entry !== null && state !== null && index !== null;
   const isMcp = entry?.kind === "mcp";
-  const template = (state?.target ?? entry?.versions[0])?.mcp;
+  const inst = state?.installed ?? null;
+  const usable = inst && !inst.missing && !inst.broken && state?.status !== "broken";
+  // 表单只对应一个版本的模板，字段、校验与写入都用它：要安装、更新或修复时是目标版本（填的是它的参数）；
+  // 已是最新时是当前安装的版本（修改的是当前安装的值）
+  const pending =
+    state?.target &&
+    (state.status === "install" || state.status === "update" || state.status === "broken")
+      ? state.target
+      : null;
+  const installedVersion = inst
+    ? (entry?.versions.find((v) => v.version === inst.version) ?? null)
+    : null;
+  const formVersion = pending ?? (inst ? installedVersion : (state?.target ?? entry?.versions[0]));
+  const template = formVersion?.mcp;
   const env = template?.env ?? {};
-  // 表单的值：打开详情时读出已保存的值（安装、更新、修复时回填）
-  const [values, setValues] = useState<{ name: string; values: Record<string, string> } | null>(
-    null,
-  );
+  const needsEnv = isMcp && Object.keys(env).length > 0;
+  const editing = usable && !pending && formVersion === installedVersion && formVersion !== null;
+  // 已保存的值：打开详情时读出（安装、更新、修复时回填）。读取中与读取失败都不能当作“没有保存的值”，
+  // 否则提交会用空值覆盖已保存的值；读取成功前禁用表单与提交，迟到的结果也只替换“读取中”的状态
+  const [envState, setEnvState] = useState<
+    | { name: string; status: "loading" }
+    | { name: string; status: "error"; message: string }
+    | { name: string; status: "ready"; values: Record<string, string> }
+    | null
+  >(null);
+  const [reload, setReload] = useState(0);
   const entryName = open && isMcp ? entry.name : null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reload 只用来触发重新读取
   useEffect(() => {
     if (!entryName) return;
     let active = true;
+    setEnvState({ name: entryName, status: "loading" });
+    const settle = (
+      next:
+        | { name: string; status: "error"; message: string }
+        | { name: string; status: "ready"; values: Record<string, string> },
+    ) => {
+      if (!active) return;
+      setEnvState((cur) => (cur?.name === entryName && cur.status === "loading" ? next : cur));
+    };
     getPlatform()
       .then((p) => p.marketEnvGet(entryName))
-      .catch(() => ({}))
-      .then((saved) => {
-        if (active) setValues({ name: entryName, values: saved });
-      });
+      .then(
+        (values) => settle({ name: entryName, status: "ready", values }),
+        (e) => settle({ name: entryName, status: "error", message: errorText(e, "") }),
+      );
     return () => {
       active = false;
     };
-  }, [entryName]);
-  const formValues = values && values.name === entryName ? values.values : {};
-  const inst = state?.installed ?? null;
-  const usable = inst && !inst.missing && !inst.broken && state?.status !== "broken";
+  }, [entryName, reload]);
+  const envNow = envState && envState.name === entryName ? envState : null;
+  const envReady = !needsEnv || envNow?.status === "ready";
+  const formValues = envNow?.status === "ready" ? envNow.values : {};
+  const blocked =
+    !envReady || (template !== undefined && missingRequiredEnv(template, formValues).length > 0);
   return (
     <Dialog.Root open={open} onOpenChange={(o) => !o && onClose()}>
       <Dialog.Portal>
@@ -811,32 +865,55 @@ function EntryDetail({
                     entry={entry}
                     state={state}
                     busy={busy}
-                    disabled={
-                      disabled ||
-                      (isMcp &&
-                        template !== undefined &&
-                        missingRequiredEnv(template, formValues).length > 0)
-                    }
+                    disabled={disabled || (isMcp && blocked)}
                     onInstall={(v) => onInstall(v, isMcp ? formValues : undefined)}
                   />
                 </div>
               </div>
               <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 pb-6">
                 <p className="text-2xs text-muted">{t.detail.source}</p>
-                {isMcp && template && Object.keys(env).length > 0 && (
+                {isMcp && template && needsEnv && (
                   <div className="flex flex-col gap-3">
                     <McpEnvForm
                       template={template}
                       values={formValues}
-                      onChange={(v) => entryName && setValues({ name: entryName, values: v })}
-                      disabled={disabled}
+                      onChange={(v) =>
+                        entryName && setEnvState({ name: entryName, status: "ready", values: v })
+                      }
+                      disabled={disabled || !envReady}
                     />
-                    {usable && (
+                    {envNow?.status === "loading" && (
+                      <p role="status" className="flex items-center gap-1.5 text-xs text-muted">
+                        <Icon name="loader" size="xs" className="animate-spin" />
+                        {tm.envLoading}
+                      </p>
+                    )}
+                    {envNow?.status === "error" && (
+                      <div className="flex flex-col items-start gap-2">
+                        <SettingsAlert
+                          message={fill(tm.envLoadFailed, { message: envNow.message })}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setReload((n) => n + 1)}
+                          className={settingsButtonClass}
+                        >
+                          <Icon name="retry" size="xs" />
+                          {tm.envRetry}
+                        </button>
+                      </div>
+                    )}
+                    {state.status === "update" && pending && (
+                      <p className="text-2xs text-muted">
+                        {fill(tm.envForTarget, { version: pending.version })}
+                      </p>
+                    )}
+                    {editing && inst && formVersion && (
                       <div>
                         <button
                           type="button"
-                          disabled={disabled || missingRequiredEnv(template, formValues).length > 0}
-                          onClick={() => onSaveEnv(inst, formValues)}
+                          disabled={disabled || blocked}
+                          onClick={() => onSaveEnv(inst, formVersion, formValues)}
                           className={settingsButtonClass}
                         >
                           {tm.save}
