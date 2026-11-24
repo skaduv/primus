@@ -102,7 +102,7 @@ export function ContextButton(props: ContextCardProps) {
                 r={r}
                 fill="none"
                 strokeWidth="2"
-                className="stroke-track-strong"
+                className="stroke-control-fg/65 dark:stroke-track-strong"
               />
               <circle
                 cx="7"
