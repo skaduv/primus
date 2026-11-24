@@ -5,7 +5,7 @@
 //! - 匹配顺序（只用于查表，模型 ID 本身不改）：规范化 ID（小写，去掉 `~`、`厂商/` 前缀与 `:变体`，`.` `_` 换成 `-`）
 //!   精确匹配 → 逐个去掉末尾的推理强度 / 档位 / 日期后缀（`-high`、`-thinking`、`-pro`、`-mini`、`-turbo`、`-20251001`
 //!   等）再查 → 按模型系列的规则推断（claude、gpt-5 / o 系列、gpt-4.1 / 4o、gemini 2.5 以后、deepseek 推理模型、
-//!   glm 4.5 以后、kimi k2.5 以后；系列规则先于逐段去尾，避免 `kimi-k2-9` 退到旧的 `kimi-k2`）→ 逐段去掉末尾一段
+//!   glm 4.5 以后、glm 5.4（1M 上下文、128K 输出、能看图）、kimi k2.5 以后；系列规则先于逐段去尾，避免 `kimi-k2-9` 退到旧的 `kimi-k2`）→ 逐段去掉末尾一段
 //!   再查（`grok-4-20-reasoning-x` → `grok-4-20-reasoning`；剩下的部分必须仍含数字，不会退到 `grok` 这样的系列名）。
 //!   都不匹配时返回 None，由调用方用默认参数。
 
@@ -157,6 +157,11 @@ fn family(key: &str) -> Option<Capabilities> {
     }
     if starts("deepseek-r1") || starts("deepseek-reasoner") {
         return caps(128_000, 32_000, false, true);
+    }
+    // GLM-5.4（含各档位变体）：1M 上下文、最大输出 128K、能看图、支持思考。
+    // 必须排在通用 glm 规则之前（那条按 200K 上下文、不能看图推断；5.2 / 5.3 已收录在能力表里，不受影响）。
+    if starts("glm-5-4") {
+        return caps(1_000_000, 128_000, true, true);
     }
     if ["glm-4-5", "glm-4-6", "glm-4-7", "glm-5"]
         .iter()
@@ -319,6 +324,24 @@ mod tests {
         assert_eq!(strip_segment("my-private-model-v2"), None);
         assert_eq!(lookup("my-private-model-v2"), None);
         assert_eq!(lookup("auto"), None);
+    }
+
+    #[test]
+    fn glm_5_4_has_1m_context_and_images() {
+        // 锁定的模型目录里还没有 glm-5.4：按系列规则取 1M 上下文、128K 输出、能看图、思考
+        let glm54 = Capabilities {
+            context_window: 1_000_000,
+            max_tokens: 128_000,
+            image: true,
+            reasoning: true,
+        };
+        assert_eq!(lookup("glm-5.4"), Some(glm54));
+        assert_eq!(lookup("GLM-5.4"), Some(glm54));
+        assert_eq!(lookup("zai/glm-5.4-highspeed"), Some(glm54));
+        assert_eq!(lookup("glm-5.4-flash-pro"), Some(glm54));
+        // 已收录的旧版本仍按表取值：glm-5.3 不能看图
+        assert_eq!(lookup("glm-5.3"), Some(table()["glm-5-3"]));
+        assert!(!table()["glm-5-3"].image);
     }
 
     #[test]
