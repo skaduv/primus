@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import {
-  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -36,6 +35,7 @@ import {
   scanSecrets,
   writeMarket,
 } from "./build-market.mjs";
+import { marketMcpFixtures } from "./fixtures/market-mcp";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -784,11 +784,7 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
   });
 
   it("固定示例夹具能通过构建并满足索引契约（含 datetime 与 amap-weather）", () => {
-    const repoRoot = join(import.meta.dirname, "..");
-    const fixture = repo(skill("sample-skill"));
-    for (const name of ["datetime", "amap-weather"]) {
-      cpSync(join(repoRoot, "mcp", name), join(fixture, "mcp", name), { recursive: true });
-    }
+    const fixture = repo({ ...skill("sample-skill"), ...marketMcpFixtures });
     const result = buildMarket({ root: fixture, generatedAt: 1 });
     const kinds = result.index.entries.map(
       (e: { kind: string; name: string }) => `${e.kind}/${e.name}`,

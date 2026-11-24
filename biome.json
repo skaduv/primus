@@ -9,6 +9,7 @@
       "!**/.next",
       "!**/target",
       "!**/src-tauri/gen",
+      "!skills/pptx/scripts/apply_theme.js",
       "!apps/desktop/src/components/ui/glass.tsx",
       "!apps/desktop/src/components/ui/glass-motion.ts",
       "!apps/desktop/src/components/ui/glass-surface.tsx",

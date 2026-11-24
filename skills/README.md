@@ -3,7 +3,12 @@
 这里是乾元官方能力市场的**技能**条目（ADR 0024）。每个子目录是一个条目：目录名即条目名（安装 ID），
 内容与 Core 的技能目录格式完全相同，安装后原样放在 `<用户根>\skills\<名>\`，Core 在新会话中加载。
 
-当前没有上架技能。
+当前上架 Word 文档（`docx`）、PDF 文档（`pdf`）、PowerPoint 演示文稿（`pptx`）、技能创建器
+（`skill-creator`）和 Excel 电子表格（`xlsx`）。源码来自
+[Anthropic Skills `e4bb5d9`](https://github.com/anthropics/skills/tree/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills)，
+每个安装包都包含各自的 Apache-2.0 `LICENSE.txt`。市场只分发源码及随附文件，不安装技能运行时可能需要的第三方工具。
+五个市场图标均使用 Material Icon Theme 5.40.0 的现成图形（`word`、`pdf`、`powerpoint`、`skill`、`table`），
+原样转成 PNG；[MIT 许可证](../apps/desktop/src/components/icons/LICENSE-material-icon-theme)也随图标元数据保留。
 
 ```
 skills/
@@ -42,8 +47,8 @@ skills/
 示例：
 
 ```yaml
-title: 周报撰写
-description: 把一周的零散记录整理成结构清晰的中文周报。
+title: 示例技能
+description: 说明技能擅长处理什么任务。
 category: office
 labels: [featured]
 version: 1.0.0

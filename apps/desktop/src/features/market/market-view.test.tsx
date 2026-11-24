@@ -3,10 +3,10 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type Platform, setPlatformForTesting } from "@/lib/platform";
 import { createMockPlatform } from "@/lib/platform/mock";
-import { createMockMarket, MOCK_MARKET_INDEX, MOCK_NODE_EXE } from "@/lib/platform/mock/market";
+import { MOCK_MARKET_INDEX, MOCK_NODE_EXE } from "@/lib/platform/mock/market";
 import { strings } from "@/lib/strings";
 import { CapabilitySettings, tabFromSearch } from "../settings/capability-settings";
-import { MARKET_TEST_INDEX, MARKET_TEST_READMES } from "./market-test-fixtures";
+import { createTestMarket, MARKET_TEST_MCP_INDEX } from "./market-test-fixtures";
 import { MarketView } from "./market-view";
 
 const t = strings.settings.market;
@@ -28,10 +28,7 @@ const card = async (name: string) => {
 
 describe("设置·能力中心·Skills 市场（ADR 0024）", () => {
   const setup = (patch?: Partial<Platform>, offline = false) =>
-    setupMarket("skill", {
-      ...createMockMarket({ index: MARKET_TEST_INDEX, readmes: MARKET_TEST_READMES, offline }),
-      ...patch,
-    });
+    setupMarket("skill", { ...createTestMarket({ offline }), ...patch });
 
   afterEach(() => {
     setPlatformForTesting(undefined);
@@ -119,7 +116,8 @@ describe("设置·能力中心·Skills 市场（ADR 0024）", () => {
 });
 
 describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {
-  const setup = (patch?: Partial<Platform>) => setupMarket("mcp", patch);
+  const setup = (patch?: Partial<Platform>) =>
+    setupMarket("mcp", { ...createTestMarket(), ...patch });
 
   afterEach(() => {
     setPlatformForTesting(undefined);
@@ -251,7 +249,7 @@ describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {
   });
 
   it("有更新时表单按目标版本的模板填写，更新一并保存；不提供按旧版本模板的保存", async () => {
-    const index = structuredClone(MOCK_MARKET_INDEX);
+    const index = structuredClone(MARKET_TEST_MCP_INDEX);
     const datetime = index.entries.find((e) => e.name === "datetime");
     if (!datetime) throw new Error("datetime");
     const v1 = structuredClone(datetime.versions[0]) as (typeof datetime.versions)[number] & {
@@ -264,7 +262,7 @@ describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {
     v2.mcp.env = { NEW_KEY: { required: true, label: { zh: "新变量" } } };
     datetime.versions = [v2, v1] as typeof datetime.versions;
     const dir = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock\\mcp\\datetime";
-    const market = createMockMarket({
+    const market = createTestMarket({
       installed: [
         {
           kind: "mcp",
@@ -333,7 +331,7 @@ describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {
 
   it("保存环境变量成功后刷新安装记录（清掉并发刷新读到的 configPending），仅刷新失败不报保存失败", async () => {
     const dir = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock\\mcp\\amap-weather";
-    const market = createMockMarket({
+    const market = createTestMarket({
       installed: [
         {
           kind: "mcp",
@@ -407,7 +405,7 @@ describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {
     "配置%s失败时保留同次安装的已损坏状态，并安全提示重试",
     async (mode) => {
       const dir = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock\\mcp\\datetime";
-      const market = createMockMarket({
+      const market = createTestMarket({
         installed: [
           {
             kind: "mcp",
@@ -463,7 +461,7 @@ describe("设置·能力中心页签", () => {
     window.history.replaceState(null, "", "/");
   });
 
-  it("默认 Skills 市场下架后显示空状态，MCP 市场不受影响", async () => {
+  it("默认市场只上架五项新技能，MCP 和插件暂空", async () => {
     setPlatformForTesting(createMockPlatform());
     render(<CapabilitySettings />);
     expect(screen.getAllByRole("tab").map((x) => x.textContent)).toEqual([
@@ -472,18 +470,24 @@ describe("设置·能力中心页签", () => {
       tabs.plugins,
     ]);
     expect(screen.getByRole("tab", { name: tabs.skills, selected: true })).toBeTruthy();
-    expect(await screen.findByText(t.emptyMarkets.skill)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /的详情/ })).toBeNull();
+    for (const title of [
+      "Word 文档",
+      "PDF 文档",
+      "PowerPoint 演示文稿",
+      "技能创建器",
+      "Excel 电子表格",
+    ]) {
+      expect(await card(title)).toBeTruthy();
+    }
+    expect(screen.getAllByRole("button", { name: /的详情/ })).toHaveLength(5);
     expect(screen.queryByText(strings.settings.capabilities.skills.installTitle)).toBeNull();
     expect(screen.queryByText(strings.settings.capabilities.skills.installedTitle)).toBeNull();
     expect(screen.queryByText(/工作区|信任/)).toBeNull();
     expect(screen.queryByRole("switch")).toBeNull();
 
     fireEvent.mouseDown(screen.getByRole("tab", { name: tabs.mcp }));
-    await card("日期时间");
-    expect(
-      within(screen.getByRole("tabpanel", { name: tabs.mcp })).queryByText(t.emptyMarkets.skill),
-    ).toBeNull();
+    expect(await screen.findByText(t.emptyMarkets.mcp)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /的详情/ })).toBeNull();
     expect(screen.getByPlaceholderText(t.searchPlaceholders.mcp)).toBeTruthy();
 
     fireEvent.mouseDown(screen.getByRole("tab", { name: tabs.plugins }));
@@ -493,7 +497,7 @@ describe("设置·能力中心页签", () => {
 
   it("在 MCP 市场安装后能在本机配置卸载，返回市场时刷新状态", async () => {
     window.history.replaceState(null, "", "/settings/?group=capabilities&tab=mcp");
-    setPlatformForTesting(createMockPlatform());
+    setPlatformForTesting({ ...createMockPlatform(), ...createTestMarket() });
     render(<CapabilitySettings />);
     const datetime = await card("日期时间");
     fireEvent.click(datetime.getByRole("button", { name: "安装 日期时间" }));
@@ -553,7 +557,7 @@ describe("设置·能力中心页签", () => {
     expect((await card("示例插件")).getByText(t.status.unsupported)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "查看 日期时间 的详情" })).toBeNull();
     fireEvent.mouseDown(screen.getByRole("tab", { name: tabs.skills }));
-    expect(await screen.findByText(t.emptyMarkets.skill)).toBeTruthy();
+    await card("Word 文档");
     expect(screen.queryByRole("button", { name: "查看 示例插件 的详情" })).toBeNull();
   });
 });

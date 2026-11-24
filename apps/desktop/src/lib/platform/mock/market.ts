@@ -4,6 +4,11 @@
 // 拒绝、之后读取返回缓存并带上原因；卸载 MCP 同时删掉 env.json 里它的值。
 
 import type { MarketIndex } from "@primus/protocol";
+import wordIcon from "../../../../../../skills/docx/icon.png";
+import pdfIcon from "../../../../../../skills/pdf/icon.png";
+import powerpointIcon from "../../../../../../skills/pptx/icon.png";
+import skillIcon from "../../../../../../skills/skill-creator/icon.png";
+import excelIcon from "../../../../../../skills/xlsx/icon.png";
 import { strings } from "../../strings";
 import {
   MARKET_INTEGRITY,
@@ -31,11 +36,32 @@ const USER_ROOT = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock";
 /** 预览里内置 node.exe 的路径 */
 export const MOCK_NODE_EXE = "C:\\Program Files\\Primus\\resources\\runtime\\node.exe";
 const sha = (seed: string) => seed.repeat(64).slice(0, 64);
-const pkg = (name: string, version: string) => ({
-  file: `mcp-${name}-${version}.zip`,
-  size: 2400,
-  sha256: sha("0123456789abcdef"),
-});
+const previewSkills: [string, string, string, string][] = [
+  ["docx", "Word 文档", "创建、读取和编辑 .docx 文档，支持模板、评论与修订。", "office"],
+  ["pdf", "PDF 文档", "提取文本与表格、合并拆分页面、填写表单或识别扫描件。", "office"],
+  ["pptx", "PowerPoint 演示文稿", "阅读、创建和编辑 .pptx 幻灯片，支持现有模板和主题。", "office"],
+  ["skill-creator", "技能创建器", "编写、改进和打包技能。部分自动化评测需要额外环境。", "dev"],
+  ["xlsx", "Excel 电子表格", "创建和编辑电子表格，整理数据、编写公式并生成图表。", "data"],
+];
+const previewIcons = new Map([
+  ["icon-docx.png", wordIcon],
+  ["icon-pdf.png", pdfIcon],
+  ["icon-pptx.png", powerpointIcon],
+  ["icon-skill-creator.png", skillIcon],
+  ["icon-xlsx.png", excelIcon],
+]);
+
+async function previewIconData(url: string): Promise<string> {
+  const response = await fetch(url);
+  if (!response.ok) throw new PlatformError("找不到所需的图标");
+  const blob = await response.blob();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
 
 /** 预览用的索引：与 scripts/build-market.mjs 的输出同一格式 */
 export const MOCK_MARKET_INDEX: MarketIndex = {
@@ -47,74 +73,30 @@ export const MOCK_MARKET_INDEX: MarketIndex = {
   metadata: {
     categories: {
       office: { title: { zh: "办公" } },
+      dev: { title: { zh: "开发" } },
+      data: { title: { zh: "数据" } },
     },
     labels: {},
   },
-  entries: [
-    {
-      name: "amap-weather",
-      kind: "mcp",
-      title: { zh: "高德天气" },
-      description: { zh: "用高德开放平台查询国内城市的实况天气与未来几天的预报。" },
-      readme: "readme-amap-weather.md",
-      metadata: { category: "office", labels: [] },
-      versions: [
-        {
-          version: "1.0.0",
-          publishTimestamp: 1795600000,
-          sourceSha256: sha("fedcba9876543210"),
-          packages: {
-            x64: pkg("amap-weather", "1.0.0-x64"),
-            arm64: pkg("amap-weather", "1.0.0-arm64"),
-          },
-          mcp: {
-            transport: "stdio",
-            runtime: "node",
-            entry: "index.mjs",
-            env: {
-              AMAP_KEY: {
-                required: true,
-                secret: true,
-                label: { zh: "高德 Web 服务 Key" },
-                description: { zh: "在高德开放平台控制台创建应用并添加“Web 服务”类型的 Key。" },
-                helpUrl: "https://console.amap.com/dev/key/app",
-              },
-            },
-          },
+  entries: previewSkills.map(([name, title, description, category]) => ({
+    name,
+    kind: "skill",
+    title: { zh: title },
+    description: { zh: description },
+    icon: `icon-${name}.png`,
+    metadata: { category, labels: [] },
+    versions: [
+      {
+        version: "1.0.0",
+        publishTimestamp: 1795680000,
+        package: {
+          file: `skill-${name}-1.0.0.zip`,
+          size: 2400,
+          sha256: sha("0123456789abcdef"),
         },
-      ],
-    },
-    {
-      name: "datetime",
-      kind: "mcp",
-      title: { zh: "日期时间" },
-      description: { zh: "查询任意时区的当前时间、换算时区、计算两个日期相差的天数。" },
-      metadata: { category: "office", labels: [] },
-      versions: [
-        {
-          version: "1.0.0",
-          publishTimestamp: 1795590000,
-          packages: {
-            x64: pkg("datetime", "1.0.0-x64"),
-            arm64: pkg("datetime", "1.0.0-arm64"),
-          },
-          mcp: {
-            transport: "stdio",
-            runtime: "node",
-            entry: "index.mjs",
-            env: {
-              DATETIME_DEFAULT_TZ: { required: false, label: { zh: "默认时区" } },
-            },
-          },
-        },
-      ],
-    },
-  ],
-};
-
-const READMES: Record<string, string> = {
-  "readme-amap-weather.md":
-    "# 高德天气\n\n查询国内城市的实况天气与预报。使用前在高德开放平台申请 **Web 服务** Key。\n",
+      },
+    ],
+  })),
 };
 
 export interface MockMarketOptions {
@@ -153,9 +135,11 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
       return { text: cached, fromCache: false, fetchedAt, error: null };
     },
     marketAsset: async (path) => {
-      const readme = options.readmes?.[path] ?? READMES[path];
-      if (readme === undefined) throw new PlatformError("找不到所需的文件（HTTP 404）");
-      return readme;
+      const readme = options.readmes?.[path];
+      if (readme !== undefined) return readme;
+      const icon = previewIcons.get(path);
+      if (icon) return previewIconData(typeof icon === "string" ? icon : icon.src);
+      throw new PlatformError("找不到所需的文件（HTTP 404）");
     },
     marketInstall: async (kind, name, version) => {
       if (kind === "plugin")
