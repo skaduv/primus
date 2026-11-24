@@ -39,7 +39,6 @@ import {
   type SpeechEvent,
   UPDATE_BUSY,
   type UpdateStatus,
-  type UsageStats,
   type WorkspaceInfo,
 } from "../types";
 import { createMockCapabilities } from "./capabilities";
@@ -58,6 +57,7 @@ import {
   type ScenarioStep,
   steerRecords,
 } from "./scenario";
+import { buildMockUsageHeatmap, buildMockUsageStats } from "./usage";
 
 // 浏览器预览用的 mock 平台（第 16.1.1 节）：不依赖 Tauri 与 Rust，
 // 会话命令由脚本化的假 Core 处理，事件按"每 16ms 一批"推送，与薄壳的合批节奏一致（第 16.4 节）。
@@ -1293,53 +1293,14 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
     settingsSet: async (patch) => {
       settings = { ...settings, ...patch };
     },
-    usageStats: async (): Promise<UsageStats> => {
-      const base = now();
-      const day = 24 * 60 * 60 * 1000;
+    usageStats: async (query) => {
       const demoSession = sortedIndex()[0];
       const sessionRef = demoSession
         ? { path: demoSession.path, id: demoSession.id, workspace: demoSession.workspace }
         : undefined;
-      const calls = [
-        {
-          id: "mock-call-1",
-          timestamp: base - 2 * 60 * 60 * 1000,
-          model: "Mock 大模型",
-          input: 6420,
-          output: 1280,
-          total: 7700,
-          cost: { amount: 0.024, currency: "USD", estimated: true },
-          status: "success" as const,
-          session: sessionRef,
-        },
-        {
-          id: "mock-call-2",
-          timestamp: base - day - 4 * 60 * 60 * 1000,
-          model: "Mock 快速模型",
-          input: 3150,
-          output: 840,
-          total: 3990,
-          cost: { amount: 0.008, currency: "USD", estimated: true },
-          status: "success" as const,
-          session: sessionRef,
-        },
-        {
-          id: "mock-call-3",
-          timestamp: base - 3 * day,
-          model: "Mock 大模型",
-          input: 12800,
-          output: 2450,
-          total: 15250,
-          cost: { amount: 0.048, currency: "USD", estimated: true },
-          status: "success" as const,
-          session: sessionRef,
-        },
-      ];
-      return {
-        calls,
-        completedAt: calls.map((c) => c.timestamp),
-      };
+      return buildMockUsageStats(query, now(), sessionRef);
     },
+    usageHeatmap: async (query) => buildMockUsageHeatmap(query, now()),
 
     authStatus: async () => structuredClone(MOCK_AUTH),
     authLogin: async () => {

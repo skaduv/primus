@@ -83,7 +83,8 @@ export function createTauriPlatform(): Platform {
 
     settingsGet: () => call("settingsGet"),
     settingsSet: (patch) => call("settingsSet", { patch }),
-    usageStats: () => call("usageStats"),
+    usageStats: (query) => call("usageStats", { query }),
+    usageHeatmap: (query) => call("usageHeatmap", { query }),
 
     authStatus: () => call("authStatus"),
     authLogin: () => call("authLogin"),

@@ -299,6 +299,7 @@ pub fn run() {
             commands::settings_get,
             commands::settings_set,
             commands::usage_stats,
+            commands::usage_heatmap,
             commands::window_set_bounds,
             commands::open_external,
             commands::open_path,

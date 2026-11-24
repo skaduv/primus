@@ -308,7 +308,7 @@ export function SettingsView() {
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, []);
 
-  const contentWidthClass = "max-w-[740px]";
+  const contentWidthClass = group === "usage" ? "max-w-[840px]" : "max-w-[740px]";
 
   return (
     <div className="flex h-screen w-screen flex-col gap-2 overflow-hidden px-2 pb-2 text-fg">
@@ -417,7 +417,7 @@ export function SettingsView() {
               ) : group === "account" ? (
                 <AccountSettings />
               ) : group === "usage" ? (
-                <UsageSettings autoLoad />
+                <UsageSettings />
               ) : group === "agent" ? (
                 <AgentSettings />
               ) : group === "archived" ? (
