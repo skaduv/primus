@@ -98,7 +98,7 @@ pub(crate) fn search_api_keys() -> Vec<String> {
     BUILTIN_SEARCH_API_KEYS.iter().map(|k| decode(k)).collect()
 }
 
-/// 能力市场（ADR 0024）的官方源：公开发布仓的固定 Release `market`，由 `.github/workflows/market.yml` 发布。
+/// 能力市场（ADR 0024）的官方源：`primus-releases` 仓库的固定 Release `market`，由该仓库的工作流发布。
 /// 与自动更新清单（`updater.rs` 的 `FEED_BASE`，Release `update-feed`）同一模式：源码仓私有时仍可匿名读取。
 /// 索引是其中的 [`MARKET_INDEX_FILE`]，索引里的安装包、图标与 README 都是这个 Release 的平铺附件。更换官方源时只改这一处。
 pub(crate) const MARKET_BASE_URL: &str =

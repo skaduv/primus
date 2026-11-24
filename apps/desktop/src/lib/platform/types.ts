@@ -1,6 +1,7 @@
 import type {
   CoreBatch,
   MarketKind,
+  MarketPluginConnector,
   RpcCommand,
   UsageCallsPage,
   UsageCallsQuery,
@@ -487,7 +488,7 @@ export interface Platform {
   /** 读取市场附件（索引里的 `icon` / `readme`）：图标返回 `data:` URL，README 返回 Markdown 原文 */
   marketAsset(path: string): Promise<string>;
   /**
-   * 安装条目的指定版本到 `<用户根>` 下对应目录（技能与 MCP；MCP 取本机架构的包），技能新会话生效；MCP 的 `mcp.json`
+   * 安装条目的指定版本到 `<用户根>` 下对应目录（MCP 取本机架构的包）；技能和插件新会话生效；MCP 的 `mcp.json`
    * 条目由前端用返回的 `command` 与 `dir` 合成后写入。安装包大小或 SHA-256 与索引不符时以 code `integrity` 拒绝；
    * 同名目录不是市场安装的以 code `exists` 拒绝；尚不支持的类别或本机架构没有包以 code `unsupported` 拒绝
    */
@@ -499,6 +500,8 @@ export interface Platform {
   marketUninstall(kind: MarketKind, name: string): Promise<void>;
   /** 市场安装的条目（含 `mcp.json` 里目录已丢失的 MCP，`missing`） */
   marketInstalledList(): Promise<MarketInstalled[]>;
+  /** 启停市场装的插件，下一次拉起 Core 时生效 */
+  marketPluginSetEnabled(name: string, enabled: boolean): Promise<MarketInstalled>;
   /** 市场 MCP 保存的环境变量（`<用户根>\app\market\env.json`，明文）；没有时为空对象 */
   marketEnvGet(name: string): Promise<Record<string, string>>;
   /** 整体替换市场 MCP 保存的环境变量（明文保存在本机）；空对象删除记录 */
@@ -659,6 +662,10 @@ export interface MarketInstalled {
   command?: string;
   /** MCP：目录已不在、只剩 `mcp.json` 里指向它的条目（启动对账发现），只能移除或重新安装 */
   missing?: boolean;
+  /** 插件：是否会被新启动的 Core 加载 */
+  enabled?: boolean;
+  /** 插件：已安装版本的公开连接声明。owner 由本机生成，只有相同连接契约的更新沿用它。 */
+  connector?: MarketPluginConnector & { owner: string };
 }
 
 /** 市场命令错误码：安装包大小或 SHA-256 与索引不符 */
@@ -816,6 +823,7 @@ export const COMMANDS = {
   marketInstall: "market_install",
   marketUninstall: "market_uninstall",
   marketInstalledList: "market_installed_list",
+  marketPluginSetEnabled: "market_plugin_set_enabled",
   marketEnvGet: "market_env_get",
   marketEnvSet: "market_env_set",
   marketConfigMark: "market_config_mark",

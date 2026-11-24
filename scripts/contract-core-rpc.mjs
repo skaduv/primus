@@ -15,12 +15,13 @@
 // 记录类型对照 packages/protocol（Node 24 直接加载其 .ts 源码，类型注解在加载时擦除）。
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import {
   ASSISTANT_MESSAGE_EVENT_TYPES,
   SESSION_EVENT_TYPES,
 } from "../packages/protocol/src/events.ts";
+import { archivePathOk, buildMarket } from "./build-market.mjs";
 import { CoreProcess } from "./core-contract/core-process.mjs";
 import {
   FAUX_MODEL,
@@ -29,7 +30,9 @@ import {
   lastUserText,
   startFauxModel,
 } from "./core-contract/faux-model.mjs";
+import { listZipEntries, readZipEntry } from "./core-dist.mjs";
 import { CoreTargetError, coreEnv, prepareCoreTarget } from "./core-target.mjs";
+import { pluginCommand, pluginFiles, pluginName } from "./fixtures/market-plugin.mjs";
 
 // 桌面端会话 store：apps/desktop 不是 ESM 包（无 "type": "module"，Next.js 配置按 CommonJS 约定），
 // Node 加载其 .ts 源码时会按 ES 模块重新解析并告警 MODULE_TYPELESS_PACKAGE_JSON；这条告警与契约无关，只滤掉它
@@ -296,7 +299,56 @@ const RESUME_SESSION_ID = "primus-contract-resume";
 /** 个别用例的额外启动参数 */
 const CASE_ARGS = { resume: ["--session-id", RESUME_SESSION_ID] };
 
+const pluginSettings = (coreDir, enabled) =>
+  writeFileSync(
+    join(coreDir, "settings.json"),
+    JSON.stringify({ packages: enabled ? [`../plugins/${pluginName}`] : [] }),
+  );
+
+function stageMarketPlugin(sandbox, coreDir) {
+  const source = join(sandbox, "catalog");
+  for (const [file, text] of Object.entries(pluginFiles)) {
+    const path = join(source, "plugins", pluginName, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+  }
+  const result = buildMarket({ root: source, generatedAt: 1 });
+  const archive = result.files.find((f) => f.name === `plugin-${pluginName}-1.0.0.zip`)?.data;
+  check(archive, "市场生成器未生成插件包");
+  for (const entry of listZipEntries(archive)) {
+    check(archivePathOk(entry.name), `插件包路径不安全：${entry.name}`);
+    const path = join(sandbox, "plugins", pluginName, entry.name);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, readZipEntry(archive, entry));
+  }
+  pluginSettings(coreDir, true);
+}
+
 const cases = {
+  /** 市场插件：实际打包后的扩展由 Core 加载；从 packages 移除后，新 Core 不再注册它。 */
+  async market_plugin({ core, coreDir, startCore }) {
+    const commands = async (process) => {
+      const r = await process.request({ type: "get_commands" });
+      check(r.success && Array.isArray(r.data?.commands), `get_commands 失败：${json(r)}`);
+      check(!process.records.some((r) => r.type === "extension_error"), "插件扩展报错");
+      return r.data.commands;
+    };
+    check(
+      (await commands(core)).some((c) => c.name === pluginCommand && c.source === "extension"),
+      "Core 没有加载市场插件命令",
+    );
+    pluginSettings(coreDir, false);
+    const next = startCore();
+    try {
+      check(
+        !(await commands(next)).some((c) => c.name === pluginCommand),
+        "停用后新 Core 仍加载了插件",
+      );
+    } finally {
+      const code = await next.stop();
+      check(code === 0, `停用插件后 Core 退出码：${code}`);
+    }
+  },
   /** get_state：新会话的状态快照，模型为 Faux，未在运行 */
   async get_state({ core }) {
     const r = await core.request({ type: "get_state" });
@@ -761,6 +813,7 @@ async function runCase(name, target) {
       join(coreDir, "models.json"),
       JSON.stringify(fauxModelsJson(faux.baseUrl), null, 2),
     );
+    if (name === "market_plugin") stageMarketPlugin(sandbox, coreDir);
     const startCore = (extraArgs = []) =>
       new CoreProcess({
         ...target,
@@ -774,7 +827,7 @@ async function runCase(name, target) {
         },
       });
     core = startCore(CASE_ARGS[name] ?? []);
-    await cases[name]({ core, faux, workDir, startCore });
+    await cases[name]({ core, faux, coreDir, workDir, startCore });
     // 有序退出：关闭 stdin 后 Core 应以 0 退出；stdout 须读完（否则残余未计入，检查不完整），
     // 关闭阶段到达的记录同样要符合协议，且不得有非法行（含不以 LF 结尾的残余）
     const code = await core.stop();

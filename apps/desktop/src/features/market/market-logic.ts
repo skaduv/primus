@@ -4,7 +4,7 @@
 //   双字落空）与词序变化。
 //   命中比例越高越靠前，命中在标题里的再加分；同分保持索引顺序。
 // - 排序：推荐 = 索引顺序；最新上架 = 首个版本的发布时间；最近更新 = 最新版本的发布时间（都按时间倒序）。
-// - 状态：能安装技能与 MCP（插件显示“即将支持”，本机架构没有包的 MCP 版本不参与推荐）；已安装时比较推荐版本
+// - 状态：能安装技能、stdio MCP 与插件（支持的远程连接才参与推荐）；已安装时比较推荐版本
 //   给出“有更新”，目录损坏、目录已丢失或 MCP 在 mcp.json 里的条目没了为“已损坏”；没有兼容当前 App 的版本为“不兼容”。
 
 import {
@@ -15,17 +15,13 @@ import {
   type MarketIndex,
   type MarketKind,
   type MarketVersion,
+  pluginConnector,
   recommendedVersion,
 } from "@primus/protocol";
 import type { MarketInstalled } from "@/lib/platform";
 
 export type KindFilter = "all" | MarketKind;
 export type MarketSort = "recommended" | "newest" | "updated";
-
-/** 当前版本可以从市场安装的类别 */
-export const INSTALLABLE_KINDS: readonly MarketKind[] = ["skill", "mcp"];
-/** 首屏“精选”使用的标签键 */
-export const FEATURED_LABEL = "featured";
 
 const CJK = /[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/u;
 
@@ -146,11 +142,6 @@ export function filterEntries(index: MarketIndex, filter: MarketFilter): MarketE
   return scored.map((s) => s.entry);
 }
 
-/** 精选条目（索引顺序） */
-export function featuredEntries(index: MarketIndex): MarketEntry[] {
-  return index.entries.filter((e) => e.metadata.labels.includes(FEATURED_LABEL));
-}
-
 export type EntryStatus =
   | "install"
   | "installed"
@@ -192,7 +183,9 @@ export function entryState(
     ...entry,
     versions: entry.versions.filter(
       (v) =>
-        hasPackageFor(v, options.arch) && (entry.kind !== "mcp" || v.mcp?.transport === "stdio"),
+        hasPackageFor(v, options.arch) &&
+        (entry.kind !== "mcp" || v.mcp?.transport === "stdio") &&
+        (entry.kind !== "plugin" || !v.mcp || pluginConnector(v.mcp) !== null),
     ),
   };
   const target = recommendedVersion(usable, appVersion);
@@ -211,7 +204,7 @@ export function entryState(
       return { status: "update", target, installed: inst };
     return { status: "installed", target, installed: inst };
   }
-  if (!INSTALLABLE_KINDS.includes(entry.kind))
+  if (entry.kind === "plugin" && entry.versions.every((v) => v.mcp && !pluginConnector(v.mcp)))
     return { status: "unsupported", target, installed: null };
   if (!target) return { status: "incompatible", target: null, installed: null };
   return { status: "install", target, installed: null };

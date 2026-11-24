@@ -45,11 +45,11 @@ use std::sync::Arc;
 
 use tauri::Manager;
 
-/// 内置渠道模型为空时后台获取；启动与重新启用渠道后共用，失败只记日志。
+/// 后台刷新内置渠道的模型列表；启动与恢复空模型的内置渠道时共用，失败只记日志。
 pub(crate) fn spawn_builtin_models_fetch(handle: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let state = handle.state::<core_config::ModelConfigState>();
-        if let Err(e) = state.fetch_and_save(builtin::SEED_PROVIDER_ID).await {
+        if let Err(e) = state.refresh_builtin_models().await {
             eprintln!("[core_config] 内置渠道模型列表获取失败：{e}");
         }
     });
@@ -186,8 +186,11 @@ pub fn run() {
                         reconciled.restored, reconciled.finished, reconciled.cleaned
                     );
                 }
+                if let Err(e) = market::plugin::reconcile(&market_dirs, &model_config) {
+                    eprintln!("[market] 未能对账 Core 插件设置：{e}");
+                }
                 if fetch_builtin_models {
-                    // 内置渠道模型为空时后台获取，不阻塞启动；失败只记日志，下次启动重试
+                    // 每次主实例启动后台刷新一次，不阻塞启动；失败时保留现有模型
                     spawn_builtin_models_fetch(app.handle().clone());
                 }
                 // 会话索引（第 10.2 节）：同样在 setup 中打开，第二个实例不碰主实例的库。
@@ -323,6 +326,7 @@ pub fn run() {
             commands::market_install,
             commands::market_uninstall,
             commands::market_installed_list,
+            commands::market_plugin_set_enabled,
             commands::market_env_get,
             commands::market_env_set,
             commands::market_config_mark,

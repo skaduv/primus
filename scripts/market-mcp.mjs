@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// 能力市场 MCP 的预打包与冒烟（ADR 0024 第 6 节第 2、3 步）。在 .github/workflows/market.yml 的 mcp 作业里，
+// 能力市场 MCP 的预打包与冒烟（ADR 0024 第 6 节第 2、3 步）。在发布仓 market.yml 的 mcp 作业里，
 // 于对应架构的 Windows 运行器（x64：windows-2025，ARM64：windows-11-arm）上、用与发布版相同的内置运行时运行：
 //
-//   node scripts/market-mcp.mjs prepare --arch <x64|arm64> --runtime dist/runtime --out market-prebuilt
-//   node scripts/market-mcp.mjs smoke --arch <x64|arm64> --runtime dist/runtime --prebuilt market-prebuilt
+//   node scripts/market-mcp.mjs prepare --root <发布仓> --arch <x64|arm64> --runtime dist/runtime --out market-prebuilt
+//   node scripts/market-mcp.mjs smoke --root <发布仓> --arch <x64|arm64> --runtime dist/runtime --prebuilt market-prebuilt
 //     [--core dist/agent-core] [--published <已发布 Release 的下载地址>]
-//   （publish 作业：node scripts/build-market.mjs … --prebuilt market-prebuilt --smoked market-prebuilt）
+//   （publish 作业：node scripts/build-market.mjs --root <发布仓> … --prebuilt market-prebuilt --smoked market-prebuilt）
 //
 // - prepare：先用生成器同一个 YAML 解析读出每个 MCP 的 market.yaml，跳过不支持 `--arch` 的条目（`arch` 声明）；
 //   再把 server/（不含 . 开头的项与依赖目录）复制到 `<out>/<arch>/<名>/`，有依赖的再装依赖：
@@ -56,6 +56,7 @@ import {
   nodeDependencyNames,
   parsePythonRequirements,
   readManifest,
+  resolveMarketRoot,
   smokedFile,
 } from "./build-market.mjs";
 
@@ -605,7 +606,7 @@ export function parseArgs(argv) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const root = resolve(opts.root ?? fileURLToPath(new URL("..", import.meta.url)));
+  const root = resolveMarketRoot(opts.root);
   const runtimeDir = resolve(opts.runtimeDir);
   if (opts.command === "prepare") {
     const done = prepare({ root, arch: opts.arch, runtimeDir, out: resolve(opts.out) });

@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import {
-  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -33,9 +32,12 @@ import {
   deterministicZip,
   MarketError,
   parseArgs,
+  resolveMarketRoot,
   scanSecrets,
   writeMarket,
 } from "./build-market.mjs";
+import { marketMcpFixtures } from "./fixtures/market-mcp";
+import { pluginFiles, pluginName } from "./fixtures/market-plugin.mjs";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -113,6 +115,19 @@ const errorsOf = (fn: () => unknown): string[] => {
 };
 
 describe("build-market：生成索引与安装包（ADR 0024 第 6 节）", () => {
+  it("CLI 要求完整的上游目录，不把缺失目录当成空市场", () => {
+    expect(() => resolveMarketRoot(undefined)).toThrow("--root");
+    const incomplete = repo({ "skills/README.md": "", "mcp/README.md": "" });
+    expect(() => resolveMarketRoot(incomplete)).toThrow("plugins/");
+    const empty = repo({
+      "skills/README.md": "",
+      "mcp/README.md": "",
+      "plugins/README.md": "",
+    });
+    expect(resolveMarketRoot(empty)).toBe(empty);
+    expect(buildMarket({ root: empty, generatedAt: 1 }).index.entries).toEqual([]);
+  });
+
   it("打包技能：确定性 zip、排除元数据与点文件，README 与图标作为单独附件", () => {
     const root = repo({
       ...skill("alpha", {
@@ -174,6 +189,23 @@ describe("build-market：生成索引与安装包（ADR 0024 第 6 节）", () =
     writeFileSync(join(root, "stale"), "");
     writeMarket(out, a);
     expect(JSON.parse(readFileSync(join(out, "index.json"), "utf8")).commit).toBe("abcdef0");
+  });
+
+  it("下架最后一个技能后，旧索引与保留清单不会带回技能及其附件", () => {
+    const before = buildMarket({
+      root: repo({ ...skill("alpha"), ...mcp("clock") }),
+      generatedAt: 100,
+    });
+    expect(before.index.entries.some((entry) => entry.kind === "skill")).toBe(true);
+    const after = buildMarket({
+      root: repo({ "skills/README.md": "规范", ...mcp("clock") }),
+      generatedAt: 200,
+      previous: before.index,
+    });
+    expect(after.index.entries.map((entry) => entry.name)).toEqual(["clock"]);
+    expect(after.keep).toEqual(
+      before.keep.filter((name) => name !== "skill-alpha-1.0.0.zip" && name !== "readme-alpha.md"),
+    );
   });
 
   it("版本：同版本内容不变沿用发布时间；内容变了或版本降低失败；升版本保留旧版本", () => {
@@ -244,8 +276,91 @@ describe("build-market：生成索引与安装包（ADR 0024 第 6 节）", () =
     expectHit("skills/stray.txt", "目录根下");
     expectHit("mcp/amap", "缺少 server/");
     expectHit("plugins/nodesc", "重名");
-    expectHit("plugins/nodesc", "只支持技能与 MCP");
+    expectHit("plugins/nodesc", "缺少可加载的资源");
     expect(errors.join("\n")).not.toContain("a".repeat(32));
+  });
+
+  it("独立插件打成一个跨架构包，同版本改内容时拒绝发布", () => {
+    const root = repo(
+      Object.fromEntries(
+        Object.entries(pluginFiles).map(([file, text]) => [`plugins/${pluginName}/${file}`, text]),
+      ),
+    );
+    const build = (generatedAt: number, previous?: unknown) =>
+      buildMarket({ root, generatedAt, previous });
+    const first = build(1);
+    const file = `plugin-${pluginName}-1.0.0.zip`;
+    const zip = first.files.find((f) => f.name === file)?.data as Buffer;
+    expect(readZip(zip)).toEqual([["extensions/probe.js", pluginFiles["extensions/probe.js"]]]);
+    expect(first.index.entries[0]).toMatchObject({
+      kind: "plugin",
+      name: pluginName,
+      versions: [
+        {
+          package: {
+            file,
+            size: zip.length,
+            sha256: createHash("sha256").update(zip).digest("hex"),
+          },
+        },
+      ],
+    });
+    expect(first.keep).toContain(file);
+    expect(build(2, first.index).files.find((f) => f.name === file)?.data).toEqual(zip);
+    writeFileSync(
+      join(root, "plugins", pluginName, "extensions/probe.js"),
+      "export default () => {}",
+    );
+    expect(() => build(3, first.index)).toThrow("版本 1.0.0 已发布，但内容变了");
+  });
+
+  it("独立插件不接受 MCP、包清单、保留文件或只有声明的扩展", () => {
+    const prefix = "plugins/unsafe";
+    const root = repo({
+      [`${prefix}/market.yaml`]: `${yaml()}mcp: { transport: http }\n`,
+      [`${prefix}/mcp/index.js`]: "",
+      [`${prefix}/extensions/unsafe/package.json`]: "{}",
+      [`${prefix}/extensions/helper.d.ts`]: "",
+      [`${prefix}/Install.JSON`]: "{}",
+    });
+    const errors = errorsOf(() => buildMarket({ root, generatedAt: 1 })).join("\n");
+    expect(errors).toContain("插件 mcp 须为");
+    expect(errors).toContain("内嵌 MCP");
+    expect(errors).toContain("自定义包清单");
+    expect(errors).toContain("Install.JSON");
+    expect(errors).toContain("缺少可加载的资源");
+  });
+
+  it("插件远端声明进索引；不把凭据打包，端点或认证契约变更必须升版本", () => {
+    const declaration =
+      "mcp:\n  transport: http\n  url: https://service.example/mcp\n  auth: apiKey\n  headers:\n    Authorization: { label: 服务令牌, required: true, secret: true }\n";
+    const root = repo({
+      "plugins/service/market.yaml": yaml(declaration),
+      "plugins/service/prompts/service.md": "服务说明",
+    });
+    const build = (previous?: unknown) => buildMarket({ root, previous, generatedAt: 1 });
+    const first = build();
+    expect(first.index.entries[0].versions[0].mcp).toMatchObject({
+      auth: "apiKey",
+      headers: { Authorization: { required: true, label: { zh: "服务令牌" } } },
+    });
+    const archive = first.files.find((f) => f.name.endsWith(".zip"));
+    if (!archive) throw new Error("缺少插件安装包");
+    expect(readZip(archive.data)).toEqual([["prompts/service.md", "服务说明"]]);
+    const manifest = join(root, "plugins/service/market.yaml");
+    writeFileSync(manifest, yaml(declaration.replace("服务令牌", "完整请求头")));
+    expect(() => build(first.index)).not.toThrow();
+    for (const next of [
+      declaration.replace("service.example", "new.example"),
+      declaration.replace("Authorization:", "X-Service-Key:"),
+      declaration.slice(0, declaration.indexOf("  headers:")).replace("apiKey", "oauth"),
+      "",
+    ]) {
+      writeFileSync(manifest, yaml(next));
+      expect(() => build(first.index)).toThrow("启动模板变了");
+    }
+    writeFileSync(manifest, yaml(declaration.replace("secret: true", "value: sample-only")));
+    expect(() => build()).toThrow("未知的键 value");
   });
 
   it("图标同样扫描密钥，错误里不回显匹配到的内容", () => {
@@ -767,11 +882,7 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
   });
 
   it("固定示例夹具能通过构建并满足索引契约（含 datetime 与 amap-weather）", () => {
-    const repoRoot = join(import.meta.dirname, "..");
-    const fixture = repo(skill("sample-skill"));
-    for (const name of ["datetime", "amap-weather"]) {
-      cpSync(join(repoRoot, "mcp", name), join(fixture, "mcp", name), { recursive: true });
-    }
+    const fixture = repo({ ...skill("sample-skill"), ...marketMcpFixtures });
     const result = buildMarket({ root: fixture, generatedAt: 1 });
     const kinds = result.index.entries.map(
       (e: { kind: string; name: string }) => `${e.kind}/${e.name}`,

@@ -14,6 +14,8 @@ import {
   missingRequiredEnv,
   packageForArch,
   parseMarketIndex,
+  pluginConnectionContract,
+  pluginConnector,
   recommendedVersion,
   satisfiesRange,
   versionPackages,
@@ -419,5 +421,38 @@ describe("MCP 条目（ADR 0024 M2）", () => {
     expect(() =>
       marketMcpServerEntry({ transport: "http", url: "https://x.example" }, dir, "node", {}),
     ).toThrow();
+  });
+});
+
+describe("远程插件连接声明（ADR 0024 M3）", () => {
+  const base = {
+    transport: "http" as const,
+    url: "https://service.example/mcp",
+    auth: "apiKey" as const,
+    headers: { Authorization: { required: true, secret: true } },
+  };
+
+  it("拒绝带用户信息的 HTTPS 端点，并忽略展示文案变化的契约差异", () => {
+    expect(pluginConnector(base)).toEqual({
+      url: base.url,
+      auth: base.auth,
+      headers: base.headers,
+    });
+    expect(
+      pluginConnector({ ...base, url: "https://user%40example.com@service.example/mcp" }),
+    ).toBeNull();
+    expect(
+      pluginConnectionContract({
+        ...pluginConnector(base),
+        headers: {
+          Authorization: {
+            required: true,
+            secret: true,
+            label: { zh: "新文案" },
+            description: { zh: "新说明" },
+          },
+        },
+      }),
+    ).toBe(pluginConnectionContract(pluginConnector(base)));
   });
 });

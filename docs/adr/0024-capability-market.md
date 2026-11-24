@@ -2,7 +2,8 @@
 
 - 状态：提议（2026-11-22，第 2 版：按用户决定改为“源码仓三目录 + 用户根目录三目录”、只校验 SHA-256、密钥明文本地、连接器并入插件）；
   **M1（技能市场）已实现**（2026-11-22，见第 13 节，PR #91 已合并到 `main`）；**M2（MCP）已实现**（2026-11-22，见第 14 节，
-  本地分支 `feat/market-m2`，待评审）；同日用户补充决定：能力中心不做任何工作区与信任相关的操作（第 2 节第 6 条）
+  PR #92 已合并到 `main`）；**M3：独立插件安装与启停、远端 OAuth / API Key 连接已实现**（2026-11-24，见第 15、16 节；尚未上架插件）。
+  能力中心不做任何工作区与信任相关的操作（第 2 节第 6 条）
 - 基于：`dev` 分支 5af0638（设置中心八分组之后）
 - 修订（采纳后）：技术方案第 4.2 节（数据目录）、第 13 章、第 16 章、第 17 章、第 18 章、第 22.3 节（发布）、附录 A、附录 B；
   ADR 0017“不做市场”一条作废；AGENTS.md 第 2.5 节增加“市场条目的环境变量明文保存”的例外说明
@@ -35,10 +36,10 @@
 
 ## 4. 目录约定
 
-### 4.1 源码仓根目录（官方源清单）
+### 4.1 发布仓根目录（官方源清单）
 
 ```
-primus/                      （skaduv/primus，私有）
+primus-releases/             （skaduv/primus-releases）
 ├─ skills/
 │  └─ <名>/                  一个技能：SKILL.md 及其引用的文件（与 Core 技能目录格式完全相同）
 │     └─ market.yaml         市场元数据：标题、简介、分类、标签、图标、版本、兼容范围
@@ -46,17 +47,16 @@ primus/                      （skaduv/primus，私有）
 │  └─ <名>/
 │     ├─ market.yaml         元数据 + 服务器模板（传输方式、入口、需要用户填写的环境变量 / 请求头）
 │     └─ server/             stdio 服务器源码或锁定的依赖清单（package.json + lock / requirements.txt）；远程服务器没有此目录
-├─ plugins/
-│  └─ <名>/
-│     ├─ market.yaml         元数据；可声明 `mcp`（原“连接器”：一个托管 MCP + 认证方式）
-│     ├─ extensions/  skills/  prompts/  themes/   Core 包的约定目录（都可选）
-│     └─ mcp/                可选：插件自带的 MCP 服务器，结构同上
-└─ scripts/build-market.mjs  生成索引与安装包（第 6 节）
+└─ plugins/
+   └─ <名>/
+      ├─ market.yaml         元数据；可声明 `mcp`（原“连接器”：一个托管 MCP + 认证方式）
+      ├─ extensions/  skills/  prompts/  themes/   Core 包的约定目录（都可选）
+      └─ mcp/                后续可选：插件自带的 MCP 服务器（当前 M3 不打包），结构同上
 ```
 
-- 三个目录在仓库根，与 `apps/`、`packages/` 并列，不进 pnpm 工作区；`check:naming`、`pnpm lint` 覆盖这些目录。
+- 三个目录在发布仓根目录，构成官方资源的唯一上游；应用源码仓只保留生成器与测试。
 - 目录名 `<名>` 即条目名，字母、数字、`-`、`_`（与 Core 的 MCP 服务器名规则一致），三类之间也不重名（安装 ID 唯一）。
-- 上架 = 往对应目录加一个文件夹并提交到 `dev`，按 AGENTS.md 第 9 节走 PR；下架 = 删掉文件夹。仓库就是官方源的唯一事实来源。
+- 上架 = 在发布仓对应目录加一个文件夹，通过 `dev → main` 的 PR；下架 = 删掉文件夹。
 
 ### 4.2 用户根目录（全局已安装）
 
@@ -78,7 +78,7 @@ primus/                      （skaduv/primus，私有）
 |---|---|
 | `skills\` | 薄壳生成 Core `settings.json` 时在 `skills` 数组里加入 `<用户根>\skills` 目录（Core 设置原生支持技能目录路径）；启停仍写 `-<技能文件路径>` 精确排除（ADR 0017） |
 | `mcp\` | Core 只读 `mcp.json`：安装时把服务器条目写进用户级 `<agentDir>\mcp.json`（复用 `mcp_config_write`），`command` / `args` 指向 `<用户根>\mcp\<名>\` 里的运行文件 |
-| `plugins\` | 每个已启用插件以本地路径加入 Core `settings.json` 的 `packages`；Core 按约定目录发现扩展、技能、提示模板、主题；插件自带的 MCP 同上写进 `mcp.json` |
+| `plugins\` | 每个已启用插件以本地路径加入 Core `settings.json` 的 `packages`；Core 按约定目录发现扩展、技能、提示模板、主题；插件自带的 MCP（后续支持）同上写进 `mcp.json` |
 
 原有 `<agentDir>\skills` 与 `~/.agents/skills` 继续有效，技能页签照常列出；市场安装的条目一律进 `<用户根>` 下的三个目录，便于识别与卸载。
 
@@ -140,14 +140,15 @@ primus/                      （skaduv/primus，私有）
 ```
 
 - `kind` ∈ `skill` / `mcp` / `plugin`。插件带 `mcp` 字段即原“连接器”：界面显示“连接 / 断开”。
-- `package.file`、`icon`、`readme` 都是索引所在 Release 的**平铺附件名**（GitHub Release 的附件没有目录），相对索引解析；**每个版本都有安装包**（远程插件也有，至少含 `market.yaml` 与配套技能）。
+- `package.file`、`icon`、`readme` 都是索引所在 Release 的**平铺附件名**（GitHub Release 的附件没有目录），相对索引解析；**每个版本都有安装包**（远程插件也有，至少含一个可加载的 Core 资源；连接声明在索引而非 ZIP 中）。
 - 推荐版本 = 兼容当前 Primus 的最高非预发布版本（同 DSH）。
 - `mcp.env` / `mcp.headers` 里需要用户填写的值只声明名字、标签与获取指引，不带值。
 - 未知字段忽略、已知字段严格校验；校验库放 `packages/protocol`，生成器与前端共用。
 
-## 6. 构建与发布：`skaduv/primus` → `skaduv/primus-releases`
+## 6. 构建与发布：`skaduv/primus-releases`
 
-- 新工作流 `.github/workflows/market.yml`：`main` 上 `skills/**`、`mcp/**`、`plugins/**` 有变化时运行（也可手动触发）。
+- 发布仓 `.github/workflows/market.yml`：`main` 上 `skills/**`、`mcp/**`、`plugins/**` 有变化时运行（也可手动触发）。
+  资源按触发提交检出；构建工具从 `skaduv/primus` 以完整提交 SHA 锁定，通过 `--root` 读取发布仓的资源。缺少任何一个资源目录时不发布。
   1. 校验：`market.yaml` 格式、名字唯一、版本只增不减；技能按 Core 规则解析 frontmatter（复用 `skill-frontmatter.ts` 的规则，Core 不加载的拒绝）；
      插件检查约定目录；密钥扫描（仓库里不得出现真实 Key）；单包 ≤ 256 MiB。
   2. 打包：技能、插件按目录打 zip；stdio MCP 在 Windows x64 / ARM64 运行器上用**与发布版相同的**内置 Node / Python 预装依赖
@@ -156,10 +157,11 @@ primus/                      （skaduv/primus，私有）
   3. 冒烟：用 Core 命令行 `mcp list --json` 实测每个 MCP 能启动并列出工具；插件扩展能被 Core 加载。
   4. 生成 `index.json`（含每个包的 SHA-256）、平铺的图标附件 `icon-<名>.<svg|png>` 与 README 附件 `readme-<名>.md`。
      安装包是确定性 zip（stored、固定时间戳、按路径排序），同样的内容永远得到同样的 SHA-256，与 zlib 版本无关。
-  5. 发布：与安装包同样用 `PRIMUS_RELEASES_TOKEN`，上传到 `skaduv/primus-releases` 的固定 Release **`market`**（prerelease、不设 Latest），
+  5. 发布：只有发布作业给本仓 `GITHUB_TOKEN` `contents: write`，上传到固定 Release **`market`**（prerelease、不设 Latest），
      同名附件覆盖、不在清单中的旧附件删除。客户端索引地址固定为
      `https://github.com/skaduv/primus-releases/releases/download/market/index.json`（写在 `builtin.rs`，与 `FEED_BASE` 同处管理）。
 - 已发布的版本号不复用：同名同版本的包内容变了（MCP 要求源码摘要 `sourceSha256`、架构集合与启动契约均未变，仅展示文案可微调），构建失败（避免已安装用户的 SHA-256 或架构清单对不上）。旧版本的包保留，供“安装旧版本”与回退。
+- MCP 清单为空时不启动 Windows 冒烟作业；只要有 MCP 条目，相关架构冒烟必须通过才能发布。
 - 国内访问 GitHub 慢或不通时没有镜像兜底，这是已知风险（第 11 节）。
 
 ## 7. 安装、校验与密钥
@@ -187,10 +189,10 @@ primus/                      （skaduv/primus，私有）
 |---|---|
 | 技能 | 下载 → 校验 → 解压到 `<用户根>\skills\<名>` → 新会话生效 |
 | MCP | 下载本架构的包 → 校验 → 解压到 `<用户根>\mcp\<名>` → 填写环境变量 → 前端生成服务器条目（`command` 为内置 `node.exe` / `python.exe` 的绝对路径，`args` 指向入口文件，`env` 为用户填写的值）→ `mcp_config_write`（版本冲突时重读后重试一次，仍失败则删除目录回滚）→ 自动 `mcp_list` 测试连接，结果显示在卡片上 |
-| 插件 | 下载 → 校验 → 解压到 `<用户根>\plugins\<名>` → 加入 Core `packages` → 有 `mcp` 时写 `mcp.json` 并显示“连接”（OAuth 调 `mcp_login`，API Key 弹表单写入 `env` / `headers`）。只上架源码仓里经过 PR 审查的插件（第 11 节），能力中心不另弹信任或风险确认 |
+| 插件 | 下载 → 校验 → 解压到 `<用户根>\plugins\<名>` → 加入 Core `packages`；有 `mcp` 时只在详情显示“连接”入口，连接操作才写 `mcp.json`（OAuth 调 `mcp_login`，API Key 弹表单写入 `headers`）。只上架源码仓里经过 PR 审查的插件（第 11 节），能力中心不另弹信任或风险确认 |
 
-- 更新：装新版本到暂存目录 → 校验 → 替换目录 → 改写 `mcp.json` 路径（用户手动改过的条目只换运行文件，配置改动先询问）→ 回填 `env.json`。失败停在旧版本。
-- 卸载：删目录、删 `mcp.json` 条目、从 `packages` 移除、OAuth 的调 `mcp_logout`；`env.json` 中该条目的值询问是否一并删除。
+- MCP 更新：装新版本到暂存目录 → 校验 → 替换目录 → 改写 `mcp.json` 路径（用户手动改过的条目只换运行文件，配置改动先询问）→ 回填 `env.json`。失败停在旧版本。
+- MCP 卸载：删目录、删 `mcp.json` 条目，并一并删除 `env.json` 中该条目的值。
 - 启动对账（薄壳，只做文件层面）：`mcp.json` 中市场条目的 `node.exe` 路径与当前安装目录不一致时改写；目录被手动删掉的条目标“已损坏”，提供“修复 / 移除”。
 - 永不写 `~/.agents/`（ADR 0022）；`mcp.json` 已有同名手写服务器时安装前提示改名或替换。
 
@@ -208,13 +210,13 @@ primus/                      （skaduv/primus，私有）
 
 ## 9. 界面
 
-- 设置·能力中心页签：**市场** | 技能 | MCP | 插件（原“连接器”页签取消，内容并入插件）。地址 `/settings/?group=capabilities&tab=market`，不新增路由。
-  能力中心里没有工作区选择、项目级安装与信任开关（第 2 节第 6 条）：原来各页签下方的“工作区 / 信任此工作区 / 工作区声明的能力”区域已移除。
-  左栏“能力中心”默认打开市场；输入框“+”菜单加“从市场添加能力…”。
-- 市场页：搜索框；类别筛选（全部 / 技能 / MCP / 插件）；分类按钮；排序（推荐 = 索引顺序、最新上架、最近更新）；首屏“精选”。
+- 设置·能力中心页签：**Skills** | MCP | 插件，各自展示对应类型的市场条目，默认打开 Skills。地址 `/settings/?group=capabilities&tab=<页签>`，不新增路由；旧 `tab=market` 打开 Skills，旧 `tab=connectors` 打开插件。
+  能力中心里没有工作区选择、项目级安装与信任开关（第 2 节第 6 条）。输入框“+”菜单计划加入“从市场添加能力…”。
+- 每个市场提供搜索、条目所用的分类与排序（推荐 = 索引顺序、最新上架、最近更新）；不设独立市场汇总页和重复的“精选 / 全部能力”区块。
+- 首批四项技能与两个 MCP 示例已从官方源移除；新版索引仅上架 `docx`、`pdf`、`pptx`、`skill-creator`、`xlsx` 五项技能，各配对应图标。MCP 和插件市场暂空；已安装副本不受下架影响。
 - 卡片：图标、标题、类别、一句简介、状态按钮（安装 / 已安装 / 有更新 / 不兼容 / 已损坏）；点“安装”直接安装（全局生效），不弹确认框；
   详情抽屉显示 README（markdown-it，禁用 HTML）、需要填写的环境变量、版本列表、更新日志。
-- 技能 / MCP / 插件页签：市场装的行标“来自市场 · v1.2.0”，带更新 / 卸载；插件中带 MCP 的行显示连接状态与“连接 / 断开”。
+- Skills 不再显示手动安装和本机已安装技能列表，不改已有技能或安装方式对应的薄壳命令。MCP 的本机配置在 MCP 页签内单独打开；市场装的服务器标“来自市场 · v1.2.0”，可更新 / 卸载。插件页可以管理独立插件；远程服务的连接、断开见第 16 节。
 - 文案进 `strings.ts`；图标只用 `<Icon>`（新增 `store`、`plug` 的 Reicon 映射）；字号只用令牌；长列表虚拟滚动、不套玻璃。
 
 ## 10. 分期
@@ -227,8 +229,8 @@ primus/                      （skaduv/primus，私有）
 
 ## 11. 风险与取舍
 
-- **不做签名**：索引与安装包的可信度完全依赖 GitHub 账号与 `PRIMUS_RELEASES_TOKEN` 的安全；令牌泄露即可替换索引和包（SHA-256 写在同一个索引里，挡不住）。
-  缓解：令牌只授权公开仓 Contents 写，开启仓库的标签 / Release 保护；日后需要时再加 minisign，格式里已留出位置。
+- **不做签名**：索引与安装包的可信度依赖发布仓的账号、分支、工作流和 Release 写权限（SHA-256 写在同一个索引里，不能替代签名）。
+  缓解：只有发布作业获临时 Release 写权限，构建工具锁定提交；日后需要时可加 minisign。
 - **明文密钥**：同一 Windows 用户下运行的任何程序、以及被 Agent 读取 `mcp.json` 都能拿到 Key（primus-guard 在询问 / 自动编辑模式下读取 App 数据目录要确认，完全访问模式直接放行）。界面已提示。
 - **GitHub 可达性**：国内网络下 `github.com` 发布下载可能很慢或失败；失败时提示“市场暂时无法访问”，保留缓存可浏览、已装条目不受影响。
 - **插件即代码**：插件扩展与 Core 同权限运行；只上架源码仓里经过 PR 审查的插件。
@@ -446,4 +448,43 @@ primus/                      （skaduv/primus，私有）
 沿用、只对新包查大小）；新包解压生成器输出的 ZIP 后冒烟（不再从预装目录启动），沿用的已发布包下载、核对、解压后冒烟；
 全部通过后把这些包的文件名与 SHA-256 写进 `smoked-<arch>.json` 随工件交给 publish，`build-market.mjs --smoked` 只发布、
 只沿用与之一致的字节。冒烟客户端按 MCP 规范回应握手期间服务器发来的 `ping`，等进程退出后再删解压目录。
+
+## 15. M3 第一段：独立 Core 插件（2026-11-24）
+
+- **上游与格式**：`primus-releases/plugins/<名>/market.yaml` 当前使用与技能相同的元数据键，另含至少一个按 Core 约定可发现的
+  资源：`extensions/*.js`、`extensions/*.ts`、`extensions/<子目录>/index.js` 或 `index.ts`，以及可选的
+  `skills/`、`prompts/`、`themes/`（这三个目录也可单独成包）。资源及辅助文件进入确定性的 `plugin-<名>-<版本>.zip`
+  （各架构共用，256 MiB、最多 20,000 项），`market.yaml`、根 README 和声明的图标不进 ZIP。禁止保留的根 `install.json`、
+  自定义 `package.json`、`node_modules`、内嵌 `mcp/`。需要第三方依赖的扩展应在上架前打成自包含产物。
+- **安装与启停**：复用市场下载、SHA-256 校验、安全解压和目录替换事务。装到 `<用户根>/plugins/<名>` 后，首次安装默认启用；
+  在 Core 用户设置 `packages` 中写入专供市场使用的 `../plugins/<名>`。该路径相对于 `<用户根>/core`，移动整个用户目录时
+  仍有效。只修改市场写入的字符串，保留其他包与设置。更新、修复保留启停状态；卸载先移除引用，文件未移走时尝试恢复原状态。
+  首次激活写设置失败时撤销安装；若进程在首次注册前退出，未注册的包保持停用。启动先恢复目录事务，再剔除丢失、损坏或
+  不归市场管理的引用。安装记录的返回数据含 `enabled`（只对插件），启停通过 `market_plugin_set_enabled` 实现。
+- **界面**：插件页的详情可以启用、停用或卸载；下架的本机插件仍可管理。只对新启动的 Core 会话生效，不在运行中重载。
+  已启用扩展以当前 Windows 用户身份在 Core 中运行，只上架经过审查的官方条目。带 `mcp` 的插件版本不向客户端开放安装。
+- **验收与边界**：`pnpm contract:core --case market_plugin` 用生成器打包测试探针，解出实际 ZIP 后，通过真实 Core 的
+  `get_commands` 验证它被加载，停用后新 Core 不再注册命令。薄壳与前端单测覆盖安装、更新保留停用状态、回滚和下架后的管理。
+  探针不进入官方市场；发布首个实际插件前先更新发布仓中锁定的构建工具 SHA，设定兼容的客户端版本下限，并对实际包冒烟。
+  插件自带 stdio MCP、更新提醒角标与对话推荐仍属后续工作。
+
+## 16. M3 第二段：远程插件连接（2026-11-24）
+
+安装与连接分开：安装只添加本机资源。用户在详情看见服务地址后点“连接”，才会登记用户级 MCP、发起验证或打开授权浏览器。例（`plugins/<名>/market.yaml` 的新增部分）：
+
+```yaml
+mcp:
+  transport: http
+  url: https://service.example/mcp
+  auth: apiKey
+  headers:
+    Authorization: { label: 完整的授权请求头值, required: true, secret: true }
+```
+
+- `auth: oauth` 不声明请求头；Core `mcp login` 自行打开系统浏览器并保管 OAuth 令牌，`mcp logout` 清除本机凭据。`auth: apiKey` 至少有一个必填请求头，输入完整值（包括服务要求的前缀），只提交声明过的字段。两者均只支持无用户信息、查询或片段的 HTTPS 端点；不支持插件内嵌 stdio 服务。至少一个常规 Core 资源仍是打包要求，例子不自动上架。
+- `install.json.connector` 保存已安装版本的公开声明和本机生成的 `owner`，不存密钥。`mcp.json` 的用户级服务器必须同时匹配名字、端点和 `primusMarketPlugin` 标识才可修改。共享 / 手写同名配置不覆盖。每次写配置都按文件版本提交，冲突重读后重新判断。下架或无法读取索引时，仍可凭本机记录断开和卸载。
+- API Key 输入框始终掩码并注明“明文保存在本机”。写入 `mcp.json` 的头值按 Core 的字面值规则转义，同时在 `app/market/env.json` 保存明文副本。表单只回填当前已登记服务实际使用的字面值，不会把旧备份自动发给别的端点。备份写失败可重试或断开。CLI 的原文不进入插件页或日志。
+- 配置存在只显示“已配置”；OAuth 登录成功或 API Key 的 `mcp list --json` 验证该服务已连接后，才显示“已连接”。取消、超时、验证失败均可重试或断开。断开时 OAuth 先登出再删配置，API Key 同时清除本机保存的值；停用或卸载先执行断开，登出失败保留可重试的安装与配置，重新启用不自动登录。
+- 连接契约（地址、认证方式、请求头名及必填/密钥属性、暴露方式）未变的更新保留 `owner` 与连接。契约改变时须升版本号，已配置的用户须先断开，再更新、重新连接；若用户已手动删除或改写登记，成功更新后也清掉旧 API Key 的 `env.json` 副本，不把它带到新端点。更新、启停、连接与卸载共用同名锁；薄壳也拒绝带着登记切换契约、停用或卸载。编辑展示文案不改变契约。
+- 发布首个真实服务前仍需用该服务走一次授权与断开验收；测试不使用用户账户，也不发布任何条目。
 

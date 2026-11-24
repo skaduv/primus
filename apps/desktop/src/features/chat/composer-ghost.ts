@@ -1,4 +1,4 @@
-// 输入框底栏的“幽灵按钮”：无描边、无阴影，静止时只有弱化文字色，悬停 / 聚焦 / 菜单展开时铺一层 hover 底色。
+// 输入框底栏的“幽灵按钮”：无描边、无阴影，静止时只显示文字与图标，悬停 / 聚焦 / 菜单展开时铺一层 hover 底色。
 // 左侧（附件、权限模式）与右侧（模型、上下文圆环）共用这一份样式，保证高度、圆角、内边距与配色不会各自漂移。
 import { cn } from "@/lib/utils";
 
@@ -6,9 +6,9 @@ const base =
   "flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-full text-xs outline-hidden transition-colors disabled:opacity-40";
 
 const tones = {
-  /** 默认：弱化文字色，悬停变正文色 */
+  /** 默认：控件文字色，悬停变正文色 */
   muted:
-    "text-muted hover:bg-hover hover:text-fg focus-visible:bg-hover data-[state=open]:bg-hover data-[state=open]:text-fg",
+    "text-control-fg hover:bg-hover hover:text-fg focus-visible:bg-hover data-[state=open]:bg-hover data-[state=open]:text-fg",
   /** 警示（完全访问）：文字与图标保持警示色，底色是淡淡的警示色 */
   warning:
     "text-warning hover:bg-warning/10 focus-visible:bg-warning/10 data-[state=open]:bg-warning/10",

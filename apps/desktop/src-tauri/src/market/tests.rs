@@ -13,6 +13,7 @@ fn dirs(tag: &str) -> (PathBuf, MarketDirs) {
         cache: root.join("app/market"),
         skills: root.join("skills"),
         mcp: root.join("mcp"),
+        plugins: root.join("plugins"),
         core: root.join("core"),
         tmp: root.join("tmp"),
         node: root.join("runtime/node.exe"),
@@ -33,6 +34,7 @@ fn located(data: &[u8]) -> Located {
     Located {
         pkg: pkg_of(data),
         mcp: None,
+        connector: None,
     }
 }
 
@@ -46,6 +48,7 @@ fn install_skill(
     let loc = Located {
         pkg: pkg.clone(),
         mcp: None,
+        connector: None,
     };
     install(d, "skill", name, version, &loc, data)
 }
@@ -161,9 +164,375 @@ fn installs_verifies_and_replaces_only_market_installs() {
     assert!(!target.exists());
     assert!(uninstall(&d, "skill", "demo").is_err());
     assert_eq!(
-        uninstall(&d, "plugin", "demo").unwrap_err().code(),
+        uninstall(&d, "unknown", "demo").unwrap_err().code(),
         Some("unsupported")
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn plugin_zip(body: &[u8]) -> Vec<u8> {
+    ZipBuilder::new().file("extensions/probe.js", body).finish()
+}
+
+#[test]
+fn standalone_plugin_lifecycle_preserves_settings_and_disabled_state() {
+    use crate::core_config::{ModelConfigState, read_settings_strict, write_settings};
+    use serde_json::json;
+
+    let (root, d) = dirs("plugin-lifecycle");
+    let config = ModelConfigState::new(d.core.clone(), root.join("vault"), &root.join("app"));
+    let unmanaged = json!(["../custom", {"source": "npm:existing", "skills": []}]);
+    let mut settings = serde_json::Map::new();
+    settings.insert("packages".into(), unmanaged.clone());
+    settings.insert("theme".into(), json!("dark"));
+    write_settings(&d.core, &settings).unwrap();
+
+    let zip = plugin_zip(b"export default () => {}");
+    let target = d.plugins.join("probe");
+    // 未经市场安装的同名目录必须先拒绝，不能为清理“过期引用”而删掉用户自己的 package source。
+    fs::create_dir_all(target.join("extensions")).unwrap();
+    fs::write(target.join("extensions/probe.js"), b"user-owned").unwrap();
+    let before = read_settings_strict(&d.core).unwrap();
+    assert!(install_plugin(&d, &config, "probe", "1.0.0", &located(&zip), &zip).is_err());
+    assert!(uninstall_plugin(&d, &config, "probe").is_err());
+    assert_eq!(read_settings_strict(&d.core).unwrap(), before);
+    fs::remove_dir_all(&target).unwrap();
+
+    let first = install_plugin(&d, &config, "probe", "1.0.0", &located(&zip), &zip).unwrap();
+    assert_eq!(first.enabled, Some(true));
+    assert!(target.join("extensions/probe.js").is_file());
+    assert_eq!(installed(&d), vec![first]);
+    let current = || read_settings_strict(&d.core).unwrap();
+    assert_eq!(
+        current()["packages"],
+        json!(["../custom", {"source": "npm:existing", "skills": []}, "../plugins/probe"])
+    );
+    assert_eq!(current()["theme"], "dark");
+
+    assert_eq!(
+        plugin::set_enabled(&d, &config, "probe", false)
+            .unwrap()
+            .enabled,
+        Some(false)
+    );
+    let zip2 = plugin_zip(b"export default (api) => {}");
+    let updated = install_plugin(&d, &config, "probe", "2.0.0", &located(&zip2), &zip2).unwrap();
+    assert_eq!(updated.enabled, Some(false), "更新不应重新启用插件");
+    assert_eq!(installed(&d), vec![updated]);
+    assert_eq!(current()["packages"], unmanaged);
+
+    plugin::set_enabled(&d, &config, "probe", true).unwrap();
+    let error = faulted(&["remove.old"], None, || {
+        uninstall_plugin(&d, &config, "probe")
+    })
+    .unwrap()
+    .unwrap_err();
+    assert!(error.to_string().contains("文件正被使用"));
+    assert_eq!(installed(&d)[0].enabled, Some(true));
+    uninstall_plugin(&d, &config, "probe").unwrap();
+    assert!(!target.exists());
+    assert!(installed(&d).is_empty());
+    assert_eq!(current()["packages"], unmanaged);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn plugin_rejects_invalid_layout_and_rolls_back_failed_activation() {
+    use crate::core_config::{ModelConfigState, read_settings_strict};
+    let (root, d) = dirs("plugin-invalid");
+    let config = ModelConfigState::new(d.core.clone(), root.join("vault"), &root.join("app"));
+    for (unsafe_path, msg) in [
+        ("Install.JSON", "保留"),
+        ("extensions/a/package.json", "自定义包清单"),
+        ("mcp/server.js", "MCP"),
+    ] {
+        let zip = ZipBuilder::new()
+            .file("extensions/probe.js", b"export default () => {}")
+            .file(unsafe_path, b"{}")
+            .finish();
+        let error =
+            install_plugin(&d, &config, "probe", "1.0.0", &located(&zip), &zip).unwrap_err();
+        assert!(error.to_string().contains(msg), "{error}");
+    }
+    let zip = plugin_zip(b"export default () => {}");
+    let result = faulted(&["plugin.settings"], None, || {
+        install_plugin(&d, &config, "probe", "1.0.0", &located(&zip), &zip)
+    });
+    assert!(result.unwrap().is_err());
+    assert!(!d.plugins.join("probe").exists());
+    assert!(
+        !read_settings_strict(&d.core)
+            .unwrap()
+            .contains_key("packages")
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn plugin_reconcile_drops_broken_and_unowned_paths_after_recovery() {
+    use crate::core_config::{ModelConfigState, read_settings_strict};
+    use serde_json::json;
+    let (root, d) = dirs("plugin-reconcile");
+    let config = ModelConfigState::new(d.core.clone(), root.join("vault"), &root.join("app"));
+    let zip = plugin_zip(b"export default () => {}");
+    for name in ["removed", "broken", "restored"] {
+        install_plugin(&d, &config, name, "1.0.0", &located(&zip), &zip).unwrap();
+    }
+    fs::remove_file(d.plugins.join("removed/install.json")).unwrap();
+    fs::remove_file(d.plugins.join("broken/extensions/probe.js")).unwrap();
+    assert!(
+        faulted(&[], Some("replace.new"), || {
+            install_plugin(&d, &config, "restored", "2.0.0", &located(&zip), &zip)
+        })
+        .is_none()
+    );
+    assert_eq!(reconcile(&d).restored, 1);
+    plugin::reconcile(&d, &config).unwrap();
+    assert_eq!(
+        read_settings_strict(&d.core).unwrap()["packages"],
+        json!(["../plugins/restored"])
+    );
+    assert!(d.plugins.join("removed/extensions/probe.js").is_file());
+    assert!(plugin::set_enabled(&d, &config, "broken", true).is_err());
+    assert!(plugin::set_enabled(&d, &config, "removed", true).is_err());
+    assert_eq!(
+        installed(&d)
+            .iter()
+            .map(|e| (e.record.name.as_str(), e.enabled))
+            .collect::<Vec<_>>(),
+        vec![("broken", Some(false)), ("restored", Some(true))]
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn plugin_package_can_be_large_but_incomplete_connectors_are_rejected() {
+    let entry = |connector: bool| {
+        let mut version = serde_json::json!({
+            "version": "1.0.0",
+            "package": { "file": "plugin-probe-1.0.0.zip", "size": 120 * 1024 * 1024, "sha256": "a".repeat(64) }
+        });
+        if connector {
+            version["mcp"] = serde_json::json!({ "transport": "http" });
+        }
+        serde_json::to_vec(&serde_json::json!({
+            "entries": [{ "kind": "plugin", "name": "probe", "versions": [version] }]
+        }))
+        .unwrap()
+    };
+    assert!(find_package(&entry(false), "plugin", "probe", "1.0.0", "arm64").is_ok());
+    let error = find_package(&entry(true), "plugin", "probe", "1.0.0", "x64").unwrap_err();
+    assert_eq!(error.code(), Some("unsupported"));
+}
+
+#[test]
+fn plugin_connection_accepts_only_supported_public_declarations() {
+    use serde_json::json;
+    let key = json!({"transport":"http", "auth":"apiKey", "url":"https://service.example/mcp",
+        "headers":{"Authorization":{"required":true,"secret":true,"label":{"zh":"令牌"}}}});
+    assert!(connector::parse(&key).is_ok());
+    for (field, value) in [
+        ("transport", json!("stdio")),
+        ("auth", json!("none")),
+        ("auth", json!("oauth")),
+        ("url", json!("http://service.example/mcp")),
+        ("url", json!("https://user@service.example/mcp")),
+        (
+            "url",
+            json!("https://user%40example.com@service.example/mcp"),
+        ),
+        ("url", json!("https://service.example/mcp?query")),
+        ("env", json!({})),
+        (
+            "headers",
+            json!({"Authorization":{"value":"sample","required":true}}),
+        ),
+        ("headers", json!({"Connection":{"required":true}})),
+        (
+            "headers",
+            json!({"X-Key":{"required":true},"x-key":{"required":true}}),
+        ),
+        ("headers", json!({"Authorization":{"required":false}})),
+    ] {
+        let mut bad = key.clone();
+        bad[field] = value;
+        assert!(connector::parse(&bad).is_err(), "{field}");
+    }
+}
+
+#[test]
+fn plugin_connection_identity_survives_updates_but_never_moves_live_credentials() {
+    use crate::core_config::ModelConfigState;
+    use serde_json::json;
+    let (root, d) = dirs("plugin-connector");
+    let config = ModelConfigState::new(d.core.clone(), root.join("vault"), &root.join("app"));
+    let zip = plugin_zip(b"export default () => {}");
+    let url = "https://service.example/mcp";
+    let locate = |url: &str| {
+        let raw = json!({ "transport":"http", "url":url, "auth":"oauth", "owner":"from-index" });
+        let index = json!({"entries":[{"kind":"plugin","name":"probe","versions":[
+            {"version":"1.0.0","mcp": raw, "package":{"file":"probe.zip","size":zip.len(),
+             "sha256":crate::updater::sha256_hex(&zip)}}]}]});
+        find_package(
+            &serde_json::to_vec(&index).unwrap(),
+            "plugin",
+            "probe",
+            "1.0.0",
+            "arm64",
+        )
+        .unwrap()
+    };
+    let install = |v: &str, url: &str| install_plugin(&d, &config, "probe", v, &locate(url), &zip);
+    let first = install("1.0.0", url).unwrap();
+    let owner = &first.record.connector.as_ref().unwrap().owner;
+    assert!(!owner.is_empty() && owner != "from-index");
+    let mcp = d.core.join("mcp.json");
+    let server = json!({"url":url,"primusMarketPlugin":owner});
+    fs::write(&mcp, json!({"mcpServers":{"probe":server}}).to_string()).unwrap();
+    let updated = install("1.1.0", url).unwrap();
+    assert_eq!(installed(&d), vec![updated.clone()]);
+    assert_ne!(updated.record.install_id, first.record.install_id);
+    assert_eq!(&updated.record.connector.unwrap().owner, owner);
+    let other_url = "https://other.example/mcp";
+    assert!(install("2.0.0", other_url).is_err());
+    assert!(uninstall_plugin(&d, &config, "probe").is_err());
+    assert!(plugin::set_enabled(&d, &config, "probe", false).is_err());
+    assert_eq!(installed(&d)[0].record.version, "1.1.0");
+    // 同名同 URL 但没有归属标识，是用户手写的；不应删除它，也不阻止用户管理插件文件。
+    let manual = json!({"mcpServers":{"probe":{"url":url}}}).to_string();
+    fs::write(&mcp, &manual).unwrap();
+    let next = install("2.0.0", other_url).unwrap();
+    assert_ne!(&next.record.connector.unwrap().owner, owner);
+    env_set(
+        &d,
+        "probe",
+        &std::collections::BTreeMap::from([("Auth".into(), "fixture".into())]),
+    )
+    .unwrap();
+    uninstall_plugin(&d, &config, "probe").unwrap();
+    assert_eq!(fs::read_to_string(mcp).unwrap(), manual);
+    assert!(env_get(&d, "probe").unwrap().is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn plugin_contract_change_clears_orphaned_api_key_backup() {
+    use crate::core_config::ModelConfigState;
+    use serde_json::json;
+    let (root, d) = dirs("plugin-api-key-contract");
+    let config = ModelConfigState::new(d.core.clone(), root.join("vault"), &root.join("app"));
+    let zip = plugin_zip(b"export default () => {}");
+    let locate = |version: &str, url: &str| {
+        let raw = json!({
+            "transport": "http",
+            "url": url,
+            "auth": "apiKey",
+            "headers": {
+                "Authorization": { "required": true, "secret": true }
+            }
+        });
+        let index = json!({"entries":[{"kind":"plugin","name":"probe","versions":[
+            {"version":version, "mcp":raw, "package":{"file":"probe.zip","size":zip.len(),
+             "sha256":crate::updater::sha256_hex(&zip)}}]}]});
+        find_package(
+            &serde_json::to_vec(&index).unwrap(),
+            "plugin",
+            "probe",
+            version,
+            "arm64",
+        )
+        .unwrap()
+    };
+    let install = |version: &str, url: &str| {
+        install_plugin(&d, &config, "probe", version, &locate(version, url), &zip)
+    };
+    let first = install("1.0.0", "https://service.example/mcp").unwrap();
+    let values = std::collections::BTreeMap::from([("Authorization".into(), "fixture".into())]);
+    env_set(&d, "probe", &values).unwrap();
+    let owner = first.record.connector.as_ref().unwrap().owner.clone();
+    let mcp = d.core.join("mcp.json");
+    fs::write(
+        &mcp,
+        json!({"mcpServers":{"probe":{
+            "url":"https://service.example/mcp",
+            "primusMarketPlugin":owner
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+
+    // 仍登记着旧连接时，薄壳拒绝更新，旧备份保持不动。
+    assert!(install("2.0.0", "https://other.example/mcp").is_err());
+    assert_eq!(env_get(&d, "probe").unwrap(), values);
+
+    // 用户手动改掉 mcp.json 后直接更新：旧端点的 API Key 不得带到新契约。
+    fs::write(
+        &mcp,
+        json!({"mcpServers":{"probe":{"url":"https://manual.example/mcp"}}}).to_string(),
+    )
+    .unwrap();
+    let updated = install("2.0.0", "https://other.example/mcp").unwrap();
+    assert_ne!(updated.record.connector.as_ref().unwrap().owner, owner);
+    assert!(env_get(&d, "probe").unwrap().is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn plugin_connector_cleanup_recovers_after_update_crash() {
+    use crate::core_config::ModelConfigState;
+    use serde_json::json;
+    let (root, d) = dirs("plugin-api-key-crash");
+    let config = ModelConfigState::new(d.core.clone(), root.join("vault"), &root.join("app"));
+    let zip = plugin_zip(b"export default () => {}");
+    let locate = |version: &str, url: &str| {
+        let raw = json!({
+            "transport": "http",
+            "url": url,
+            "auth": "apiKey",
+            "headers": {
+                "Authorization": { "required": true, "secret": true }
+            }
+        });
+        let index = json!({"entries":[{"kind":"plugin","name":"probe","versions":[
+            {"version":version, "mcp":raw, "package":{"file":"probe.zip","size":zip.len(),
+             "sha256":crate::updater::sha256_hex(&zip)}}]}]});
+        find_package(
+            &serde_json::to_vec(&index).unwrap(),
+            "plugin",
+            "probe",
+            version,
+            "arm64",
+        )
+        .unwrap()
+    };
+    let install = |version: &str, url: &str| {
+        install_plugin(&d, &config, "probe", version, &locate(version, url), &zip)
+    };
+    install("1.0.0", "https://service.example/mcp").unwrap();
+    let values = std::collections::BTreeMap::from([("Authorization".into(), "fixture".into())]);
+    env_set(&d, "probe", &values).unwrap();
+    fs::write(
+        d.core.join("mcp.json"),
+        json!({"mcpServers":{}}).to_string(),
+    )
+    .unwrap();
+
+    assert!(
+        faulted(&[], Some("plugin.connector.cleanup"), || install(
+            "2.0.0",
+            "https://other.example/mcp"
+        ))
+        .is_none()
+    );
+    let target = d.plugins.join("probe");
+    let pending = read_record(&target).unwrap();
+    assert_eq!(pending.version, "2.0.0");
+    assert!(pending.connector_cleanup_pending);
+    assert_eq!(env_get(&d, "probe").unwrap(), values);
+
+    plugin::reconcile(&d, &config).unwrap();
+    assert!(env_get(&d, "probe").unwrap().is_empty());
+    assert!(!read_record(&target).unwrap().connector_cleanup_pending);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -241,6 +610,7 @@ fn mcp_zip(extra: &[(&str, &[u8])]) -> Vec<u8> {
 
 fn mcp_located(data: &[u8]) -> Located {
     Located {
+        connector: None,
         pkg: PackageRef {
             file: "mcp-demo-1.0.0-x64.zip".into(),
             size: data.len() as u64,
@@ -469,6 +839,7 @@ fn write_record(dir: &Path, kind: &str, name: &str) {
         sha256: String::new(),
         installed_at: 0,
         source: "official".into(),
+        connector: None,
         runtime: None,
         entry: None,
         server: None,
@@ -477,6 +848,7 @@ fn write_record(dir: &Path, kind: &str, name: &str) {
         config_pending: false,
         config_env_only: false,
         previous_dirs: Vec::new(),
+        connector_cleanup_pending: false,
     };
     fs::write(dir.join(INSTALL_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
 }

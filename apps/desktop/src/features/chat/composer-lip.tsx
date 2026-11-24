@@ -70,7 +70,7 @@ export function ComposerLip({
           <WorkspacePicker current={null} onPicked={onPicked} onError={onError}>
             <button
               type="button"
-              className="flex items-center gap-1.5 outline-none transition-colors hover:text-fg focus-visible:text-fg data-[state=open]:text-fg"
+              className="flex items-center gap-1.5 text-control-fg outline-none transition-colors hover:text-fg focus-visible:text-fg data-[state=open]:text-fg"
             >
               <Icon name="folder-open" size="sm" />
               <span>{t.chooseFolder}</span>

@@ -521,7 +521,7 @@ impl ModelConfigState {
 
     /// 确保内置渠道、密钥与旧版令牌迁移就绪；返回是否需要获取内置渠道的模型列表。
     ///
-    /// 首次启动写入种子；之后只要渠道未被修改、仍启用且模型清单为空，就在下次启动重试获取。
+    /// 首次启动写入种子；之后只要渠道未被修改、仍启用，即使已有模型也在每次启动时获取。
     /// 用户修改或停用后不再覆盖，该渠道也不再隐藏，用户可以从界面继续管理。
     pub(crate) fn prepare_builtin(&self) -> bool {
         let _inner = self.lock();
@@ -583,7 +583,7 @@ impl ModelConfigState {
             eprintln!("[core_config] 内置渠道密钥更新失败：{e}");
             return false;
         }
-        provider.models.is_empty()
+        true
     }
 
     /// 重新读取 `providers.json` 并生成 Core 配置（启动时与 `models_refresh`）。失败时记录原因，不影响 App 启动。
@@ -615,6 +615,12 @@ impl ModelConfigState {
             write_settings(&self.core_dir, &settings).map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    /// 市场插件与其他薄壳设置写入共用同一把锁；调用方不得在回调里再次获取它。
+    pub(crate) fn with_market_plugin_settings<T>(&self, f: impl FnOnce(&Path) -> T) -> T {
+        let _inner = self.lock();
+        f(&self.core_dir)
     }
 
     pub(crate) fn info(&self) -> ModelsInfo {
@@ -846,26 +852,51 @@ impl ModelConfigState {
         Ok(FetchTarget { base_url, ..target })
     }
 
-    /// 启动时内置渠道的后台获取结果写回：只在该渠道仍然存在、还没有模型、且协议与接口地址与获取时相同时写入，
-    /// 避免覆盖用户在获取期间做的修改（获取期间不持锁）。返回是否写入。
-    pub(crate) fn save_fetched(
+    /// 只从仍处于启用的种子配置的内置渠道获取，避免把后台请求发到已被修改的地址。
+    fn builtin_fetch_target(&self) -> Result<Option<(Provider, String)>, String> {
+        let _inner = self.lock();
+        let store = self.load()?;
+        let Some(provider) = store
+            .get(crate::builtin::SEED_PROVIDER_ID)
+            .filter(|p| is_pristine_builtin(p))
+        else {
+            return Ok(None);
+        };
+        let key = self
+            .vault()
+            .get(&providers::secret_name(&provider.id))
+            .map_err(|e| format!("读取密钥失败：{e}"))?
+            .ok_or("该渠道还没有保存 API 密钥")?;
+        Ok(Some((provider.clone(), key)))
+    }
+
+    /// 只写回非空且有变化的模型清单，获取期间不持锁，写回前核对渠道仍与请求前一致。
+    fn save_builtin_models(
         &self,
-        id: &str,
-        fetched_from: (Api, &str),
+        previous: &Provider,
         fetched: &[FetchedModel],
     ) -> Result<bool, String> {
+        if fetched.is_empty() {
+            return Ok(false);
+        }
         {
             let mut inner = self.lock();
             let mut store = self.load()?;
-            let Some(provider) = store.providers.iter_mut().find(|p| p.id == id) else {
+            let Some(provider) = store
+                .providers
+                .iter_mut()
+                .find(|p| p.id == crate::builtin::SEED_PROVIDER_ID)
+            else {
                 return Ok(false);
             };
-            if !provider.models.is_empty()
-                || (provider.api, provider.base_url.as_str()) != fetched_from
-            {
+            if *provider != *previous {
                 return Ok(false);
             }
-            provider.models = providers::merge_models(&[], fetched);
+            let models = providers::merge_models(&provider.models, fetched);
+            if models == provider.models {
+                return Ok(false);
+            }
+            provider.models = models;
             store.save(&self.providers_file)?;
             self.regenerate(&mut inner, Ok(store));
         }
@@ -873,19 +904,14 @@ impl ModelConfigState {
         Ok(true)
     }
 
-    /// 获取一个已保存渠道的模型列表并保存（启动时内置渠道用；结果为空或渠道已被用户改动时不写入）。
-    pub(crate) async fn fetch_and_save(&self, id: &str) -> Result<usize, String> {
-        let target = self.fetch_target(FetchInput {
-            id: Some(id.to_owned()),
-            api: None,
-            base_url: None,
-            api_key: None,
-        })?;
-        let fetched = providers::fetch_models(target.api, &target.base_url, &target.key).await?;
-        if fetched.is_empty() || !self.save_fetched(id, (target.api, &target.base_url), &fetched)? {
-            return Ok(0);
-        }
-        Ok(fetched.len())
+    /// 刷新内置渠道的模型列表；网络失败或空列表不影响现有缓存。
+    pub(crate) async fn refresh_builtin_models(&self) -> Result<(), String> {
+        let Some((previous, key)) = self.builtin_fetch_target()? else {
+            return Ok(());
+        };
+        let fetched = providers::fetch_models(previous.api, &previous.base_url, &key).await?;
+        self.save_builtin_models(&previous, &fetched)?;
+        Ok(())
     }
 }
 
@@ -1248,6 +1274,7 @@ mod tests {
         store.providers[0].enabled = false;
         store.save(&file).unwrap();
         assert!(!state.prepare_builtin(), "修改后不再自动获取");
+        assert!(state.builtin_fetch_target().unwrap().is_none());
         assert!(!state.providers_list().unwrap()[0].hidden);
         state.provider_delete("ioply").unwrap();
         assert!(state.providers_list().unwrap().is_empty());
@@ -1484,7 +1511,7 @@ mod tests {
     }
 
     #[test]
-    fn default_choice_and_fetched_merge() {
+    fn default_choice_requires_available_model() {
         let (root, state) = state("default");
         state
             .provider_save(input(None, "gw", Some("sk-key-0000"), &["a", "b"]))
@@ -1494,49 +1521,106 @@ mod tests {
             Some("gw/b")
         );
         assert!(state.set_default("nope/model").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
 
-        // 后台获取结果：渠道已有模型（用户改过）时不覆盖
+    #[test]
+    fn refreshes_cached_builtin_models_and_notifies_only_on_change() {
+        let (root, state) = state("refresh-builtin");
+        assert!(state.prepare_builtin());
+        let mut retained = model("retained");
+        retained.reasoning = true;
+        let mut store = state.load().unwrap();
+        store.providers[0].models = vec![model("removed"), retained.clone()];
+        store.save(&state.providers_file).unwrap();
+        assert!(state.prepare_builtin(), "即使已有缓存也在下次启动时获取");
+        state
+            .provider_save(input(None, "gw", Some("sk-key-0000"), &["custom"]))
+            .unwrap();
+        assert_eq!(state.info().default_model.as_deref(), Some("ioply/removed"));
+        let notifications = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = notifications.clone();
+        state.set_listener(move |info| sink.lock().unwrap().push(info.default_model));
+
+        let (previous, _) = state.builtin_fetch_target().unwrap().unwrap();
+        assert!(!state.save_builtin_models(&previous, &[]).unwrap());
+        assert_eq!(state.info().default_model.as_deref(), Some("ioply/removed"));
+
         let fetched = [
             FetchedModel {
-                id: "b".into(),
-                display_name: None,
+                id: "retained".into(),
                 ..FetchedModel::default()
             },
             FetchedModel {
-                id: "c".into(),
-                display_name: Some("C".into()),
+                id: "new".into(),
+                display_name: Some("New model".into()),
                 ..FetchedModel::default()
             },
         ];
-        let from = (Api::AnthropicMessages, "https://gw.example");
-        assert!(!state.save_fetched("gw", from, &fetched).unwrap());
-        assert!(!state.save_fetched("nope", from, &fetched).unwrap());
-        // 模型为空时写入；协议或地址在获取期间被改过时不写入
-        state
-            .provider_save(input(Some("gw"), "gw", None, &[]))
-            .unwrap();
-        assert!(
-            !state
-                .save_fetched("gw", (Api::OpenAiResponses, "https://gw.example"), &fetched)
-                .unwrap()
-        );
-        assert!(
-            !state
-                .save_fetched(
-                    "gw",
-                    (Api::AnthropicMessages, "https://old.example"),
-                    &fetched
-                )
-                .unwrap()
-        );
-        assert!(state.save_fetched("gw", from, &fetched).unwrap());
-        let p = &state.providers_list().unwrap()[0].provider;
+        assert!(state.save_builtin_models(&previous, &fetched).unwrap());
+        let (current, _) = state.builtin_fetch_target().unwrap().unwrap();
         assert_eq!(
-            p.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            ["b", "c"]
+            current.models,
+            vec![retained, ProviderModel::from_fetched(&fetched[1])]
         );
-        assert_eq!(p.models[1].name, "C");
-        assert_eq!(state.info().default_model.as_deref(), Some("gw/b"));
+        assert!(!state.save_builtin_models(&current, &fetched).unwrap());
+        let info = state.info();
+        assert_eq!(
+            info.models
+                .iter()
+                .map(|m| m.key.as_str())
+                .collect::<Vec<_>>(),
+            ["ioply/retained", "ioply/new", "gw/custom"]
+        );
+        assert_eq!(
+            *notifications.lock().unwrap(),
+            [Some("ioply/removed".into()), Some("ioply/retained".into())]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discards_builtin_refresh_if_channel_changes_or_disappears() {
+        let (root, state) = state("stale-builtin-refresh");
+        assert!(state.prepare_builtin());
+        let (previous, _) = state.builtin_fetch_target().unwrap().unwrap();
+        let fetched = [FetchedModel {
+            id: "remote".into(),
+            ..FetchedModel::default()
+        }];
+
+        for edited in [
+            Provider {
+                enabled: false,
+                ..previous.clone()
+            },
+            Provider {
+                name: "My gateway".into(),
+                ..previous.clone()
+            },
+            Provider {
+                base_url: "https://other.example".into(),
+                ..previous.clone()
+            },
+            Provider {
+                api: Api::AnthropicMessages,
+                ..previous.clone()
+            },
+            Provider {
+                models: vec![model("local")],
+                ..previous.clone()
+            },
+        ] {
+            store(vec![edited.clone()])
+                .save(&state.providers_file)
+                .unwrap();
+            assert!(!state.save_builtin_models(&previous, &fetched).unwrap());
+            assert!(state.load().unwrap().providers == [edited]);
+        }
+
+        store(vec![]).save(&state.providers_file).unwrap();
+        assert!(state.builtin_fetch_target().unwrap().is_none());
+        assert!(!state.save_builtin_models(&previous, &fetched).unwrap());
         let _ = fs::remove_dir_all(&root);
     }
 

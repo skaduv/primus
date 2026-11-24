@@ -1,16 +1,15 @@
 #!/usr/bin/env node
-// 能力市场生成器（ADR 0024 第 6 节）：校验仓库根目录的 skills/、mcp/、plugins/，为每个条目打安装包，
-// 生成 `primus-market` format 1 索引 index.json 与图标、README 附件，交给 .github/workflows/market.yml 发布到
-// skaduv/primus-releases 的固定 Release `market`。
+// 能力市场生成器（ADR 0024 第 6 节）：校验 primus-releases 根目录的 skills/、mcp/、plugins/，为每个条目打安装包，
+// 生成 `primus-market` format 1 索引 index.json 与图标、README 附件，供发布仓的工作流发布到固定 Release `market`。
 //
-//   node scripts/build-market.mjs [--root <仓库根>] [--out <输出目录，默认 dist/market>]
+//   node scripts/build-market.mjs --root <primus-releases 检出目录> [--out <输出目录，默认 dist/market>]
 //     [--previous <已发布的 index.json>] [--commit <提交哈希>] [--generated-at <Unix 秒>]
 //     [--keep-list <文件>] [--prebuilt <预装依赖的目录>] [--smoked <冒烟记录所在的预装目录>]
 //
 // - 校验：条目名（字母、数字、-、_，三类之间不区分大小写不重名）、market.yaml（已知键严格、未知键报错）、
 //   技能按 Core 规则解析 SKILL.md（scripts/market-skill.mjs，Core 不加载或只告警的都拒绝，name 须与目录名相同）、
 //   密钥扫描（仓库里不得出现真实 Key）、链接（拒绝）、数量与大小上限（与薄壳 skill_archive.rs 一致）。
-// - 技能与 MCP（M2）；plugins/ 下出现条目即失败（M3 加入）。
+// - 技能、MCP 与 Core 插件；插件可声明 HTTPS 连接，不接受内嵌的 stdio MCP。
 // - MCP（mcp/README.md）：market.yaml 另有运行时、入口、参数、架构、环境变量声明；`server/` 的内容即安装包根目录。
 //   有依赖（package.json 的 dependencies 或 optionalDependencies / requirements.txt）的条目需要 --prebuilt：`<目录>/<arch>/<名>/` 是 CI 在
 //   对应架构的 Windows 上用内置运行时装好依赖（scripts/market-mcp.mjs prepare）并冒烟通过的副本；生成器核对其中的
@@ -55,6 +54,7 @@ import {
   MARKET_PACKAGE_LIMITS,
   parseMarketIndex,
   parseSemVer,
+  pluginConnector,
   versionPackages,
 } from "../packages/protocol/src/market.ts";
 import { checkSkill, stripFrontmatter } from "./market-skill.mjs";
@@ -99,6 +99,7 @@ const SKILL_YAML_KEYS = new Set([
   "changelog",
   "icon",
 ]);
+const PLUGIN_YAML_KEYS = new Set([...SKILL_YAML_KEYS, "mcp"]);
 
 /** MCP market.yaml 在技能之外的已知键 */
 const MCP_YAML_KEYS = new Set([
@@ -114,7 +115,7 @@ const MCP_YAML_KEYS = new Set([
 const MCP_ENV_KEYS = new Set(["label", "description", "required", "secret", "helpUrl"]);
 /** Core 认识的暴露方式（apps/desktop 的 mcp-config.ts） */
 const MCP_EXPOSURES = ["codemode", "deferred", "direct", "hidden"];
-/** MCP 包的上限：与薄壳 market/install.rs 的 MCP_LIMITS 一致 */
+/** MCP 与插件包的上限：与薄壳 market/install.rs 的 LARGE_LIMITS 一致 */
 export const MCP_MAX_ENTRIES = 20_000;
 export const MCP_MAX_FILE_BYTES = 128 * 1024 * 1024;
 /** 各运行时随包依赖所在的目录（只有这里可以出现仓库里没有的文件） */
@@ -460,6 +461,7 @@ const MCP_LIMITS = {
   file: MCP_MAX_FILE_BYTES,
   total: MARKET_PACKAGE_LIMITS.mcp,
 };
+const PLUGIN_LIMITS = { ...MCP_LIMITS, total: MARKET_PACKAGE_LIMITS.plugin };
 
 /** 读并校验一个技能条目，返回 { entry（索引条目，不含 versions）, version, packages, icon, readme } */
 function readSkill(root, name, errors) {
@@ -496,21 +498,89 @@ function readSkill(root, name, errors) {
   return { entry, version, packages: [{ arch: null, files: packed }], icon, readme: common.readme };
 }
 
+/** Core 约定目录自动发现；独立插件不使用自定义 package.json 入口或 MCP。 */
+function pluginResource(path) {
+  const [top, ...rest] = path.split("/");
+  if (!rest.length) return false;
+  const file = rest.at(-1);
+  switch (top) {
+    case "extensions":
+      return (
+        !file.endsWith(".d.ts") &&
+        ((rest.length === 1 && /\.(js|ts)$/.test(file)) ||
+          (rest.length === 2 && /^index\.(js|ts)$/.test(file)))
+      );
+    case "skills":
+      return rest.length === 1 ? file.endsWith(".md") : file === "SKILL.md";
+    case "prompts":
+      return file.endsWith(".md");
+    case "themes":
+      return file.endsWith(".json");
+    default:
+      return false;
+  }
+}
+
+function readPlugin(root, name, errors) {
+  const dir = join(root, KIND_DIRS.plugin, name);
+  const local = [];
+  const fail = (m) => local.push(`plugins/${name}：${m}`);
+  const { meta, common } = readMeta(dir, PLUGIN_YAML_KEYS, fail);
+  let connector;
+  if (meta.mcp !== undefined) {
+    const raw = meta.mcp;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      fail("market.yaml mcp 应为远程连接声明");
+    } else {
+      for (const key of Object.keys(raw))
+        if (!["transport", "url", "auth", "exposure", "headers"].includes(key))
+          fail(`market.yaml mcp 有未知的键 ${key}`);
+      const headers = mcpEnv(raw.headers, fail, "mcp.headers");
+      connector = pluginConnector({ ...raw, headers });
+      if (!connector)
+        fail(
+          "插件 mcp 须为不含凭据、查询或片段的 HTTPS 端点；OAuth 不带请求头，apiKey 至少声明一个必填请求头",
+        );
+    }
+  }
+  const fileErrors = [];
+  const files = listFiles(dir, "", fileErrors, []).filter(
+    (f) => f.path !== "market.yaml" && f.path !== "README.md" && f.path !== common.iconFile,
+  );
+  for (const e of fileErrors) fail(e);
+  for (const { path } of files) {
+    const parts = path.toLowerCase().split("/");
+    if (["install.json", "mcp"].includes(parts[0]))
+      fail(`${path}：不支持内嵌 MCP，且根目录的 install.json 为安装记录保留`);
+    if (parts.includes("package.json") || parts.includes("node_modules"))
+      fail(`${path}：插件使用约定目录，不支持自定义包清单或 node_modules，请将依赖打进扩展`);
+  }
+  if (!files.some((f) => pluginResource(f.path)))
+    fail("缺少可加载的资源（extensions/、skills/、prompts/ 或 themes/）");
+
+  const packed = packFiles(files, PLUGIN_LIMITS, fail);
+  errors.push(...local);
+  if (local.length) return null;
+  const { entry, version, icon } = entryOf("plugin", name, common, meta.category);
+  if (connector) version.mcp = { transport: "http", ...connector };
+  return { entry, version, packages: [{ arch: null, files: packed }], icon, readme: common.readme };
+}
+
 /** 校验 MCP 的环境变量声明，返回索引里的写法 */
-function mcpEnv(value, fail) {
+function mcpEnv(value, fail, group = "env") {
   if (value === undefined) return undefined;
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    fail("market.yaml env 应为 { 变量名: 声明 } 对象");
+    fail(`market.yaml ${group} 应为 { 名字: 声明 } 对象`);
     return undefined;
   }
   const out = {};
   for (const [name, spec] of Object.entries(value)) {
-    const p = `market.yaml env.${name}`;
+    const p = `market.yaml ${group}.${name}`;
     if (!isValidEnvName(name)) {
       fail(`${p}：变量名只能是字母或 _ 开头的字母、数字、_ 与 -（不能为 __proto__）`);
       continue;
     }
-    if (isReservedEnvName(name)) {
+    if (group === "env" && isReservedEnvName(name)) {
       fail(`${p}：是保留的环境变量名（PRIMUS_ 开头、PATH、NODE_OPTIONS、PYTHONPATH 等）`);
       continue;
     }
@@ -746,16 +816,20 @@ function loadMcpPackages(item, name, prebuilt, onlyArch, errors) {
 /** MCP 模板里决定安装与启动行为的部分（规范化成字符串比较）；展示用的文案不算 */
 export function mcpContract(mcp) {
   if (!mcp) return "";
-  const env = Object.keys(mcp.env ?? {})
-    .sort()
-    .map((k) => [k, mcp.env[k]?.required === true, mcp.env[k]?.secret === true]);
+  const fields = (decl) =>
+    Object.keys(decl ?? {})
+      .sort()
+      .map((k) => [k, decl[k]?.required === true, decl[k]?.secret === true]);
   return JSON.stringify([
     mcp.transport,
     mcp.runtime ?? null,
     mcp.entry ?? null,
     mcp.args ?? [],
     mcp.exposure ?? null,
-    env,
+    fields(mcp.env),
+    mcp.url ?? null,
+    mcp.auth ?? null,
+    fields(mcp.headers),
   ]);
 }
 
@@ -802,9 +876,6 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
       else seen.set(key, `${KIND_DIRS[kind]}/${name}`);
     }
   }
-  for (const name of names.plugin)
-    errors.push(`plugins/${name}：当前版本（M2）只支持技能与 MCP，插件条目的打包流水线尚未加入`);
-
   let prev = null;
   if (previous !== undefined && previous !== null) {
     const parsed = parseMarketIndex(previous);
@@ -820,10 +891,12 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
   const items = [
     ...names.skill.map((name) => ["skill", name]),
     ...names.mcp.map((name) => ["mcp", name]),
+    ...names.plugin.map((name) => ["plugin", name]),
   ];
+  const readers = { skill: readSkill, mcp: readMcp, plugin: readPlugin };
   for (const [kind, name] of items) {
     const where = `${KIND_DIRS[kind]}/${name}`;
-    const item = kind === "skill" ? readSkill(root, name, errors) : readMcp(root, name, errors);
+    const item = readers[kind](root, name, errors);
     if (!item) continue;
     // 只看一个架构（冒烟）：不支持该架构的 MCP 跳过
     if (kind === "mcp" && onlyArch && !item.arches.includes(onlyArch)) continue;
@@ -843,9 +916,9 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
       same = old.versions.find((v) => v.version === ver) ?? null;
       // MCP 的安装契约（运行时、入口、参数、暴露方式、环境变量名与必填 / 密码属性）变了必须升版本：
       // 已安装同一版本的用户不会更新，新模板也不能配旧安装包。只改展示文案（label、description、helpUrl）可以复用
-      if (same && kind === "mcp" && mcpContract(same.mcp) !== mcpContract(item.version.mcp)) {
+      if (same && kind !== "skill" && mcpContract(same.mcp) !== mcpContract(item.version.mcp)) {
         errors.push(
-          `${where}：版本 ${ver} 已发布，但 MCP 的启动模板变了（运行时、入口、参数、暴露方式或环境变量声明）；请在 market.yaml 里升版本号`,
+          `${where}：版本 ${ver} 已发布，但 MCP 的启动模板变了（运行时、入口、远端连接或字段声明）；请在 market.yaml 里升版本号`,
         );
         continue;
       }
@@ -893,7 +966,7 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
       const packages =
         kind === "mcp" ? loadMcpPackages(item, name, prebuilt, onlyArch, errors) : item.packages;
       if (!packages) continue;
-      // 安装包：技能一个（skill-<名>-<版本>.zip），MCP 每个架构一个（mcp-<名>-<版本>-<arch>.zip）
+      // 技能与插件各一个安装包，MCP 每个架构一个。
       const built = packages.map(({ arch, files: packed }) => {
         const zip = deterministicZip(packed);
         const file = arch ? `${kind}-${name}-${ver}-${arch}.zip` : `${kind}-${name}-${ver}.zip`;
@@ -1017,10 +1090,22 @@ export function parseArgs(argv) {
   return opts;
 }
 
+/** CLI 必须指向完整资源仓，避免把漏检出目录误当成下架。 */
+export function resolveMarketRoot(root) {
+  if (!root) throw new Error("需要 --root 指向 primus-releases 检出目录");
+  const dir = resolve(root);
+  for (const name of Object.values(KIND_DIRS)) {
+    if (!lstatSync(join(dir, name), { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error(`市场源缺少普通目录 ${name}/：${dir}`);
+    }
+  }
+  return dir;
+}
+
 function main() {
   const repo = fileURLToPath(new URL("..", import.meta.url));
   const opts = parseArgs(process.argv.slice(2));
-  const root = resolve(opts.root ?? repo);
+  const root = resolveMarketRoot(opts.root);
   const out = resolve(opts.out ?? join(repo, "dist/market"));
   const previous = opts.previous ? JSON.parse(readFileSync(opts.previous, "utf8")) : undefined;
   const result = buildMarket({

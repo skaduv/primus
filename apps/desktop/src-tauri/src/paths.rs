@@ -284,6 +284,10 @@ impl DataPaths {
     pub(crate) fn market_mcp_dir(&self) -> PathBuf {
         self.user_dir().join("mcp")
     }
+    /// `users/<SID>/plugins`：能力市场安装的 Core 插件包（ADR 0024）。
+    pub(crate) fn market_plugins_dir(&self) -> PathBuf {
+        self.user_dir().join("plugins")
+    }
     /// `users/<SID>/app/market`：能力市场的缓存（索引、图标、README，ADR 0024 第 4.2 节）
     pub(crate) fn market_cache_dir(&self) -> PathBuf {
         self.app_dir().join("market")

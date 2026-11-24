@@ -33,7 +33,7 @@ export function SessionsSidebar({ width }: { width: number }) {
             variant="capsule"
             size={36}
             {...glass}
-            className={`w-full ${glassButtonClass}`}
+            className={`w-full not-dark:text-ink ${glassButtonClass}`}
             onClick={newTab}
           >
             <Icon name="compose" />
@@ -51,7 +51,7 @@ export function SessionsSidebar({ width }: { width: number }) {
                   size={32}
                   {...glass}
                   aria-label={t.settings}
-                  className={toolbarButtonClass}
+                  className={`${toolbarButtonClass} not-dark:text-control-fg`}
                 >
                   <Icon name="settings" />
                 </GlassButton>
