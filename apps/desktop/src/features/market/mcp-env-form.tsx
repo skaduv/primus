@@ -26,15 +26,18 @@ export function McpEnvForm({
 }) {
   const id = useId();
   const link = useExternalLinkConfirm();
-  const fields = Object.entries(template.env ?? {});
+  const isHeaders = template.transport === "http";
+  const fields = Object.entries((isHeaders ? template.headers : template.env) ?? {});
   if (!fields.length) return null;
   return (
     <section aria-labelledby={`${id}-title`} className="flex flex-col gap-3">
       <div>
         <h4 id={`${id}-title`} className="text-xs font-medium text-muted">
-          {t.envTitle}
+          {isHeaders ? strings.settings.market.plugin.headerTitle : t.envTitle}
         </h4>
-        <p className="mt-0.5 text-2xs text-muted">{t.envHint}</p>
+        <p className="mt-0.5 text-2xs text-muted">
+          {isHeaders ? strings.settings.market.plugin.headerHint : t.envHint}
+        </p>
       </div>
       <p
         role="note"
@@ -57,7 +60,7 @@ export function McpEnvForm({
             </label>
             <input
               id={inputId}
-              type={field.secret ? "password" : "text"}
+              type={isHeaders || field.secret ? "password" : "text"}
               autoComplete="off"
               spellCheck={false}
               required={field.required}

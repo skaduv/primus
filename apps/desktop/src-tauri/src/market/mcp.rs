@@ -52,7 +52,7 @@ fn read_env_file(dirs: &MarketDirs) -> Result<EnvFile, MarketError> {
 }
 
 /// 环境变量名：字母或 `_` 开头，字母、数字、`_`、`-`，拒绝 `__proto__`（与索引的声明规则一致）。
-fn valid_env_name(name: &str) -> bool {
+pub(super) fn valid_env_name(name: &str) -> bool {
     let mut chars = name.chars();
     name != "__proto__"
         && name.len() <= ENV_MAX_NAME
@@ -173,7 +173,7 @@ pub(crate) fn reconcile(dirs: &MarketDirs) -> Reconciled {
             let Some((kind, name)) = file_name
                 .strip_suffix(".json")
                 .and_then(|s| s.split_once('-'))
-                .filter(|(k, n)| matches!(*k, "skill" | "mcp") && valid_name(n))
+                .filter(|(k, n)| matches!(*k, "skill" | "mcp" | "plugin") && valid_name(n))
             else {
                 continue;
             };
@@ -185,8 +185,12 @@ pub(crate) fn reconcile(dirs: &MarketDirs) -> Reconciled {
             }
         }
     }
-    for kind in ["skill", "mcp"] {
-        let Ok(read) = fs::read_dir(kind_dir(dirs, kind)) else {
+    for kind in ["skill", "mcp", "plugin"] {
+        let dir = kind_dir(dirs, kind);
+        if kind == "plugin" && crate::skills::is_link(dir) {
+            continue;
+        }
+        let Ok(read) = fs::read_dir(dir) else {
             continue;
         };
         let names: std::collections::BTreeSet<String> = read
@@ -297,6 +301,7 @@ pub(super) fn orphans(dirs: &MarketDirs) -> Vec<InstalledEntry> {
                 sha256: String::new(),
                 installed_at: 0,
                 source: "official".into(),
+                connector: None,
                 runtime: None,
                 entry: None,
                 server: Some(server),
@@ -305,11 +310,13 @@ pub(super) fn orphans(dirs: &MarketDirs) -> Vec<InstalledEntry> {
                 config_pending: false,
                 config_env_only: false,
                 previous_dirs: Vec::new(),
+                connector_cleanup_pending: false,
                 name,
             },
             broken: true,
             command: None,
             missing: true,
+            enabled: None,
         })
         .collect()
 }

@@ -1,5 +1,5 @@
 //! 市场条目的安装、卸载与已安装列表（ADR 0024 第 7.1、7.3 节）：技能进 `<用户根>/skills/<名>`，
-//! MCP 进 `<用户根>/mcp/<名>`。下载的字节数与 SHA-256 必须与索引一致；先解到暂存目录、写好 `install.json`，
+//! MCP 和插件各进对应目录。下载的字节数与 SHA-256 必须与索引一致；先解到暂存目录、写好 `install.json`，
 //! 再整体改名到目标（同一卷，原子）。目标已存在却不是市场安装的（没有匹配的 `install.json`）时拒绝，不覆盖用户自己的文件。
 //!
 //! 替换与卸载按同一个状态机（ADR 0024 第 14 节）：先落盘一份操作记录 `<缓存>/ops/<类>-<名>.json`，再把正式目录整体
@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 
-/// MCP 包的解压上限（ADR 0024 第 7.1 节：256 MiB、20,000 个条目；依赖随包，单个原生模块可能较大）。
-const MCP_LIMITS: skill_archive::Limits = skill_archive::Limits {
+/// MCP 与插件包的解压上限（ADR 0024 第 7.1 节：256 MiB、20,000 个条目）。
+const LARGE_LIMITS: skill_archive::Limits = skill_archive::Limits {
     archive: 256 * 1024 * 1024,
     entries: 20_000,
     file: 128 * 1024 * 1024,
@@ -43,6 +43,7 @@ pub(crate) struct McpLaunch {
 pub(crate) struct Located {
     pub(crate) pkg: PackageRef,
     pub(crate) mcp: Option<McpLaunch>,
+    pub(super) connector: Option<connector::Connector>,
 }
 
 #[derive(Deserialize)]
@@ -62,7 +63,7 @@ struct VersionLite {
     /// 架构 → 安装包：只解析本机架构那一项，未知架构的写法（新版索引）不影响安装
     #[serde(default)]
     packages: std::collections::BTreeMap<String, serde_json::Value>,
-    mcp: Option<McpLite>,
+    mcp: Option<Value>,
 }
 #[derive(Deserialize)]
 struct McpLite {
@@ -108,6 +109,11 @@ pub(crate) fn find_package(
         mcp,
         ..
     } = v;
+    let connector = if kind == "plugin" {
+        mcp.as_ref().map(connector::parse).transpose()?
+    } else {
+        None
+    };
     let pkg = match package {
         Some(p) => p,
         None if kind == "mcp" => {
@@ -128,16 +134,18 @@ pub(crate) fn find_package(
     if !valid_asset_name(&pkg.file) || !pkg.file.ends_with(".zip") || !hex {
         return Err(invalid("索引中的安装包信息无效"));
     }
-    let limit = if kind == "mcp" {
-        MCP_LIMITS.archive
-    } else {
+    let limit = if kind == "skill" {
         skill_archive::MAX_ARCHIVE_BYTES
+    } else {
+        LARGE_LIMITS.archive
     };
     if pkg.size == 0 || pkg.size > limit {
         return Err(invalid("安装包大小超出限制"));
     }
     let mcp = if kind == "mcp" {
-        let m = mcp.ok_or_else(|| invalid("索引中的 MCP 缺少服务器模板"))?;
+        let m: McpLite =
+            serde_json::from_value(mcp.ok_or_else(|| invalid("索引中的 MCP 缺少服务器模板"))?)
+                .map_err(|_| invalid("索引中的 MCP 模板无效"))?;
         match (m.transport.as_str(), m.runtime, m.entry) {
             ("stdio", Some(runtime), Some(entry))
                 if matches!(runtime.as_str(), "node" | "python") && safe_relative(&entry) =>
@@ -153,7 +161,11 @@ pub(crate) fn find_package(
     } else {
         None
     };
-    Ok(Located { pkg, mcp })
+    Ok(Located {
+        pkg,
+        mcp,
+        connector,
+    })
 }
 
 /// 读取缓存的索引原文（安装总按用户正在浏览的那份索引定位）。
@@ -189,6 +201,9 @@ pub(crate) struct InstallRecord {
     pub(crate) sha256: String,
     pub(crate) installed_at: u64,
     pub(crate) source: String,
+    /// 插件：已安装版本的公开远端声明与本机归属标识，供离线、下架后的断开和卸载使用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) connector: Option<connector::Connector>,
     /// MCP：运行时（`node` / `python`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) runtime: Option<String>,
@@ -217,6 +232,9 @@ pub(crate) struct InstallRecord {
     /// 前端据此认领旧条目，确认写好（[`config_mark`]）时清空
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) previous_dirs: Vec<String>,
+    /// 插件：新版本已就位、旧 API Key 备份尚未清除；启动对账会继续完成。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) connector_cleanup_pending: bool,
 }
 
 /// 已安装列表中的一项（`market_installed_list`）。
@@ -234,6 +252,9 @@ pub(crate) struct InstalledEntry {
     /// 目录已不存在、只剩 `mcp.json` 里指向它的条目（启动对账发现，界面提供“移除”）
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) missing: bool,
+    /// 插件：是否会被新启动的 Core 加载。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) enabled: Option<bool>,
 }
 
 pub(super) fn read_record(dir: &Path) -> Option<InstallRecord> {
@@ -242,18 +263,16 @@ pub(super) fn read_record(dir: &Path) -> Option<InstallRecord> {
 
 /// 条目类别对应的安装目录。
 pub(super) fn kind_dir<'a>(dirs: &'a MarketDirs, kind: &str) -> &'a Path {
-    if kind == "mcp" {
-        &dirs.mcp
-    } else {
-        &dirs.skills
+    match kind {
+        "mcp" => &dirs.mcp,
+        "plugin" => &dirs.plugins,
+        _ => &dirs.skills,
     }
 }
 
 pub(crate) fn check_kind(kind: &str, name: &str) -> Result<(), MarketError> {
-    if kind != "skill" && kind != "mcp" {
-        return Err(MarketError::Unsupported(
-            "当前版本只能从市场安装技能与 MCP，插件将在后续版本提供".into(),
-        ));
+    if !matches!(kind, "skill" | "mcp" | "plugin") {
+        return Err(MarketError::Unsupported("市场条目类型不受支持".into()));
     }
     if !valid_name(name) {
         return Err(invalid(format!("条目名无效：{name}")));
@@ -324,23 +343,27 @@ fn place(
 ) -> Result<InstalledEntry, MarketError> {
     let root = stage.join("root");
     fs::create_dir(&root)?;
-    match &located.mcp {
-        None => {
-            skill_archive::extract_zip(data, &root)?;
-            if !root.join("SKILL.md").is_file() {
-                return Err(invalid("安装包的根目录里没有 SKILL.md"));
+    if kind == "skill" {
+        skill_archive::extract_zip(data, &root)?;
+        if !root.join("SKILL.md").is_file() {
+            return Err(invalid("安装包的根目录里没有 SKILL.md"));
+        }
+    } else {
+        skill_archive::extract_zip_with(data, &root, &LARGE_LIMITS)?;
+        for item in fs::read_dir(&root)? {
+            if item?.file_name().eq_ignore_ascii_case(INSTALL_FILE) {
+                return Err(invalid("安装包根目录的 install.json 为安装记录保留"));
             }
         }
-        Some(m) => {
-            skill_archive::extract_zip_with(data, &root, &MCP_LIMITS)?;
-            for item in fs::read_dir(&root)? {
-                if item?.file_name().eq_ignore_ascii_case(INSTALL_FILE) {
-                    return Err(invalid("安装包根目录的 install.json 为安装记录保留"));
-                }
-            }
-            if !join_relative(&root, &m.entry).is_file() {
-                return Err(invalid(format!("安装包里没有入口文件 {}", m.entry)));
-            }
+        if let Some(m) = &located.mcp
+            && !join_relative(&root, &m.entry).is_file()
+        {
+            return Err(invalid(format!("安装包里没有入口文件 {}", m.entry)));
+        }
+        if kind == "plugin" && !super::plugin::valid_layout(&root) {
+            return Err(invalid(
+                "插件包必须包含 Core 约定的资源，不支持自定义包清单或 MCP",
+            ));
         }
     }
     let parent = kind_dir(dirs, kind);
@@ -353,6 +376,22 @@ fn place(
     if exists && old_record.is_none() {
         return Err(MarketError::Exists(name.into()));
     }
+    let install_id = stage
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let connector_cleanup_pending = kind == "plugin"
+        && connector::clears_saved_credentials(
+            old_record.as_ref().and_then(|r| r.connector.as_ref()),
+            located.connector.as_ref(),
+        );
+    let connector = connector::installed_connector(
+        dirs,
+        located.connector.as_ref(),
+        old_record.as_ref(),
+        &install_id,
+    )?;
     let record = InstallRecord {
         kind: kind.into(),
         name: name.into(),
@@ -360,21 +399,23 @@ fn place(
         sha256: located.pkg.sha256.clone(),
         installed_at: now_secs(),
         source: "official".into(),
+        connector,
         runtime: located.mcp.as_ref().map(|m| m.runtime.clone()),
         entry: located.mcp.as_ref().map(|m| m.entry.clone()),
         server: located.mcp.as_ref().map(|_| name.to_owned()),
         installed_dir: Some(target.to_string_lossy().into_owned()),
-        install_id: stage
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
+        install_id,
         config_pending: located.mcp.is_some(),
         config_env_only: false,
-        previous_dirs: old_record
-            .as_ref()
-            .map(|r| carried_dirs(r, &target))
-            .unwrap_or_default(),
+        previous_dirs: if kind == "mcp" {
+            old_record
+                .as_ref()
+                .map(|r| carried_dirs(r, &target))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        },
+        connector_cleanup_pending,
     };
     let json = serde_json::to_vec_pretty(&record).map_err(io::Error::other)?;
     let _ = fs::remove_file(root.join(INSTALL_FILE));
@@ -542,6 +583,9 @@ pub(super) enum Settled {
 pub(super) fn recover(dirs: &MarketDirs, kind: &str, name: &str) -> Result<Settled, MarketError> {
     let journal = pending_path(dirs, kind, name);
     let parent = kind_dir(dirs, kind);
+    if kind == "plugin" && crate::skills::is_link(parent) {
+        return Err(invalid("市场插件所在目录是链接，未修改"));
+    }
     if crate::skills::is_link(&journal) {
         return Err(invalid(format!("{name} 的操作记录是链接，暂不收尾")));
     }
@@ -612,7 +656,12 @@ pub(super) fn recover(dirs: &MarketDirs, kind: &str, name: &str) -> Result<Settl
                 pending.committed = true;
                 write_pending(&journal, &pending, "remove.commit")?;
             }
-            if kind == "mcp" {
+            if kind == "mcp"
+                || pending
+                    .old_record
+                    .as_ref()
+                    .is_some_and(|r| r.connector.is_some())
+            {
                 step("remove.env")?;
                 super::mcp::env_set(dirs, name, &Default::default())?;
             }
@@ -637,6 +686,9 @@ pub(super) fn recover(dirs: &MarketDirs, kind: &str, name: &str) -> Result<Settl
 /// 恰好同名的用户目录不碰。返回删掉的个数。
 pub(super) fn sweep_old(dirs: &MarketDirs, kind: &str, name: &str) -> usize {
     let parent = kind_dir(dirs, kind);
+    if kind == "plugin" && crate::skills::is_link(parent) {
+        return 0;
+    }
     let prefix = format!(".{name}{OLD_MARK}");
     let Ok(read) = fs::read_dir(parent) else {
         return 0;
@@ -689,7 +741,7 @@ pub(super) fn join_relative(dir: &Path, relative: &str) -> PathBuf {
 /// 目录或其中的文件被占用（Windows 上运行中的 MCP）时给出可操作的提示。
 fn busy(e: io::Error) -> MarketError {
     if e.kind() == io::ErrorKind::PermissionDenied {
-        invalid("文件正被使用（可能有会话正在运行这个 MCP），请关闭相关会话或重启乾元后再试")
+        invalid("文件正被使用，请关闭相关会话或重启乾元后再试")
     } else {
         e.into()
     }
@@ -707,6 +759,8 @@ pub(super) fn entry_for(dirs: &MarketDirs, dir: PathBuf, record: InstallRecord) 
             .as_deref()
             .is_some_and(|e| safe_relative(e) && join_relative(&dir, e).is_file());
         (!entry_ok || command.is_none(), command)
+    } else if record.kind == "plugin" {
+        (!super::plugin::valid_layout(&dir), None)
     } else {
         (!dir.join("SKILL.md").is_file(), None)
     };
@@ -716,6 +770,7 @@ pub(super) fn entry_for(dirs: &MarketDirs, dir: PathBuf, record: InstallRecord) 
         broken,
         command,
         missing: false,
+        enabled: None,
     }
 }
 
@@ -764,12 +819,8 @@ pub(crate) fn uninstall(dirs: &MarketDirs, kind: &str, name: &str) -> Result<(),
         }
         return Err(invalid(format!("{name} 没有安装")));
     }
-    let old_record = owned_record(&target, kind, name).ok_or_else(|| {
-        invalid(format!(
-            "{name} 不是从市场安装的，请在{}页签中管理",
-            if kind == "mcp" { " MCP " } else { "技能" }
-        ))
-    })?;
+    let old_record = owned_record(&target, kind, name)
+        .ok_or_else(|| invalid(format!("{name} 不是从市场安装的，未移除")))?;
     let journal = pending_path(dirs, kind, name);
     let pending = Pending {
         op: PendingOp::Remove,
@@ -822,6 +873,29 @@ pub(crate) fn config_mark(
     Ok(entry_for(dirs, target, record))
 }
 
+/// 清除插件连接契约变更留下的旧 API Key 备份，并把已完成状态写回安装记录。
+pub(super) fn connector_cleanup_done(
+    dirs: &MarketDirs,
+    name: &str,
+    install_id: &str,
+) -> Result<InstallRecord, MarketError> {
+    check_kind("plugin", name)?;
+    let _ops = OPS.lock().unwrap_or_else(|p| p.into_inner());
+    recover(dirs, "plugin", name)?;
+    let target = dirs.plugins.join(name);
+    let mut record = owned_record(&target, "plugin", name)
+        .filter(|r| !install_id.is_empty() && r.install_id == install_id)
+        .ok_or_else(|| invalid(format!("{name} 的安装已变化，请刷新后重试")))?;
+    if !record.connector_cleanup_pending {
+        return Ok(record);
+    }
+    record.connector_cleanup_pending = false;
+    let json = serde_json::to_vec_pretty(&record).map_err(io::Error::other)?;
+    step("plugin.connector.cleanup.mark")?;
+    write_durable(&target.join(INSTALL_FILE), &json)?;
+    Ok(record)
+}
+
 /// 本进程内唯一的操作编号（时间 + 进程号 + 计数）。
 fn unique_id() -> String {
     stage_name()
@@ -831,8 +905,12 @@ fn unique_id() -> String {
 /// 指向 `<用户根>/mcp/<名>` 却已没有目录的条目（`missing`）；按类别、名字排序。
 pub(crate) fn installed(dirs: &MarketDirs) -> Vec<InstalledEntry> {
     let mut out = Vec::new();
-    for kind in ["skill", "mcp"] {
-        let Ok(read) = fs::read_dir(kind_dir(dirs, kind)) else {
+    for kind in ["skill", "mcp", "plugin"] {
+        let dir = kind_dir(dirs, kind);
+        if kind == "plugin" && crate::skills::is_link(dir) {
+            continue;
+        }
+        let Ok(read) = fs::read_dir(dir) else {
             continue;
         };
         out.extend(
@@ -841,14 +919,17 @@ pub(crate) fn installed(dirs: &MarketDirs) -> Vec<InstalledEntry> {
                 .map(|e| e.path())
                 .filter(|p| p.is_dir() && !crate::skills::is_link(p))
                 .filter_map(|dir| {
-                    let record = read_record(&dir)?;
                     let dir_name = dir.file_name()?.to_string_lossy().into_owned();
-                    (record.name == dir_name && record.kind == kind)
-                        .then(|| entry_for(dirs, dir, record))
+                    if !valid_name(&dir_name) {
+                        return None;
+                    }
+                    let record = owned_record(&dir, kind, &dir_name)?;
+                    Some(entry_for(dirs, dir, record))
                 }),
         );
     }
     out.extend(mcp::orphans(dirs));
+    super::plugin::fill_enabled(dirs, &mut out);
     out.sort_by(|a, b| {
         (a.record.kind.as_str(), a.record.name.as_str())
             .cmp(&(b.record.kind.as_str(), b.record.name.as_str()))

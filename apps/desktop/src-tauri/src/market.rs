@@ -11,8 +11,8 @@
 //! - 放置：先解到 `<用户根>/tmp/market-stage/<编号>/root`，写入 `install.json`，再整体改名到 `<用户根>/<类>/<名>`
 //!   （同一卷，原子）；已有的旧版本先改名为 `.` 开头（Core 不加载）的临时名，新版本就位后删除，失败时改回。
 //!   目标已存在却不是市场安装的（没有匹配的 `install.json`）时拒绝，不覆盖用户自己的文件。
-//! - 安装、卸载与已安装列表在 `market/install.rs`（技能与 MCP）；MCP 的 `env.json` 与启动对账在 `market/mcp.rs`。
-//!   插件在 M3 加入。
+//! - 安装、卸载与已安装列表在 `market/install.rs`；MCP 的 `env.json` 与启动对账在 `market/mcp.rs`；
+//!   Core 的插件注册与启停在 `market/plugin.rs`。
 
 use std::fmt;
 use std::fs;
@@ -161,6 +161,8 @@ pub(crate) struct MarketDirs {
     pub(crate) skills: PathBuf,
     /// `<用户根>/mcp`：已安装的 MCP
     pub(crate) mcp: PathBuf,
+    /// `<用户根>/plugins`：已安装的 Core 插件包
+    pub(crate) plugins: PathBuf,
     /// Core 用户目录（用户级 `mcp.json` 所在）
     pub(crate) core: PathBuf,
     /// `tmp`：暂存
@@ -183,6 +185,7 @@ impl MarketDirs {
             cache: paths.market_cache_dir(),
             skills: paths.market_skills_dir(),
             mcp: paths.market_mcp_dir(),
+            plugins: paths.market_plugins_dir(),
             core: paths.core_dir(),
             tmp: paths.tmp_dir(),
             python: layout.python_exe(),
@@ -569,14 +572,17 @@ pub(crate) async fn fetch_asset(dirs: &MarketDirs, name: &str) -> Result<String,
 
 // ---------- 安装（market/install.rs）与 MCP（market/mcp.rs） ----------
 
+mod connector;
 mod install;
 mod mcp;
+pub(crate) mod plugin;
 
 pub(crate) use install::{
     InstalledEntry, cached_index, check_kind, config_mark, current_arch, download, find_package,
     install, installed, uninstall,
 };
 pub(crate) use mcp::{Reconciled, env_check, env_get, env_set, reconcile};
+pub(crate) use plugin::{install_plugin, uninstall_plugin};
 
 #[cfg(test)]
 mod tests;
