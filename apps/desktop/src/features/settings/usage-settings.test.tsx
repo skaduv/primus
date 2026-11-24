@@ -1,190 +1,124 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { UsageCall, UsageCallsQuery, UsageHeatmapQuery } from "@primus/protocol";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { resetUsageStoreForTesting, useUsageStore } from "@/features/usage/usage-store";
 import { type Platform, setPlatformForTesting } from "@/lib/platform";
+import { buildMockUsageHeatmap } from "@/lib/platform/mock/usage";
 import { strings } from "@/lib/strings";
-import { type ModelCall, UsageSettings } from "./usage-settings";
+import { UsageSettings } from "./usage-settings";
 
 const t = strings.settings.usage;
+const NOW = Date.parse("2026-11-24T04:00:00.000Z");
 
-function todayOffset(days: number) {
-  const date = new Date();
-  date.setDate(date.getDate() + days);
-  date.setHours(0, 0, 0, 0);
-  return date.getTime();
-}
-
-function call(id: string, days: number, model: string, total: number): ModelCall {
-  return {
-    id,
-    timestamp: todayOffset(days),
-    model,
-    input: total,
-    output: 0,
-    total,
+function setup() {
+  const calls: UsageCall[] = Array.from({ length: 42 }, (_, i) => ({
+    id: `${i}`,
+    timestamp: NOW - i * 1000,
+    model: `Model ${i}`,
+    input: 500,
+    output: 100,
+    total: 600,
+    tokensPerSecond: i === 1 ? null : 50,
+    cacheRate: i === 1 ? null : i === 0 ? 0.6 : 0,
     cost: { amount: 0.01, currency: "USD", estimated: true },
     status: "success",
-  };
+  }));
+  const usageHeatmap = vi.fn(async (query: UsageHeatmapQuery) => buildMockUsageHeatmap(query, NOW));
+  const usageStats = vi.fn(async ({ page, date }: UsageCallsQuery) => ({
+    calls: date ? [] : calls.slice(page * 20, (page + 1) * 20),
+    page,
+    total: date ? 0 : calls.length,
+  }));
+  setPlatformForTesting({ usageHeatmap, usageStats } as unknown as Platform);
+  const view = render(<UsageSettings />);
+  return { ...view, usageHeatmap, usageStats };
 }
 
 describe("用量设置", () => {
   afterEach(() => {
+    resetUsageStoreForTesting();
     setPlatformForTesting(undefined);
   });
 
-  it("无统计来源时显示空状态，并以浅蓝显示日历", () => {
-    render(<UsageSettings />);
-
-    expect(screen.getAllByText(t.noData)).toHaveLength(5);
-    expect(screen.getAllByRole("img", { name: /请求次数：暂无数据/ })[0]?.className).toContain(
-      "bg-usage-0",
-    );
-  });
-
-  it("当前月在首位，显示完整十二个月且隐藏星期标注", () => {
-    render(<UsageSettings />);
-    const heatmap = within(screen.getByRole("region", { name: t.heatmap }));
-    const now = new Date();
-    const formatter = new Intl.DateTimeFormat("zh-CN", { month: "short" });
-    const months = Array.from({ length: 12 }, (_, offset) =>
-      formatter.format(new Date(now.getFullYear(), now.getMonth() - offset, 1)),
-    );
-    expect(
-      heatmap.getAllByRole("heading", { level: 4 }).map((heading) => heading.textContent),
-    ).toEqual(months);
-    const dayCount = Array.from({ length: 12 }, (_, offset) =>
-      new Date(now.getFullYear(), now.getMonth() - offset + 1, 0).getDate(),
-    ).reduce((total, days) => total + days, 0);
-    expect(heatmap.getAllByRole("img")).toHaveLength(dayCount);
-    for (const weekday of t.weekdays) {
-      expect(heatmap.queryByText(weekday)).toBeNull();
-    }
-  });
-
-  it("表头日历仅过滤调用记录，统计卡保持周期总量", () => {
-    render(
-      <UsageSettings
-        calls={[call("recent", -1, "Recent", 100), call("older", -180, "Older", 200)]}
-        completedAt={[todayOffset(-180)]}
-      />,
-    );
-
-    const table = within(screen.getByRole("table", { name: t.calls }));
-    expect(table.getByText("Older")).toBeTruthy();
-    expect(screen.getByText("300")).toBeTruthy();
-    expect(screen.getByText("1")).toBeTruthy();
-    expect(screen.getAllByText(/USD.*估算/)).toHaveLength(3);
-
-    expect(screen.queryByRole("combobox", { name: t.model })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: t.time }));
-    expect(screen.getByLabelText(t.date, { selector: "input" }).getAttribute("value")).toBe(
-      screen.getByLabelText(t.date, { selector: "input" }).getAttribute("max"),
-    );
-    expect(screen.queryByRole("button", { name: t.date })).toBeNull();
-    expect(screen.getByRole("button", { name: t.time })).toBeTruthy();
-    // 只打开弹层不提交筛选
-    expect(table.getByText("Older")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: t.applyDate }));
-    expect(table.getByText(t.noMatchingCalls)).toBeTruthy();
-    expect(screen.getByText("300")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: t.time }));
-    fireEvent.click(screen.getByRole("button", { name: t.clearDate }));
-    expect(table.getByText("Older")).toBeTruthy();
-    expect(table.getByText("Recent")).toBeTruthy();
-  });
-
-  it("按 Escape 取消日期选择时保留原有记录", () => {
-    render(<UsageSettings calls={[call("older", -3, "Older", 200)]} />);
-    const table = within(screen.getByRole("table", { name: t.calls }));
-    fireEvent.click(screen.getByRole("button", { name: t.time }));
-    fireEvent.keyDown(screen.getByRole("dialog", { name: t.date }), { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: t.date })).toBeNull();
-    expect(table.getByText("Older")).toBeTruthy();
-
-    // 焦点停留在触发按钮上时，全局按 Escape 也应关闭弹层
-    fireEvent.click(screen.getByRole("button", { name: t.time }));
-    expect(screen.getByRole("dialog", { name: t.date })).toBeTruthy();
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: t.date })).toBeNull();
-  });
-
-  it("热力图与模型列使用统一委托悬停提示，不使用原生 title", () => {
-    const { container } = render(<UsageSettings calls={[call("m1", -1, "ModelX", 42)]} />);
+  it("展示四张总览卡、三个时间范围，并把模式切换和图例放在热力图里", async () => {
+    const { container, usageHeatmap, usageStats } = setup();
+    await screen.findByText("Model 0");
     expect(container.querySelector("[title]")).toBeNull();
-    const modelCell = screen.getByText("ModelX");
-    expect(modelCell.getAttribute("data-tooltip")).toBe("ModelX");
-    const heatmap = within(screen.getByRole("region", { name: t.heatmap }));
-    expect(heatmap.getAllByRole("img")[0]?.getAttribute("data-tooltip")).toBeTruthy();
-  });
 
-  it("空调用记录的 Token 总量为 0，无来源或 total 未知时保持暂无数据", () => {
-    const { unmount } = render(<UsageSettings calls={[]} />);
-    const tokensCard = () => screen.getByText(t.tokens, { selector: "dt" }).nextElementSibling;
-    expect(tokensCard()?.textContent).toBe("0");
-    unmount();
+    const ranges = within(screen.getByRole("tablist", { name: t.rangeLabel }));
+    expect(ranges.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      t.ranges.week,
+      t.ranges.month,
+      t.ranges.all,
+    ]);
+    for (const label of [t.callCount, t.tokenUsage, t.cacheRate, t.cost]) {
+      expect(screen.getByText(label)).toBeTruthy();
+    }
+    const chart = within(screen.getByRole("region", { name: t.heatmap }));
+    expect(chart.getByRole("tablist", { name: t.viewModeLabel })).toBeTruthy();
+    expect(chart.getByRole("list", { name: t.legendLabel })).toBeTruthy();
+    expect(screen.queryByRole("tablist", { name: "统计维度" })).toBeNull();
+    expect(screen.queryByText(/星期活跃节律|左键拖拽微调视角/)).toBeNull();
+    expect(screen.queryByText("按已记录的输入 Token 加权")).toBeNull();
+    expect(screen.queryByText("仅统计已记录的费用")).toBeNull();
 
-    render(<UsageSettings calls={[{ ...call("unknown", -1, "Unknown", 1), total: null }]} />);
-    expect(tokensCard()?.textContent).toBe(t.noData);
-  });
-
-  it("每日和累计总量按真实 Token 计算", () => {
-    render(
-      <UsageSettings calls={[call("light", -1, "First", 5), call("heavy", -2, "Second", 100)]} />,
+    const grid = chart.getByRole("tab", { name: t.viewModes.grid });
+    fireEvent.mouseDown(grid);
+    expect(grid.getAttribute("aria-selected")).toBe("true");
+    fireEvent.mouseDown(ranges.getByRole("tab", { name: t.ranges.week }));
+    await screen.findByText("Model 0");
+    expect(usageHeatmap).toHaveBeenLastCalledWith(
+      expect.objectContaining({ range: "week", page: 0 }),
     );
-    const key = new Date(todayOffset(-1));
-    const date = [
-      key.getFullYear(),
-      String(key.getMonth() + 1).padStart(2, "0"),
-      String(key.getDate()).padStart(2, "0"),
-    ].join("-");
-    const heatmap = within(screen.getByRole("region", { name: t.heatmap }));
-    const cell = () =>
-      heatmap.getAllByRole("img").find((node) => node.getAttribute("aria-label")?.startsWith(date));
-    expect(cell()?.className).toContain("bg-usage-1");
-    fireEvent.mouseDown(screen.getByRole("tab", { name: t.metrics.cumulative }));
-    expect(cell()?.getAttribute("aria-label")).toContain("Token 消耗：105");
-    expect(cell()?.className).toContain("bg-usage-4");
-    fireEvent.mouseDown(screen.getByRole("tab", { name: t.metrics.weekly }));
-    expect(cell()?.getAttribute("aria-label")).toContain("每周：");
+    expect(usageStats).toHaveBeenLastCalledWith(
+      expect.objectContaining({ range: "week", page: 0 }),
+    );
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: t.refresh })));
+    expect(usageStats).toHaveBeenCalledTimes(3);
   });
 
-  it("开启 autoLoad 时自动从平台加载真实会话调用与完成任务统计，并支持手动刷新", async () => {
-    const usageStats = vi.fn(async () => ({
-      calls: [call("real-1", -1, "gemini-4-neon-xhigh", 2400)],
-      completedAt: [todayOffset(-1)],
-    }));
-    setPlatformForTesting({
-      authStatus: async () => ({ loggedIn: false, account: null, loginAvailable: false }),
-      usageStats,
-    } as unknown as Platform);
+  it("每页最多 20 条，翻页时保留速度与缓存率，不再显示调用时间表头", async () => {
+    const { usageStats } = setup();
+    await screen.findByText("Model 0");
+    const table = within(screen.getByRole("table", { name: t.calls }));
+    expect(table.getAllByRole("row")).toHaveLength(21); // 含表头
+    expect(table.queryByRole("columnheader", { name: "调用时间" })).toBeNull();
+    expect(table.queryByRole("button", { name: "调用时间" })).toBeNull();
+    expect(table.getByRole("columnheader", { name: t.speed })).toBeTruthy();
+    expect(table.getByRole("columnheader", { name: t.rowCacheRate })).toBeTruthy();
+    const rowText = (model: string) => table.getByText(model).closest("tr")?.textContent;
+    expect(rowText("Model 0")).toContain("50 tok/s");
+    expect(rowText("Model 0")).toContain("60%");
+    expect(rowText("Model 1")).toContain(t.unavailable);
+    expect(rowText("Model 2")).toContain("0%");
 
-    render(<UsageSettings autoLoad />);
-    const table = within(await screen.findByRole("table", { name: t.calls }));
-    expect(await table.findByText("gemini-4-neon-xhigh")).toBeTruthy();
-    expect(screen.getAllByText("2,400").length).toBeGreaterThan(0);
-    expect(usageStats).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByRole("button", { name: t.refresh }));
-    await waitFor(() => expect(usageStats).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByRole("button", { name: t.nextPage }));
+    await table.findByText("Model 20");
+    expect(table.queryByText("Model 0")).toBeNull();
+    expect(table.getAllByRole("row")).toHaveLength(21);
+    expect(usageStats).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1 }));
+    fireEvent.click(screen.getByRole("button", { name: t.nextPage }));
+    await table.findByText("Model 40");
+    expect(table.getAllByRole("row")).toHaveLength(3);
+    expect((screen.getByRole("button", { name: t.nextPage }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    fireEvent.click(screen.getByRole("button", { name: t.previousPage }));
+    await table.findByText("Model 20");
   });
 
-  describe("跨过当地午夜", () => {
-    afterEach(() => vi.useRealTimers());
+  it("热力图选日仍可过滤记录，清除筛选回到第一页", async () => {
+    const { usageStats } = setup();
+    await screen.findByText("Model 0");
+    fireEvent.click(screen.getByRole("button", { name: t.nextPage }));
+    await screen.findByText("Model 20");
 
-    it("日期变化后新的调用计入时间窗口", () => {
-      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-      vi.setSystemTime(new Date(2026, 10, 20, 23, 59, 30));
-      const late: ModelCall = {
-        ...call("next-day", 0, "NextDay", 42),
-        timestamp: new Date(2026, 10, 21, 0, 0, 10).getTime(),
-      };
-      const { rerender } = render(<UsageSettings calls={[]} />);
-      act(() => {
-        vi.advanceTimersByTime(60_000);
-      });
-      rerender(<UsageSettings calls={[late]} />);
-      const table = within(screen.getByRole("table", { name: t.calls }));
-      expect(table.getByText("NextDay")).toBeTruthy();
-    });
+    await act(async () => useUsageStore.getState().setSelectedDate("2026-11-24"));
+    expect(screen.getByText(t.noMatchingCalls)).toBeTruthy();
+    expect(usageStats).toHaveBeenLastCalledWith(
+      expect.objectContaining({ date: "2026-11-24", page: 0 }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: t.clearDate }));
+    expect(await screen.findByText("Model 0")).toBeTruthy();
   });
 });

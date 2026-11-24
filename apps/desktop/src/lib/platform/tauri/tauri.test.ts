@@ -183,4 +183,14 @@ describe("Tauri 平台实现", () => {
     await p.speechStop(7);
     expect(invoke).toHaveBeenLastCalledWith("speech_stop", { session: 7 });
   });
+
+  it("按本地时间范围读取用量热力图和调用明细", async () => {
+    const p = createTauriPlatform();
+    const heatmap = { range: "all", page: 1, tzOffsetMinutes: 540 } as const;
+    await p.usageHeatmap(heatmap);
+    expect(invoke).toHaveBeenLastCalledWith("usage_heatmap", { query: heatmap });
+    const calls = { range: "week", page: 2, date: "2026-11-24", tzOffsetMinutes: 540 } as const;
+    await p.usageStats(calls);
+    expect(invoke).toHaveBeenLastCalledWith("usage_stats", { query: calls });
+  });
 });

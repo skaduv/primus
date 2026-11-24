@@ -3,7 +3,25 @@ import type {
   MarketKind,
   MarketPluginConnector,
   RpcCommand,
+  UsageCallsPage,
+  UsageCallsQuery,
+  UsageHeatmapData,
+  UsageHeatmapQuery,
   WebSettings,
+} from "@primus/protocol";
+
+export type {
+  UsageBreakdownItem,
+  UsageCall,
+  UsageCallsPage,
+  UsageCallsQuery,
+  UsageCost,
+  UsageHeatLevel,
+  UsageHeatmapCell,
+  UsageHeatmapData,
+  UsageHeatmapQuery,
+  UsageOverview,
+  UsageRange,
 } from "@primus/protocol";
 
 // 平台接口（附录 B 薄壳命令）。前端只依赖这里的类型，不直接依赖 Tauri。
@@ -115,32 +133,6 @@ export interface SessionHandle {
   sessionKey: string;
   /** 新会话的会话 ID（与 SessionSummary.id 对应）；恢复已有会话时为 null */
   sessionId?: string | null;
-}
-
-/** 用量统计中的单条成本信息（`usage_stats`） */
-export interface UsageCost {
-  amount: number;
-  currency: string;
-  estimated: boolean;
-}
-
-/** 用量统计中的单次模型调用记录（`usage_stats`） */
-export interface UsageCall {
-  id: string;
-  timestamp: number;
-  model: string;
-  input: number | null;
-  output: number | null;
-  total: number | null;
-  cost: UsageCost | null;
-  status: "success" | "failed" | "cancelled";
-  session?: Pick<SessionSummary, "path" | "id" | "workspace">;
-}
-
-/** 近 12 个月本地会话的用量统计汇总（`usage_stats`） */
-export interface UsageStats {
-  calls: UsageCall[];
-  completedAt: number[];
 }
 
 export type BatchListener = (batch: CoreBatch) => void;
@@ -375,8 +367,10 @@ export interface Platform {
 
   settingsGet(): Promise<Record<string, unknown>>;
   settingsSet(patch: Record<string, unknown>): Promise<void>;
-  /** 汇总近 12 个月的本地会话模型调用与完成任务统计 */
-  usageStats(): Promise<UsageStats>;
+  /** 按本地日期范围读取模型调用明细，每页最多 20 条。 */
+  usageStats(query: UsageCallsQuery): Promise<UsageCallsPage>;
+  /** 在 SQLite 按范围聚合用量总览和每日模型调用。 */
+  usageHeatmap(query: UsageHeatmapQuery): Promise<UsageHeatmapData>;
 
   /** 账号状态；账号服务接入前恒为未登录 */
   authStatus(): Promise<AuthStatus>;
@@ -779,6 +773,7 @@ export const COMMANDS = {
   settingsGet: "settings_get",
   settingsSet: "settings_set",
   usageStats: "usage_stats",
+  usageHeatmap: "usage_heatmap",
   authStatus: "auth_status",
   authLogin: "auth_login",
   authLogout: "auth_logout",

@@ -7,7 +7,7 @@
 //! - 逐行按 `\n` 切分并去掉 `\r`（与第 5.4 节分帧规则一致），解析不了的行跳过。
 //! - 索引是会话文件的派生数据：`schema_version` 不符或数据库损坏时重建；归档标记存在独立的 `archived` 表，
 //!   因版本变化重建时保留。
-//! - 薄壳不理解会话内容，只取列表与搜索需要的字段。
+//! - 薄壳只索引列表、搜索和用量统计所需字段。
 
 use std::collections::HashSet;
 use std::fmt;
@@ -27,7 +27,7 @@ pub(crate) const SEARCH_LIMIT: usize = 50;
 /// 已归档会话列表上限。
 pub(crate) const ARCHIVED_LIST_LIMIT: usize = 200;
 /// 索引结构版本；改表结构时加一，旧库整体重建（`archived` 表保留）。
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 5;
 /// 列表标题（首条用户消息）最多保留的字符数。
 const TITLE_CHARS: usize = 200;
 /// trigram 分词器能匹配的最短查询（字符数）；更短的查询改为对标题做子串匹配。
@@ -166,6 +166,15 @@ impl SessionIndex {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// 在持锁的 SQLite 连接上执行只读查询（供用量总览和明细使用）。
+    pub(crate) fn with_connection<F, T>(&self, f: F) -> Result<T, IndexError>
+    where
+        F: FnOnce(&Connection) -> rusqlite::Result<T>,
+    {
+        let conn = self.conn();
+        Ok(f(&conn)?)
+    }
+
     /// 全量扫描会话目录（递归，与监听范围一致）：更新有变化的文件，删除磁盘上已不存在的条目。返回索引是否有变化。
     /// 目录读不了时整次扫描失败、索引保持原状（不把没读到的会话当作已删除）。中途失败时错误里带上已写入的变化。
     pub(crate) fn sync_all(&self) -> Result<bool, SyncError> {
@@ -254,10 +263,12 @@ impl SessionIndex {
         file.seek(SeekFrom::Start(offset as u64))?;
         let mut reader = BufReader::new(file);
         let mut texts = Vec::new();
+        let mut usage_events = Vec::new();
         let mut parsed = offset;
         let mut line = Vec::new();
         loop {
             line.clear();
+            let line_offset = parsed;
             let n = reader.read_until(b'\n', &mut line)?;
             if n == 0 || line.last() != Some(&b'\n') {
                 // 末尾半行（Core 正在写）留到下次
@@ -278,7 +289,7 @@ impl SessionIndex {
                     // 第一条完整记录不是会话头：不是会话文件，不入索引
                     None => return self.remove(key).map(removed),
                 },
-                Some(m) => m.apply(&entry, &mut texts),
+                Some(m) => m.apply(&entry, &mut texts, &mut usage_events, line_offset),
             }
         }
         let Some(meta_acc) = meta_acc else {
@@ -291,6 +302,7 @@ impl SessionIndex {
         let tx = conn.transaction()?;
         if full {
             tx.execute("DELETE FROM session_text WHERE path = ?1", [key])?;
+            tx.execute("DELETE FROM usage_events WHERE path = ?1", [key])?;
         }
         upsert(
             &tx,
@@ -309,16 +321,46 @@ impl SessionIndex {
                 params![key, texts.join("\n")],
             )?;
         }
+        if !usage_events.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO usage_events (
+                   path, entry_id, timestamp, model, turns, input_tokens, output_tokens,
+                   total_tokens, tool_calls, is_task_complete, cost_amount, cost_currency,
+                   cost_estimated, status, cache_read_tokens, duration_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            )?;
+            for ev in &usage_events {
+                stmt.execute(params![
+                    key,
+                    ev.entry_id,
+                    ev.timestamp,
+                    ev.model,
+                    ev.turns,
+                    ev.input_tokens,
+                    ev.output_tokens,
+                    ev.total_tokens,
+                    ev.tool_calls,
+                    i64::from(ev.is_task_complete),
+                    ev.cost_amount,
+                    ev.cost_currency,
+                    i64::from(ev.cost_estimated),
+                    ev.status,
+                    ev.cache_read_tokens,
+                    ev.duration_ms,
+                ])?;
+            }
+        }
         tx.commit()?;
         Ok(Change::Updated)
     }
 
-    /// 删除一条会话的索引（含全文与归档标记）。返回是否删掉了条目。
+    /// 删除一条会话的索引（含全文、用量派生记录与归档标记）。返回是否删掉了条目。
     pub(crate) fn remove(&self, path: &str) -> Result<bool, IndexError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let n = tx.execute("DELETE FROM sessions WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM session_text WHERE path = ?1", [path])?;
+        tx.execute("DELETE FROM usage_events WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM archived WHERE path = ?1", [path])?;
         tx.commit()?;
         Ok(n > 0)
@@ -564,8 +606,14 @@ impl SessionMeta {
         })
     }
 
-    /// 合并一条记录：`session_info` 更新会话名（空名为清除），`message` 计数、更新活动时间、收集正文。
-    fn apply(&mut self, entry: &Value, texts: &mut Vec<String>) {
+    /// 合并一条记录：`session_info` 更新会话名（空名为清除），`message` 计数、更新活动时间、收集正文与用量事件，`usage` 收集独立用量事件。
+    fn apply(
+        &mut self,
+        entry: &Value,
+        texts: &mut Vec<String>,
+        usage_events: &mut Vec<UsageEventRow>,
+        line_offset: i64,
+    ) {
         match entry.get("type").and_then(Value::as_str) {
             Some("session_info") => {
                 self.name = entry
@@ -584,9 +632,6 @@ impl SessionMeta {
                 if !matches!(role, Some("user" | "assistant")) {
                     return;
                 }
-                let Some(content) = message.get("content") else {
-                    return;
-                };
                 let activity = message
                     .get("timestamp")
                     .and_then(Value::as_i64)
@@ -596,6 +641,55 @@ impl SessionMeta {
                             .and_then(Value::as_str)
                             .and_then(parse_iso_millis)
                     });
+                if role == Some("assistant")
+                    && let Some(ts) = activity
+                    && ts > 0
+                {
+                    let stop_reason = message
+                        .get("stopReason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let status = match stop_reason {
+                        "error" => "failed",
+                        "aborted" | "cancelled" => "cancelled",
+                        _ => "success",
+                    };
+                    let model = message
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("unknown")
+                        .to_owned();
+                    let usage = crate::usage_stats::parse_usage(message.get("usage"));
+                    let entry_id = entry
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("off:{line_offset}"));
+                    usage_events.push(UsageEventRow {
+                        entry_id,
+                        timestamp: ts,
+                        model,
+                        turns: 1,
+                        input_tokens: usage.input,
+                        output_tokens: usage.output,
+                        total_tokens: usage.total,
+                        tool_calls: count_tool_calls(message.get("content")),
+                        is_task_complete: stop_reason == "stop",
+                        cost_amount: usage.cost.as_ref().map(|c| c.amount),
+                        cost_estimated: usage.cost.as_ref().is_none_or(|c| c.estimated),
+                        cost_currency: usage.cost.map(|c| c.currency),
+                        status,
+                        cache_read_tokens: usage.cache_read,
+                        duration_ms: message
+                            .get("durationMs")
+                            .and_then(Value::as_i64)
+                            .filter(|&ms| ms > 0),
+                    });
+                }
+                let Some(content) = message.get("content") else {
+                    return;
+                };
                 if let Some(t) = activity {
                     self.updated_at = self.updated_at.max(t);
                 }
@@ -608,8 +702,75 @@ impl SessionMeta {
                 }
                 texts.push(text);
             }
+            Some("usage") => {
+                let Some(ts) = entry
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .and_then(parse_iso_millis)
+                    .filter(|&t| t > 0)
+                else {
+                    return;
+                };
+                let model = entry
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let usage = crate::usage_stats::parse_usage(entry.get("usage"));
+                let entry_id = entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(|s| format!("usage:{s}"))
+                    .unwrap_or_else(|| format!("usage:off:{line_offset}"));
+                usage_events.push(UsageEventRow {
+                    entry_id,
+                    timestamp: ts,
+                    model,
+                    turns: 0,
+                    input_tokens: usage.input,
+                    output_tokens: usage.output,
+                    total_tokens: usage.total,
+                    tool_calls: 0,
+                    is_task_complete: false,
+                    cost_amount: usage.cost.as_ref().map(|c| c.amount),
+                    cost_estimated: usage.cost.as_ref().is_none_or(|c| c.estimated),
+                    cost_currency: usage.cost.map(|c| c.currency),
+                    status: "success",
+                    cache_read_tokens: usage.cache_read,
+                    duration_ms: None,
+                });
+            }
             _ => {}
         }
+    }
+}
+
+struct UsageEventRow {
+    entry_id: String,
+    timestamp: i64,
+    model: String,
+    turns: i64,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    total_tokens: Option<i64>,
+    tool_calls: i64,
+    is_task_complete: bool,
+    cost_amount: Option<f64>,
+    cost_currency: Option<String>,
+    cost_estimated: bool,
+    status: &'static str,
+    cache_read_tokens: Option<i64>,
+    duration_ms: Option<i64>,
+}
+
+fn count_tool_calls(content: Option<&Value>) -> i64 {
+    match content {
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("toolCall"))
+            .count() as i64,
+        _ => 0,
     }
 }
 
@@ -709,6 +870,7 @@ fn init_schema(conn: &Connection) -> Result<(), IndexError> {
             "BEGIN;
              DROP TABLE IF EXISTS sessions;
              DROP TABLE IF EXISTS session_text;
+             DROP TABLE IF EXISTS usage_events;
              CREATE TABLE sessions (
                path TEXT PRIMARY KEY,
                id TEXT NOT NULL,
@@ -728,6 +890,26 @@ fn init_schema(conn: &Connection) -> Result<(), IndexError> {
              CREATE INDEX sessions_recent ON sessions (updated_at DESC, path DESC);
              CREATE INDEX sessions_workspace ON sessions (workspace_key, updated_at DESC, path DESC);
              CREATE VIRTUAL TABLE session_text USING fts5 (path UNINDEXED, body, tokenize = 'trigram');
+             CREATE TABLE usage_events (
+               path TEXT NOT NULL,
+               entry_id TEXT NOT NULL,
+               timestamp INTEGER NOT NULL,
+               model TEXT NOT NULL,
+               turns INTEGER NOT NULL,
+               input_tokens INTEGER,
+               output_tokens INTEGER,
+               total_tokens INTEGER,
+               tool_calls INTEGER NOT NULL,
+               is_task_complete INTEGER NOT NULL,
+               cost_amount REAL,
+               cost_currency TEXT,
+               cost_estimated INTEGER NOT NULL,
+               status TEXT NOT NULL,
+               cache_read_tokens INTEGER,
+               duration_ms INTEGER,
+               PRIMARY KEY (path, entry_id)
+             );
+             CREATE INDEX usage_events_ts ON usage_events (timestamp DESC, path DESC, entry_id DESC);
              INSERT INTO meta (key, value) VALUES ('schema_version', '{SCHEMA_VERSION}')
                ON CONFLICT (key) DO UPDATE SET value = excluded.value;
              COMMIT;"

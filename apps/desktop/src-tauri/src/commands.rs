@@ -22,7 +22,7 @@ use crate::supervisor::Supervisor;
 use crate::updater::{
     InstallTrigger, LaunchOutcome, UpdateChannel, UpdateError, UpdateStatus, Updater,
 };
-use crate::usage_stats::UsageStats;
+use crate::usage_stats::{UsageCallsPage, UsageCallsQuery, UsageHeatmapData, UsageHeatmapQuery};
 use crate::workspaces::{TrustDetails, WorkspaceInfo, Workspaces};
 
 /// `app_info` 的返回值（附录 B）。
@@ -69,10 +69,22 @@ pub(crate) fn settings_set(
     settings.patch(patch)
 }
 
-/// 汇总近 12 个月的本地会话模型调用与完成任务统计（附录 B `usage_stats`）。
+/// 按本地时间范围分页读取模型调用记录（附录 B `usage_stats`）。
 #[tauri::command(async)]
-pub(crate) fn usage_stats(paths: State<'_, DataPaths>) -> UsageStats {
-    crate::usage_stats::collect(&paths.sessions_dir())
+pub(crate) fn usage_stats(
+    index: State<'_, Arc<SessionIndex>>,
+    query: UsageCallsQuery,
+) -> Result<UsageCallsPage, String> {
+    crate::usage_stats::query_calls(&index, &query)
+}
+
+/// 在 SQLite 侧聚合用量总览与每日模型调用热力图（附录 B `usage_heatmap`）。
+#[tauri::command(async)]
+pub(crate) fn usage_heatmap(
+    index: State<'_, Arc<SessionIndex>>,
+    query: UsageHeatmapQuery,
+) -> Result<UsageHeatmapData, String> {
+    crate::usage_stats::query_heatmap(&index, &query)
 }
 
 /// 外部链接只允许 http/https，长度有限且不含空白与控制字符（防止被当成命令行参数或本地路径执行）。

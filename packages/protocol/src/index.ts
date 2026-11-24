@@ -17,6 +17,7 @@ export * from "./model.ts";
 export * from "./primus-data.ts";
 export * from "./responses.ts";
 export * from "./session.ts";
+export * from "./usage.ts";
 
 import type { RpcCommand } from "./commands.ts";
 import type { ExtensionErrorEvent, SessionEvent } from "./events.ts";

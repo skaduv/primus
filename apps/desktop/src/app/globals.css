@@ -45,11 +45,12 @@
   --color-chart-4: #ff9f0a;
   --color-chart-5: #30d158;
   --color-chart-6: #32ade6;
-  --color-usage-0: #e8eef8;
-  --color-usage-1: #c8ddf8;
-  --color-usage-2: #8ebbf1;
-  --color-usage-3: #4389da;
-  --color-usage-4: #174f9f;
+  --color-usage-0: #f2f0ed;
+  --color-usage-1: #ffe4d6;
+  --color-usage-2: #ffc2a3;
+  --color-usage-3: #ff9666;
+  --color-usage-4: #ff6b35;
+  --color-usage-5: #f04416;
   /* 输入框附件图块、唇条与进度环轨道 */
   --color-tile: rgb(0 0 0 / 0.045);
   --color-tile-ring: rgb(0 0 0 / 0.06);
@@ -209,11 +210,12 @@
   --color-chart-4: #ff9f0a;
   --color-chart-5: #30d158;
   --color-chart-6: #64d2ff;
-  --color-usage-0: #23252a;
-  --color-usage-1: #1a3354;
-  --color-usage-2: #214e87;
-  --color-usage-3: #2f74cc;
-  --color-usage-4: #5ca4ff;
+  --color-usage-0: #262422;
+  --color-usage-1: #4a2619;
+  --color-usage-2: #7b341c;
+  --color-usage-3: #b5471d;
+  --color-usage-4: #e55b24;
+  --color-usage-5: #ff6b35;
   --color-file-blue-grey-100: #cfd8dc;
   --color-file-light-blue-900: #1e88e5;
   --color-file-vue-navy: #8fa6bf;
@@ -2134,4 +2136,20 @@ html.window-effects.solid-window body {
   .settings-popover-in {
     animation: none;
   }
+}
+
+/* 用量热力图暗色悬浮明细卡片：深炭黑表面、细腻亮边与高对比阴影 */
+.usage-tooltip {
+  background: #141414;
+  color: #f5f5f4;
+  border-radius: 10px;
+  border: 1px solid rgb(255 255 255 / 0.11);
+  box-shadow:
+    0 12px 32px -8px rgb(0 0 0 / 0.45),
+    0 2px 8px -2px rgb(0 0 0 / 0.3);
+}
+
+.usage-peak-badge {
+  background: #f04416;
+  color: #ffffff;
 }
