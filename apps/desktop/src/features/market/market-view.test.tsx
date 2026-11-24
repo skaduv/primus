@@ -6,6 +6,7 @@ import { createMockPlatform } from "@/lib/platform/mock";
 import { createMockMarket, MOCK_MARKET_INDEX, MOCK_NODE_EXE } from "@/lib/platform/mock/market";
 import { strings } from "@/lib/strings";
 import { CapabilitySettings, tabFromSearch } from "../settings/capability-settings";
+import { MARKET_TEST_INDEX, MARKET_TEST_READMES } from "./market-test-fixtures";
 import { MarketView } from "./market-view";
 
 const t = strings.settings.market;
@@ -26,7 +27,11 @@ const card = async (name: string) => {
 };
 
 describe("设置·能力中心·Skills 市场（ADR 0024）", () => {
-  const setup = (patch?: Partial<Platform>) => setupMarket("skill", patch);
+  const setup = (patch?: Partial<Platform>, offline = false) =>
+    setupMarket("skill", {
+      ...createMockMarket({ index: MARKET_TEST_INDEX, readmes: MARKET_TEST_READMES, offline }),
+      ...patch,
+    });
 
   afterEach(() => {
     setPlatformForTesting(undefined);
@@ -93,7 +98,7 @@ describe("设置·能力中心·Skills 市场（ADR 0024）", () => {
   });
 
   it("断网：没有缓存时报错可重试，重试后显示缓存与提示", async () => {
-    setup(createMockMarket({ offline: true }));
+    setup(undefined, true);
     expect(await screen.findByRole("alert")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: t.retry }));
     expect(await screen.findByText(/无法连接市场，正在显示 .* 的缓存/)).toBeTruthy();
@@ -458,7 +463,7 @@ describe("设置·能力中心页签", () => {
     window.history.replaceState(null, "", "/");
   });
 
-  it("只显示三个分类市场，默认 Skills，不出现旧技能区块", async () => {
+  it("默认 Skills 市场下架后显示空状态，MCP 市场不受影响", async () => {
     setPlatformForTesting(createMockPlatform());
     render(<CapabilitySettings />);
     expect(screen.getAllByRole("tab").map((x) => x.textContent)).toEqual([
@@ -467,7 +472,8 @@ describe("设置·能力中心页签", () => {
       tabs.plugins,
     ]);
     expect(screen.getByRole("tab", { name: tabs.skills, selected: true })).toBeTruthy();
-    await card("周报撰写");
+    expect(await screen.findByText(t.emptyMarkets.skill)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /的详情/ })).toBeNull();
     expect(screen.queryByText(strings.settings.capabilities.skills.installTitle)).toBeNull();
     expect(screen.queryByText(strings.settings.capabilities.skills.installedTitle)).toBeNull();
     expect(screen.queryByText(/工作区|信任/)).toBeNull();
@@ -475,7 +481,9 @@ describe("设置·能力中心页签", () => {
 
     fireEvent.mouseDown(screen.getByRole("tab", { name: tabs.mcp }));
     await card("日期时间");
-    expect(screen.queryByRole("button", { name: "查看 周报撰写 的详情" })).toBeNull();
+    expect(
+      within(screen.getByRole("tabpanel", { name: tabs.mcp })).queryByText(t.emptyMarkets.skill),
+    ).toBeNull();
     expect(screen.getByPlaceholderText(t.searchPlaceholders.mcp)).toBeTruthy();
 
     fireEvent.mouseDown(screen.getByRole("tab", { name: tabs.plugins }));
@@ -545,7 +553,7 @@ describe("设置·能力中心页签", () => {
     expect((await card("示例插件")).getByText(t.status.unsupported)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "查看 日期时间 的详情" })).toBeNull();
     fireEvent.mouseDown(screen.getByRole("tab", { name: tabs.skills }));
-    await card("周报撰写");
+    expect(await screen.findByText(t.emptyMarkets.skill)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "查看 示例插件 的详情" })).toBeNull();
   });
 });

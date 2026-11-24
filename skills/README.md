@@ -3,6 +3,8 @@
 这里是乾元官方能力市场的**技能**条目（ADR 0024）。每个子目录是一个条目：目录名即条目名（安装 ID），
 内容与 Core 的技能目录格式完全相同，安装后原样放在 `<用户根>\skills\<名>\`，Core 在新会话中加载。
 
+当前没有上架技能。
+
 ```
 skills/
 └─ <名>/
@@ -32,7 +34,7 @@ skills/
 | `description` | 否 | 一句话简介，写法同 `title` |
 | `version` | 是 | SemVer 版本号，如 `1.0.0`；预发布版本（`1.1.0-beta.1`）不会被推荐安装 |
 | `category` | 否 | 分类键，只能用 `scripts/build-market.mjs` 中 `MARKET_META.categories` 已声明的：`office` 办公、`writing` 写作、`dev` 开发、`data` 数据、`learning` 学习、`life` 生活 |
-| `labels` | 否 | 标签键数组，只能用 `MARKET_META.labels` 已声明的：`featured`（精选，市场首屏显示） |
+| `labels` | 否 | 标签键数组，只能用 `MARKET_META.labels` 已声明的标签，如 `featured`（精选） |
 | `engines` | 否 | `{ primus: "<兼容范围>" }`，如 `">=0.1.6"`、`">=1.0.0 <2.0.0"`；支持 `>=` `>` `<=` `<` `=`、空格为“且”、`||` 为“或”；缺省为兼容所有版本 |
 | `changelog` | 否 | 这个版本的更新说明，写法同 `title` |
 | `icon` | 否 | 条目目录下的 `.svg` 或 `.png` 文件名，≤ 256 KiB；SVG 不能含脚本或事件属性 |

@@ -176,6 +176,23 @@ describe("build-market：生成索引与安装包（ADR 0024 第 6 节）", () =
     expect(JSON.parse(readFileSync(join(out, "index.json"), "utf8")).commit).toBe("abcdef0");
   });
 
+  it("下架最后一个技能后，旧索引与保留清单不会带回技能及其附件", () => {
+    const before = buildMarket({
+      root: repo({ ...skill("alpha"), ...mcp("clock") }),
+      generatedAt: 100,
+    });
+    expect(before.index.entries.some((entry) => entry.kind === "skill")).toBe(true);
+    const after = buildMarket({
+      root: repo({ "skills/README.md": "规范", ...mcp("clock") }),
+      generatedAt: 200,
+      previous: before.index,
+    });
+    expect(after.index.entries.map((entry) => entry.name)).toEqual(["clock"]);
+    expect(after.keep).toEqual(
+      before.keep.filter((name) => name !== "skill-alpha-1.0.0.zip" && name !== "readme-alpha.md"),
+    );
+  });
+
   it("版本：同版本内容不变沿用发布时间；内容变了或版本降低失败；升版本保留旧版本", () => {
     const root = repo(skill("alpha"));
     const first = buildMarket({ root, generatedAt: 100 });

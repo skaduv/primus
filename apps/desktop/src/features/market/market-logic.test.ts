@@ -1,7 +1,6 @@
 import { type MarketIndex, parseMarketIndex } from "@primus/protocol";
 import { describe, expect, it } from "vitest";
 import type { MarketInstalled } from "@/lib/platform";
-import { MOCK_MARKET_INDEX } from "@/lib/platform/mock/market";
 import {
   entryState,
   filterEntries,
@@ -10,9 +9,10 @@ import {
   tokenize,
   usedCategories,
 } from "./market-logic";
+import { MARKET_TEST_INDEX } from "./market-test-fixtures";
 
 function index(): MarketIndex {
-  const r = parseMarketIndex(structuredClone(MOCK_MARKET_INDEX), { strict: true });
+  const r = parseMarketIndex(MARKET_TEST_INDEX, { strict: true });
   if (!r.ok) throw new Error(r.errors.join("\n"));
   return r.index;
 }
