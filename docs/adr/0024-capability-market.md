@@ -35,10 +35,10 @@
 
 ## 4. 目录约定
 
-### 4.1 源码仓根目录（官方源清单）
+### 4.1 发布仓根目录（官方源清单）
 
 ```
-primus/                      （skaduv/primus，私有）
+primus-releases/             （skaduv/primus-releases）
 ├─ skills/
 │  └─ <名>/                  一个技能：SKILL.md 及其引用的文件（与 Core 技能目录格式完全相同）
 │     └─ market.yaml         市场元数据：标题、简介、分类、标签、图标、版本、兼容范围
@@ -46,17 +46,16 @@ primus/                      （skaduv/primus，私有）
 │  └─ <名>/
 │     ├─ market.yaml         元数据 + 服务器模板（传输方式、入口、需要用户填写的环境变量 / 请求头）
 │     └─ server/             stdio 服务器源码或锁定的依赖清单（package.json + lock / requirements.txt）；远程服务器没有此目录
-├─ plugins/
-│  └─ <名>/
-│     ├─ market.yaml         元数据；可声明 `mcp`（原“连接器”：一个托管 MCP + 认证方式）
-│     ├─ extensions/  skills/  prompts/  themes/   Core 包的约定目录（都可选）
-│     └─ mcp/                可选：插件自带的 MCP 服务器，结构同上
-└─ scripts/build-market.mjs  生成索引与安装包（第 6 节）
+└─ plugins/
+   └─ <名>/
+      ├─ market.yaml         元数据；可声明 `mcp`（原“连接器”：一个托管 MCP + 认证方式）
+      ├─ extensions/  skills/  prompts/  themes/   Core 包的约定目录（都可选）
+      └─ mcp/                可选：插件自带的 MCP 服务器，结构同上
 ```
 
-- 三个目录在仓库根，与 `apps/`、`packages/` 并列，不进 pnpm 工作区；`check:naming`、`pnpm lint` 覆盖这些目录。
+- 三个目录在发布仓根目录，构成官方资源的唯一上游；应用源码仓只保留生成器与测试。
 - 目录名 `<名>` 即条目名，字母、数字、`-`、`_`（与 Core 的 MCP 服务器名规则一致），三类之间也不重名（安装 ID 唯一）。
-- 上架 = 往对应目录加一个文件夹并提交到 `dev`，按 AGENTS.md 第 9 节走 PR；下架 = 删掉文件夹。仓库就是官方源的唯一事实来源。
+- 上架 = 在发布仓对应目录加一个文件夹，通过 `dev → main` 的 PR；下架 = 删掉文件夹。
 
 ### 4.2 用户根目录（全局已安装）
 
@@ -145,9 +144,10 @@ primus/                      （skaduv/primus，私有）
 - `mcp.env` / `mcp.headers` 里需要用户填写的值只声明名字、标签与获取指引，不带值。
 - 未知字段忽略、已知字段严格校验；校验库放 `packages/protocol`，生成器与前端共用。
 
-## 6. 构建与发布：`skaduv/primus` → `skaduv/primus-releases`
+## 6. 构建与发布：`skaduv/primus-releases`
 
-- 新工作流 `.github/workflows/market.yml`：`main` 上 `skills/**`、`mcp/**`、`plugins/**` 有变化时运行（也可手动触发）。
+- 发布仓 `.github/workflows/market.yml`：`main` 上 `skills/**`、`mcp/**`、`plugins/**` 有变化时运行（也可手动触发）。
+  资源按触发提交检出；构建工具从 `skaduv/primus` 以完整提交 SHA 锁定，通过 `--root` 读取发布仓的资源。缺少任何一个资源目录时不发布。
   1. 校验：`market.yaml` 格式、名字唯一、版本只增不减；技能按 Core 规则解析 frontmatter（复用 `skill-frontmatter.ts` 的规则，Core 不加载的拒绝）；
      插件检查约定目录；密钥扫描（仓库里不得出现真实 Key）；单包 ≤ 256 MiB。
   2. 打包：技能、插件按目录打 zip；stdio MCP 在 Windows x64 / ARM64 运行器上用**与发布版相同的**内置 Node / Python 预装依赖
@@ -156,10 +156,11 @@ primus/                      （skaduv/primus，私有）
   3. 冒烟：用 Core 命令行 `mcp list --json` 实测每个 MCP 能启动并列出工具；插件扩展能被 Core 加载。
   4. 生成 `index.json`（含每个包的 SHA-256）、平铺的图标附件 `icon-<名>.<svg|png>` 与 README 附件 `readme-<名>.md`。
      安装包是确定性 zip（stored、固定时间戳、按路径排序），同样的内容永远得到同样的 SHA-256，与 zlib 版本无关。
-  5. 发布：与安装包同样用 `PRIMUS_RELEASES_TOKEN`，上传到 `skaduv/primus-releases` 的固定 Release **`market`**（prerelease、不设 Latest），
+  5. 发布：只有发布作业给本仓 `GITHUB_TOKEN` `contents: write`，上传到固定 Release **`market`**（prerelease、不设 Latest），
      同名附件覆盖、不在清单中的旧附件删除。客户端索引地址固定为
      `https://github.com/skaduv/primus-releases/releases/download/market/index.json`（写在 `builtin.rs`，与 `FEED_BASE` 同处管理）。
 - 已发布的版本号不复用：同名同版本的包内容变了（MCP 要求源码摘要 `sourceSha256`、架构集合与启动契约均未变，仅展示文案可微调），构建失败（避免已安装用户的 SHA-256 或架构清单对不上）。旧版本的包保留，供“安装旧版本”与回退。
+- MCP 清单为空时不启动 Windows 冒烟作业；只要有 MCP 条目，相关架构冒烟必须通过才能发布。
 - 国内访问 GitHub 慢或不通时没有镜像兜底，这是已知风险（第 11 节）。
 
 ## 7. 安装、校验与密钥
@@ -208,13 +209,13 @@ primus/                      （skaduv/primus，私有）
 
 ## 9. 界面
 
-- 设置·能力中心页签：**市场** | 技能 | MCP | 插件（原“连接器”页签取消，内容并入插件）。地址 `/settings/?group=capabilities&tab=market`，不新增路由。
-  能力中心里没有工作区选择、项目级安装与信任开关（第 2 节第 6 条）：原来各页签下方的“工作区 / 信任此工作区 / 工作区声明的能力”区域已移除。
-  左栏“能力中心”默认打开市场；输入框“+”菜单加“从市场添加能力…”。
-- 市场页：搜索框；类别筛选（全部 / 技能 / MCP / 插件）；分类按钮；排序（推荐 = 索引顺序、最新上架、最近更新）；首屏“精选”。
+- 设置·能力中心页签：**Skills** | MCP | 插件，各自展示对应类型的市场条目，默认打开 Skills。地址 `/settings/?group=capabilities&tab=<页签>`，不新增路由；旧 `tab=market` 打开 Skills，旧 `tab=connectors` 打开插件。
+  能力中心里没有工作区选择、项目级安装与信任开关（第 2 节第 6 条）。输入框“+”菜单计划加入“从市场添加能力…”。
+- 每个市场提供搜索、条目所用的分类与排序（推荐 = 索引顺序、最新上架、最近更新）；不设独立市场汇总页和重复的“精选 / 全部能力”区块。
+- 首批四项技能与两个 MCP 示例已从官方源移除；新版索引仅上架 `docx`、`pdf`、`pptx`、`skill-creator`、`xlsx` 五项技能，各配对应图标。MCP 和插件市场暂空；已安装副本不受下架影响。
 - 卡片：图标、标题、类别、一句简介、状态按钮（安装 / 已安装 / 有更新 / 不兼容 / 已损坏）；点“安装”直接安装（全局生效），不弹确认框；
   详情抽屉显示 README（markdown-it，禁用 HTML）、需要填写的环境变量、版本列表、更新日志。
-- 技能 / MCP / 插件页签：市场装的行标“来自市场 · v1.2.0”，带更新 / 卸载；插件中带 MCP 的行显示连接状态与“连接 / 断开”。
+- Skills 不再显示手动安装和本机已安装技能列表，不改已有技能或安装方式对应的薄壳命令。MCP 的本机配置在 MCP 页签内单独打开；市场装的服务器标“来自市场 · v1.2.0”，可更新 / 卸载。插件页展示插件条目，安装与连接功能留待 M3。
 - 文案进 `strings.ts`；图标只用 `<Icon>`（新增 `store`、`plug` 的 Reicon 映射）；字号只用令牌；长列表虚拟滚动、不套玻璃。
 
 ## 10. 分期
@@ -227,8 +228,8 @@ primus/                      （skaduv/primus，私有）
 
 ## 11. 风险与取舍
 
-- **不做签名**：索引与安装包的可信度完全依赖 GitHub 账号与 `PRIMUS_RELEASES_TOKEN` 的安全；令牌泄露即可替换索引和包（SHA-256 写在同一个索引里，挡不住）。
-  缓解：令牌只授权公开仓 Contents 写，开启仓库的标签 / Release 保护；日后需要时再加 minisign，格式里已留出位置。
+- **不做签名**：索引与安装包的可信度依赖发布仓的账号、分支、工作流和 Release 写权限（SHA-256 写在同一个索引里，不能替代签名）。
+  缓解：只有发布作业获临时 Release 写权限，构建工具锁定提交；日后需要时可加 minisign。
 - **明文密钥**：同一 Windows 用户下运行的任何程序、以及被 Agent 读取 `mcp.json` 都能拿到 Key（primus-guard 在询问 / 自动编辑模式下读取 App 数据目录要确认，完全访问模式直接放行）。界面已提示。
 - **GitHub 可达性**：国内网络下 `github.com` 发布下载可能很慢或失败；失败时提示“市场暂时无法访问”，保留缓存可浏览、已装条目不受影响。
 - **插件即代码**：插件扩展与 Core 同权限运行；只上架源码仓里经过 PR 审查的插件。

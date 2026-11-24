@@ -2,8 +2,9 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type Platform, setPlatformForTesting } from "@/lib/platform";
 import { createMockPlatform } from "@/lib/platform/mock";
-import { createMockMarket, MOCK_NODE_EXE } from "@/lib/platform/mock/market";
+import { MOCK_NODE_EXE } from "@/lib/platform/mock/market";
 import { strings } from "@/lib/strings";
+import { createTestMarket } from "../market/market-test-fixtures";
 import { CapabilitiesSettings } from "./capabilities-settings";
 import { entryFromForm, McpSettings } from "./mcp-settings";
 
@@ -681,7 +682,7 @@ describe("设置·能力中心·MCP：来自市场的服务器（ADR 0024 M2）"
     const base = createMockPlatform();
     const platform = {
       ...base,
-      ...createMockMarket({
+      ...createTestMarket({
         installed: [
           {
             kind: "mcp",
@@ -725,7 +726,7 @@ describe("设置·能力中心·MCP：来自市场的服务器（ADR 0024 M2）"
   });
 
   it("标出来源与版本，可更新到推荐版本（沿用保存的值）与卸载（不留残余）", async () => {
-    const market = createMockMarket({
+    const market = createTestMarket({
       installed: [
         {
           kind: "mcp",
@@ -792,7 +793,7 @@ describe("设置·能力中心·MCP：来自市场的服务器（ADR 0024 M2）"
 
   it("MCP 页签已有旧市场快照时，删除新安装的市场条目仍会重新核实来源并提示按卸载确认", async () => {
     const DIR = "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock\\mcp\\datetime";
-    const market = createMockMarket();
+    const market = createTestMarket();
     const base = createMockPlatform();
     const platform = { ...base, ...market };
     // 先把 datetime 写进 mcp.json（此时市场已安装列表为空，MCP 页签挂载后拿到非空但未含 datetime 的 market 快照）

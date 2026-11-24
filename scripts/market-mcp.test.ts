@@ -1,6 +1,5 @@
 import {
   copyFileSync,
-  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -13,6 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildMarket, deterministicZip } from "./build-market.mjs";
+import { clockServer, marketMcpFixtures } from "./fixtures/market-mcp";
 import {
   checkCoreList,
   extractPackage,
@@ -28,7 +28,6 @@ import {
   smokeStdio,
 } from "./market-mcp.mjs";
 
-const repoRoot = join(import.meta.dirname, "..");
 const dirs: string[] = [];
 afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
@@ -44,11 +43,10 @@ const write = (root: string, files: Record<string, string>) => {
     writeFileSync(join(root, p), t);
   }
 };
-/** 仅包含零依赖官方示例（datetime 与 amap-weather）的固定市场目录，与仓库未来新增带依赖条目解耦 */
-const officialExamplesRoot = () => {
+/** 仅包含零依赖夹具的市场目录，不依赖线上或仓库的上架清单 */
+const fixtureMarketRoot = () => {
   const root = temp();
-  for (const name of ["datetime", "amap-weather"])
-    cpSync(join(repoRoot, "mcp", name), join(root, "mcp", name), { recursive: true });
+  write(root, marketMcpFixtures);
   return root;
 };
 
@@ -190,7 +188,7 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
   });
 
   it("示例 MCP 实测：按 stdio 协议握手并列出工具", async () => {
-    const root = officialExamplesRoot();
+    const root = fixtureMarketRoot();
     const out = join(temp(), "prebuilt");
     prepare({ root, arch: "x64", runtimeDir: "R", out, run: () => {} });
     const results = await smoke({
@@ -218,7 +216,7 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
   });
 
   it("沿用的已发布安装包：核对 SHA-256、解压后同样冒烟，启动不了或字节不符时失败", async () => {
-    const server = readFileSync(join(repoRoot, "mcp/datetime/server/index.mjs"), "utf8");
+    const server = clockServer;
     const root = temp();
     const yaml =
       "title: 时间\ndescription: x\nversion: 1.0.0\ncategory: life\nruntime: node\nentry: index.mjs\n";
@@ -309,7 +307,7 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
     // 入口依赖 node_modules/.bin 里的文件：预装目录里有，但生成器打包时排除 .bin
     const entrySrc =
       'import { readFileSync } from "node:fs";\nreadFileSync(new URL("./node_modules/.bin/helper", import.meta.url));\n' +
-      readFileSync(join(repoRoot, "mcp/datetime/server/index.mjs"), "utf8");
+      clockServer;
     const pkgJson = JSON.stringify({ name: "dep", dependencies: { helper: "1.0.0" } });
     write(root, {
       "mcp/dep/market.yaml": yaml,
@@ -333,10 +331,7 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
     const ok = temp();
     write(ok, {
       "mcp/dep/market.yaml": yaml,
-      "mcp/dep/server/index.mjs": readFileSync(
-        join(repoRoot, "mcp/datetime/server/index.mjs"),
-        "utf8",
-      ),
+      "mcp/dep/server/index.mjs": clockServer,
     });
     const published = buildMarket({ root: ok, generatedAt: 1 });
     const plan = smokePlan({ root: ok, arch: "x64", previous: published.index });
@@ -477,7 +472,7 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
   });
 
   it("源清单恢复到已发布的旧版本时，smokePlan 按当前源版本而非历史最高版本选包", () => {
-    const server1 = readFileSync(join(repoRoot, "mcp/datetime/server/index.mjs"), "utf8");
+    const server1 = clockServer;
     const server2 = `${server1}\n// v2\n`;
     const root = temp();
     const yaml = (v: string, archLine: string) =>
@@ -590,7 +585,7 @@ describe("market-mcp：预装依赖与冒烟（ADR 0024 第 6 节第 2、3 步�
   });
 
   it("Core 命令行非零退出时，即使 stdout 已列出 connected 也判失败", async () => {
-    const root = officialExamplesRoot();
+    const root = fixtureMarketRoot();
     const out = join(temp(), "prebuilt");
     prepare({ root, arch: "x64", runtimeDir: "R", out, run: () => {} });
     const runtimeDir = temp();

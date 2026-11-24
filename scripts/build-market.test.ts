@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import {
-  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -33,9 +32,11 @@ import {
   deterministicZip,
   MarketError,
   parseArgs,
+  resolveMarketRoot,
   scanSecrets,
   writeMarket,
 } from "./build-market.mjs";
+import { marketMcpFixtures } from "./fixtures/market-mcp";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -113,6 +114,19 @@ const errorsOf = (fn: () => unknown): string[] => {
 };
 
 describe("build-market：生成索引与安装包（ADR 0024 第 6 节）", () => {
+  it("CLI 要求完整的上游目录，不把缺失目录当成空市场", () => {
+    expect(() => resolveMarketRoot(undefined)).toThrow("--root");
+    const incomplete = repo({ "skills/README.md": "", "mcp/README.md": "" });
+    expect(() => resolveMarketRoot(incomplete)).toThrow("plugins/");
+    const empty = repo({
+      "skills/README.md": "",
+      "mcp/README.md": "",
+      "plugins/README.md": "",
+    });
+    expect(resolveMarketRoot(empty)).toBe(empty);
+    expect(buildMarket({ root: empty, generatedAt: 1 }).index.entries).toEqual([]);
+  });
+
   it("打包技能：确定性 zip、排除元数据与点文件，README 与图标作为单独附件", () => {
     const root = repo({
       ...skill("alpha", {
@@ -174,6 +188,23 @@ describe("build-market：生成索引与安装包（ADR 0024 第 6 节）", () =
     writeFileSync(join(root, "stale"), "");
     writeMarket(out, a);
     expect(JSON.parse(readFileSync(join(out, "index.json"), "utf8")).commit).toBe("abcdef0");
+  });
+
+  it("下架最后一个技能后，旧索引与保留清单不会带回技能及其附件", () => {
+    const before = buildMarket({
+      root: repo({ ...skill("alpha"), ...mcp("clock") }),
+      generatedAt: 100,
+    });
+    expect(before.index.entries.some((entry) => entry.kind === "skill")).toBe(true);
+    const after = buildMarket({
+      root: repo({ "skills/README.md": "规范", ...mcp("clock") }),
+      generatedAt: 200,
+      previous: before.index,
+    });
+    expect(after.index.entries.map((entry) => entry.name)).toEqual(["clock"]);
+    expect(after.keep).toEqual(
+      before.keep.filter((name) => name !== "skill-alpha-1.0.0.zip" && name !== "readme-alpha.md"),
+    );
   });
 
   it("版本：同版本内容不变沿用发布时间；内容变了或版本降低失败；升版本保留旧版本", () => {
@@ -767,11 +798,7 @@ describe("build-market：MCP（ADR 0024 M2）", () => {
   });
 
   it("固定示例夹具能通过构建并满足索引契约（含 datetime 与 amap-weather）", () => {
-    const repoRoot = join(import.meta.dirname, "..");
-    const fixture = repo(skill("sample-skill"));
-    for (const name of ["datetime", "amap-weather"]) {
-      cpSync(join(repoRoot, "mcp", name), join(fixture, "mcp", name), { recursive: true });
-    }
+    const fixture = repo({ ...skill("sample-skill"), ...marketMcpFixtures });
     const result = buildMarket({ root: fixture, generatedAt: 1 });
     const kinds = result.index.entries.map(
       (e: { kind: string; name: string }) => `${e.kind}/${e.name}`,

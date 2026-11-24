@@ -1,9 +1,0 @@
-# 市场元数据（规范见 skills/README.md）
-title: 会议纪要
-description: 从转写稿或速记中提炼结论、待办与未决问题，生成规范的中文会议纪要。
-category: office
-labels: [featured]
-version: 1.0.0
-engines:
-  primus: ">=0.1.6"
-changelog: 首次上架。

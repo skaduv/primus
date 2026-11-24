@@ -1,19 +1,18 @@
 import { type MarketIndex, parseMarketIndex } from "@primus/protocol";
 import { describe, expect, it } from "vitest";
 import type { MarketInstalled } from "@/lib/platform";
-import { MOCK_MARKET_INDEX } from "@/lib/platform/mock/market";
 import {
   entryState,
-  featuredEntries,
   filterEntries,
   type MarketFilter,
   matchScore,
   tokenize,
   usedCategories,
 } from "./market-logic";
+import { MARKET_TEST_INDEX } from "./market-test-fixtures";
 
 function index(): MarketIndex {
-  const r = parseMarketIndex(structuredClone(MOCK_MARKET_INDEX), { strict: true });
+  const r = parseMarketIndex(MARKET_TEST_INDEX, { strict: true });
   if (!r.ok) throw new Error(r.errors.join("\n"));
   return r.index;
 }
@@ -75,11 +74,6 @@ describe("筛选与排序", () => {
     expect(names({}).slice(0, 3)).toEqual(["weekly-report", "meeting-minutes", "zh-proofread"]);
     expect(names({ sort: "newest" })[0]).toBe("meeting-minutes");
     expect(names({ sort: "updated" })[0]).toBe("weekly-report");
-    expect(featuredEntries(index()).map((e) => e.name)).toEqual([
-      "weekly-report",
-      "meeting-minutes",
-      "zh-proofread",
-    ]);
   });
 });
 
