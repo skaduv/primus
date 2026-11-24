@@ -150,7 +150,7 @@ describe("条目状态与兼容性", () => {
       status: "incompatible",
       target: null,
     });
-    // 插件仍未支持
+    // 插件只接受支持的远程模板，内嵌 stdio 仍不支持。
     expect(entryState({ ...amap, kind: "plugin" }, none, "0.1.7").status).toBe("unsupported");
   });
 

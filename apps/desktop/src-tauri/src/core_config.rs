@@ -617,6 +617,12 @@ impl ModelConfigState {
         Ok(())
     }
 
+    /// 市场插件与其他薄壳设置写入共用同一把锁；调用方不得在回调里再次获取它。
+    pub(crate) fn with_market_plugin_settings<T>(&self, f: impl FnOnce(&Path) -> T) -> T {
+        let _inner = self.lock();
+        f(&self.core_dir)
+    }
+
     pub(crate) fn info(&self) -> ModelsInfo {
         let inner = self.lock();
         let default_model = (!inner.models.is_empty()).then(|| {

@@ -1,9 +1,9 @@
 // 浏览器预览中的能力市场（ADR 0024）：索引、已安装列表与 env.json 都在内存里，行为与薄壳一致——
-// 能安装技能与 MCP（插件以 code `unsupported` 拒绝；MCP 返回模拟的安装目录与内置 node.exe 路径，mcp.json 由前端写）、
+// 能安装技能、MCP 与独立插件（MCP 返回模拟的安装目录与内置 node.exe 路径，mcp.json 由前端写）、
 // 名字含 `tampered` 的条目模拟安装包 SHA-256 不符（code `integrity`）、`offline` 时第一次读取就以 code `network`
 // 拒绝、之后读取返回缓存并带上原因；卸载 MCP 同时删掉 env.json 里它的值。
 
-import type { MarketIndex } from "@primus/protocol";
+import { type MarketIndex, pluginConnectionContract, pluginConnector } from "@primus/protocol";
 import { strings } from "../../strings";
 import {
   MARKET_INTEGRITY,
@@ -26,6 +26,7 @@ type MarketMethods = Pick<
   | "marketInstall"
   | "marketUninstall"
   | "marketInstalledList"
+  | "marketPluginSetEnabled"
   | "marketEnvGet"
   | "marketEnvSet"
   | "marketConfigMark"
@@ -142,16 +143,23 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
       throw new PlatformError("找不到所需的文件（HTTP 404）");
     },
     marketInstall: async (kind, name, version) => {
-      if (kind === "plugin")
-        throw new PlatformError(
-          "当前版本只能从市场安装技能与 MCP，插件将在后续版本提供",
-          MARKET_UNSUPPORTED,
-        );
+      const advertised = index.entries
+        .find((e) => e.kind === kind && e.name === name)
+        ?.versions.find((v) => v.version === version);
+      const connector = kind === "plugin" ? pluginConnector(advertised?.mcp) : null;
+      if (kind === "plugin" && advertised?.mcp && !connector)
+        throw new PlatformError(strings.settings.market.statusHint.unsupported, MARKET_UNSUPPORTED);
+      const old = installed.get(name);
+      const contractChanged =
+        kind === "plugin" &&
+        old?.connector &&
+        pluginConnectionContract(old.connector) !== pluginConnectionContract(connector);
       if (name.includes("tampered"))
         throw new PlatformError(
           "安装包校验失败：大小或 SHA-256 与索引不符，已放弃安装",
           MARKET_INTEGRITY,
         );
+      if (contractChanged && old?.connector?.auth === "apiKey") env.delete(name);
       const entry: MarketInstalled = {
         kind,
         name,
@@ -159,9 +167,22 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
         sha256: sha("0123456789abcdef"),
         installedAt: Math.floor(Date.now() / 1000),
         source: "official",
-        dir: `${USER_ROOT}\\${kind === "mcp" ? "mcp" : "skills"}\\${name}`,
+        dir: `${USER_ROOT}\\${kind === "mcp" ? "mcp" : `${kind}s`}\\${name}`,
         broken: false,
       };
+      if (kind === "plugin") {
+        entry.enabled = old?.enabled ?? true;
+        entry.installId = `${Date.now().toString(16)}-${++installSeq}`;
+        if (connector) {
+          const keep =
+            old?.connector &&
+            pluginConnectionContract(old.connector) === pluginConnectionContract(connector);
+          entry.connector = {
+            ...connector,
+            owner: (keep && old?.connector?.owner) || entry.installId,
+          };
+        }
+      }
       if (kind === "mcp") {
         const old = installed.get(name);
         const carried = [
@@ -186,13 +207,21 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
     },
     marketUninstall: async (kind, name) => {
       const had = installed.get(name);
-      if (kind === "mcp") env.delete(name);
-      if (!had || had.missing) {
-        installed.delete(name);
+      if (kind === "mcp" || (kind === "plugin" && had?.connector)) env.delete(name);
+      if (!had || had.kind !== kind || had.missing) {
+        if (had?.kind === kind) installed.delete(name);
         if (kind === "mcp") return;
         throw new PlatformError(strings.settings.market.mcp.notInstalled.replace("{name}", name));
       }
       installed.delete(name);
+    },
+    marketPluginSetEnabled: async (name, enabled) => {
+      const had = installed.get(name);
+      if (had?.kind !== "plugin" || (enabled && had.broken))
+        throw new PlatformError(strings.settings.market.plugin.toggleFailed);
+      const next = { ...had, enabled };
+      installed.set(name, next);
+      return structuredClone(next);
     },
     marketEnvGet: async (name) => structuredClone(env.get(name) ?? {}),
     marketEnvSet: async (name, values) => {

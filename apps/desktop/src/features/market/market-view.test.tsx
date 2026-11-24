@@ -1,9 +1,9 @@
-import type { MarketKind } from "@primus/protocol";
+import type { MarketEntry, MarketKind } from "@primus/protocol";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type Platform, setPlatformForTesting } from "@/lib/platform";
 import { createMockPlatform } from "@/lib/platform/mock";
-import { MOCK_MARKET_INDEX, MOCK_NODE_EXE } from "@/lib/platform/mock/market";
+import { createMockMarket, MOCK_MARKET_INDEX, MOCK_NODE_EXE } from "@/lib/platform/mock/market";
 import { strings } from "@/lib/strings";
 import { CapabilitySettings, tabFromSearch } from "../settings/capability-settings";
 import { createTestMarket, MARKET_TEST_MCP_INDEX } from "./market-test-fixtures";
@@ -11,6 +11,19 @@ import { MarketView } from "./market-view";
 
 const t = strings.settings.market;
 const tabs = strings.settings.capabilityExtras.tabs;
+const plugin: MarketEntry = {
+  name: "sample-plugin",
+  kind: "plugin",
+  title: { zh: "示例插件" },
+  metadata: { labels: [] },
+  versions: [
+    {
+      version: "1.0.0",
+      publishTimestamp: 1,
+      package: { file: "plugin-sample-plugin-1.0.0.zip", size: 10, sha256: "a".repeat(64) },
+    },
+  ],
+};
 
 function setupMarket(kind: MarketKind, patch: Partial<Platform> = {}) {
   const platform = { ...createMockPlatform(), ...patch };
@@ -112,6 +125,170 @@ describe("设置·能力中心·Skills 市场（ADR 0024）", () => {
       }),
     });
     expect((await screen.findByRole("alert")).textContent).toContain("市场索引无法读取");
+  });
+});
+
+describe("设置·能力中心·独立插件（ADR 0024 M3）", () => {
+  afterEach(() => setPlatformForTesting(undefined));
+
+  it("插件页的下架列表不混入已安装的技能或 MCP", async () => {
+    setupMarket(
+      "plugin",
+      createMockMarket({
+        index: { ...MOCK_MARKET_INDEX, entries: [] },
+        installed: [
+          {
+            kind: "skill",
+            name: "weekly-report",
+            version: "1.0.0",
+            sha256: "a".repeat(64),
+            installedAt: 1,
+            source: "official",
+            dir: "skills/weekly-report",
+            broken: false,
+          },
+          {
+            kind: "mcp",
+            name: "datetime",
+            version: "1.0.0",
+            sha256: "a".repeat(64),
+            installedAt: 1,
+            source: "official",
+            dir: "mcp/datetime",
+            broken: false,
+          },
+        ],
+      }),
+    );
+    await screen.findByText(t.emptyMarkets.plugin);
+    expect(screen.queryByText(/weekly-report|datetime/)).toBeNull();
+  });
+
+  it("安装不会开始 OAuth，只有明确点连接才登录；下架后仍能断开", async () => {
+    const first = plugin.versions[0];
+    if (!first) throw new Error("fixture");
+    const url = "https://service.example/mcp";
+    const index = {
+      ...MOCK_MARKET_INDEX,
+      entries: [
+        {
+          ...plugin,
+          versions: [
+            { ...first, mcp: { transport: "http" as const, auth: "oauth" as const, url } },
+          ],
+        },
+      ],
+    };
+    const market = createMockMarket({ index });
+    let listed = true;
+    const platform = setupMarket("plugin", {
+      ...market,
+      marketIndexFetch: async () => ({
+        text: JSON.stringify(listed ? index : { ...index, entries: [] }),
+        fromCache: false,
+        fetchedAt: 1,
+        error: null,
+      }),
+    });
+    const login = vi.spyOn(platform, "mcpLogin");
+    const logout = vi.spyOn(platform, "mcpLogout");
+    const item = await card("示例插件");
+    fireEvent.click(item.getByRole("button", { name: "安装 示例插件" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(await dialog.findByText(t.plugin.disconnected)).toBeTruthy();
+    expect(dialog.getByText(url)).toBeTruthy();
+    expect(login).not.toHaveBeenCalled();
+    fireEvent.click(dialog.getByRole("button", { name: t.plugin.connect }));
+    expect(await dialog.findByText(t.plugin.connected)).toBeTruthy();
+    expect(login).toHaveBeenCalledWith(plugin.name);
+    fireEvent.click(dialog.getByRole("button", { name: t.detail.close }));
+    listed = false;
+    fireEvent.click(screen.getByRole("button", { name: t.refresh }));
+    fireEvent.click(await screen.findByRole("button", { name: t.plugin.connection }));
+    const local = within(await screen.findByRole("region", { name: t.plugin.connection }));
+    expect(await local.findByText(t.plugin.configured)).toBeTruthy();
+    fireEvent.click(local.getByRole("button", { name: t.plugin.disconnect }));
+    expect(await local.findByText(t.plugin.disconnected)).toBeTruthy();
+    expect(logout).toHaveBeenCalledWith(plugin.name);
+  });
+
+  it("API Key 表单注明明文保存，必填且掩码；服务验证失败留在详情重试", async () => {
+    const base = plugin.versions[0];
+    if (!base) throw new Error("fixture");
+    const index = {
+      ...MOCK_MARKET_INDEX,
+      entries: [
+        {
+          ...plugin,
+          versions: [
+            {
+              ...base,
+              mcp: {
+                transport: "http" as const,
+                url: "https://service.example/mcp",
+                auth: "apiKey" as const,
+                headers: { Authorization: { required: true, label: { zh: "服务令牌" } } },
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const platform = setupMarket("plugin", createMockMarket({ index }));
+    const list = vi
+      .spyOn(platform, "mcpList")
+      .mockRejectedValueOnce(new Error("private diagnostics"));
+    fireEvent.click((await card("示例插件")).getByRole("button", { name: "安装 示例插件" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const input = await dialog.findByLabelText(/服务令牌/);
+    expect(input.getAttribute("type")).toBe("password");
+    expect(dialog.getByRole("note").textContent).toContain("明文保存在本机");
+    expect(
+      (dialog.getByRole("button", { name: t.plugin.connect }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    fireEvent.change(input, { target: { value: "sample-only" } });
+    fireEvent.click(dialog.getByRole("button", { name: t.plugin.connect }));
+    expect(await dialog.findByText(t.plugin.connectFailed)).toBeTruthy();
+    expect(dialog.queryByText("private diagnostics")).toBeNull();
+    fireEvent.click(await dialog.findByRole("button", { name: t.plugin.reconnect }));
+    expect(await dialog.findByText(t.plugin.connected)).toBeTruthy();
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+
+  it("安装默认启用，在详情启停；下架后仍可卸载", async () => {
+    const index = { ...MOCK_MARKET_INDEX, entries: [plugin] };
+    const mock = createMockMarket({ index });
+    let listed = true;
+    const platform = setupMarket("plugin", {
+      ...mock,
+      marketIndexFetch: async (force) =>
+        listed
+          ? mock.marketIndexFetch(force)
+          : {
+              ...(await mock.marketIndexFetch(force)),
+              text: JSON.stringify({ ...index, entries: [] }),
+            },
+    });
+    const item = await card("示例插件");
+    fireEvent.click(item.getByRole("button", { name: "安装 示例插件" }));
+    expect(await item.findByText(t.plugin.enabled)).toBeTruthy();
+    fireEvent.click(item.getByRole("button", { name: "查看 示例插件 的详情" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByText(t.plugin.sessionHint)).toBeTruthy();
+    fireEvent.click(dialog.getByRole("button", { name: "停用 示例插件" }));
+    const enable = await dialog.findByRole("button", { name: "启用 示例插件" });
+    expect((await platform.marketInstalledList())[0]?.enabled).toBe(false);
+    fireEvent.click(enable);
+    await dialog.findByRole("button", { name: "停用 示例插件" });
+    expect((await platform.marketInstalledList())[0]?.enabled).toBe(true);
+    fireEvent.click(dialog.getByRole("button", { name: t.detail.close }));
+
+    listed = false;
+    fireEvent.click(screen.getByRole("button", { name: t.refresh }));
+    expect(await screen.findByText(t.plugin.otherInstalled)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "卸载 sample-plugin" }));
+    expect(await screen.findByText(/已卸载“sample-plugin”/)).toBeTruthy();
+    expect(await platform.marketInstalledList()).toEqual([]);
   });
 });
 
@@ -527,19 +704,6 @@ describe("设置·能力中心页签", () => {
     expect(tabFromSearch("?tab=connectors")).toBe("plugins");
     expect(tabFromSearch("?tab=nope")).toBeNull();
     window.history.replaceState(null, "", "/settings/?group=capabilities&tab=plugins");
-    const plugin = {
-      name: "sample-plugin",
-      kind: "plugin",
-      title: { zh: "示例插件" },
-      metadata: { labels: [] },
-      versions: [
-        {
-          version: "1.0.0",
-          publishTimestamp: 1,
-          package: { file: "plugin-sample-plugin-1.0.0.zip", size: 10, sha256: "a".repeat(64) },
-        },
-      ],
-    };
     setPlatformForTesting({
       ...createMockPlatform(),
       marketIndexFetch: async () => ({
@@ -554,7 +718,7 @@ describe("设置·能力中心页签", () => {
     });
     render(<CapabilitySettings />);
     expect(screen.getByRole("tab", { name: tabs.plugins, selected: true })).toBeTruthy();
-    expect((await card("示例插件")).getByText(t.status.unsupported)).toBeTruthy();
+    expect((await card("示例插件")).getByRole("button", { name: "安装 示例插件" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "查看 日期时间 的详情" })).toBeNull();
     fireEvent.mouseDown(screen.getByRole("tab", { name: tabs.skills }));
     await card("Word 文档");

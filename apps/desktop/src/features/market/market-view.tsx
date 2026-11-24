@@ -58,6 +58,8 @@ import {
   testMarketMcp,
   uninstallMarketMcp,
 } from "./mcp-install";
+import { installPlugin, setPluginEnabled, uninstallPlugin } from "./plugin-connection";
+import { type PluginAction, PluginConnectionPanel } from "./plugin-connection-panel";
 
 // 能力中心·市场（ADR 0024 第 9 节）：拉取官方索引（薄壳缓存，断网时显示缓存）→ 用 @primus/protocol 校验 →
 // 页签限定条目类型，搜索 / 分类 / 排序在内存中完成 → 卡片显示安装状态，详情看 README（禁用原始 HTML 与图片）。
@@ -68,6 +70,7 @@ import {
 
 const t = strings.settings.market;
 const tm = t.mcp;
+const tp = t.plugin;
 
 /** 连接测试：进行中、或结果 */
 type TestState = "testing" | McpTestResult;
@@ -227,6 +230,10 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
       setLoaded({ index: parsed.index, skipped: parsed.warnings.length, fetch: fetched });
       setLoadError(null);
     } catch (e) {
+      if (kind === "plugin" && mine === seq.current) {
+        // 官方索引不可用时，仍允许管理本机安装。
+        await refreshInstalled().catch(() => {});
+      }
       if (mine === seq.current) setLoadError(errorText(e, t.loadFailed));
     } finally {
       if (mine === seq.current) setLoading(false);
@@ -327,23 +334,36 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
     }
     setBusy(entry.name);
     try {
-      await (await getPlatform()).marketInstall(entry.kind, entry.name, version.version);
+      const platform = await getPlatform();
+      const inst =
+        entry.kind === "plugin"
+          ? await installPlugin(platform, entry.name, version, prev)
+          : await platform.marketInstall(entry.kind, entry.name, version.version);
       await refreshInstalled();
-      setNotice(fill(t.installed, { name: localized(entry.title), version: version.version }));
+      if (!prev && inst.connector) setDetail(entry.name);
+      const message =
+        entry.kind === "plugin"
+          ? inst.enabled === false
+            ? tp.disabledUpdate
+            : tp.installedNotice
+          : t.installed;
+      setNotice(fill(message, { name: localized(entry.title), version: version.version }));
     } catch (e) {
       const integrity = (e as { code?: string })?.code === MARKET_INTEGRITY;
       setActionError({
         title: t.installFailed,
         message: integrity ? t.integrity : errorText(e, t.installFailed),
       });
+      if (entry.kind === "plugin") await refreshInstalled().catch(() => {});
     } finally {
       setBusy(null);
     }
   };
 
-  const uninstall = (entry: MarketEntry) => exclusive(entry.name, () => uninstallNow(entry));
+  const uninstall = (entry: Pick<MarketEntry, "kind" | "name" | "title">) =>
+    exclusive(entry.name, () => uninstallNow(entry));
 
-  const uninstallNow = async (entry: MarketEntry) => {
+  const uninstallNow = async (entry: Pick<MarketEntry, "kind" | "name" | "title">) => {
     setActionError(null);
     setNotice(null);
     try {
@@ -356,7 +376,11 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
         setDetail(null);
         setNotice(fill(tm.uninstalled, { name: localized(entry.title) }));
       } else {
-        await platform.marketUninstall(entry.kind, entry.name);
+        if (entry.kind === "plugin") {
+          if (!inst) throw new Error(tp.changed);
+          await uninstallPlugin(platform, inst);
+          setDetail(null);
+        } else await platform.marketUninstall(entry.kind, entry.name);
         setNotice(fill(t.uninstalled, { name: localized(entry.title) }));
       }
       await refreshInstalled();
@@ -366,6 +390,21 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
       await refreshInstalled().catch(() => {});
     }
   };
+
+  const togglePlugin = (inst: MarketInstalled, name: string) =>
+    exclusive(inst.name, async () => {
+      setActionError(null);
+      setNotice(null);
+      const enabled = !inst.enabled;
+      try {
+        await setPluginEnabled(await getPlatform(), inst, enabled);
+        await refreshInstalled();
+        setNotice(fill(enabled ? tp.enabledNotice : tp.disabledNotice, { name }));
+      } catch (e) {
+        setActionError({ title: tp.toggleFailed, message: errorText(e, tp.toggleFailed) });
+        await refreshInstalled().catch(() => {});
+      }
+    });
 
   const testConnection = async (inst: MarketInstalled) => {
     setTests((m) => ({ ...m, [inst.name]: "testing" }));
@@ -418,6 +457,14 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
   );
   const browsing = !filter.query.trim() && filter.category === null;
   const categories = index ? usedCategories(index, kind) : [];
+  const listedNames = useMemo(
+    () => new Set(index?.entries.filter((e) => e.kind === "plugin").map((e) => e.name)),
+    [index],
+  );
+  const otherPlugins =
+    kind === "plugin"
+      ? [...installed.values()].filter((e) => e.kind === "plugin" && !listedNames.has(e.name))
+      : [];
   const detailEntry = active
     ? (index?.entries.find((e) => e.kind === kind && e.name === detail) ?? null)
     : null;
@@ -518,7 +565,9 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
           {notice}
         </p>
       )}
-      {actionError && <SettingsAlert title={actionError.title} message={actionError.message} />}
+      {actionError && detailEntry?.kind !== "plugin" && (
+        <SettingsAlert title={actionError.title} message={actionError.message} />
+      )}
 
       {!index ? (
         loadError ? (
@@ -558,15 +607,76 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
         </>
       )}
 
+      {otherPlugins.length > 0 && (
+        <section>
+          <h3 className="mb-2 text-sm font-medium text-fg">{tp.otherInstalled}</h3>
+          <ul className="space-y-2">
+            {otherPlugins.map((inst) => (
+              <li
+                key={inst.name}
+                className="settings-card flex flex-wrap items-center justify-between gap-2 rounded-xl p-3"
+              >
+                <span className="text-sm text-fg">
+                  {inst.name} · v{inst.version}
+                </span>
+                <div className="flex items-center gap-2">
+                  {inst.connector && (
+                    <button
+                      type="button"
+                      className={settingsButtonClass}
+                      aria-expanded={detail === inst.name}
+                      onClick={() => setDetail(detail === inst.name ? null : inst.name)}
+                    >
+                      {tp.connection}
+                    </button>
+                  )}
+                  <PluginToggle
+                    inst={inst}
+                    name={inst.name}
+                    disabled={busy !== null}
+                    onToggle={() => void togglePlugin(inst, inst.name)}
+                  />
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() => void uninstall({ ...inst, title: { zh: inst.name } })}
+                    className={settingsButtonClass}
+                    aria-label={fill(t.action, { action: t.uninstall, name: inst.name })}
+                  >
+                    {t.uninstall}
+                  </button>
+                </div>
+                {active && inst.connector && detail === inst.name && (
+                  <div className="w-full">
+                    <PluginConnectionPanel
+                      key={inst.installId}
+                      inst={inst}
+                      disabled={busy !== null}
+                      run={exclusive}
+                    />
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+          <p className="mt-2 text-xs text-muted">{tp.sessionHint}</p>
+        </section>
+      )}
+
       <EntryDetail
         index={index}
         entry={detailEntry}
+        runPluginAction={exclusive}
+        pluginError={actionError}
         state={detailEntry ? stateOf(detailEntry) : null}
         busy={detailEntry !== null && busy === detailEntry.name}
         disabled={busy !== null}
         onClose={() => setDetail(null)}
         onInstall={(v, values) => detailEntry && void install(detailEntry, v, values)}
         onUninstall={() => detailEntry && void uninstall(detailEntry)}
+        onTogglePlugin={(inst) =>
+          detailEntry && void togglePlugin(inst, localized(detailEntry.title))
+        }
         test={detailEntry ? tests[detailEntry.name] : undefined}
         onTest={(inst) => void testConnection(inst)}
         onSaveEnv={(inst, version, values) =>
@@ -657,7 +767,7 @@ function StatusButton({
     return (
       <span role="status" className="inline-flex h-8 items-center gap-1.5 text-xs text-muted">
         <Icon name="loader" size="xs" className="animate-spin" />
-        {t.installing}
+        {entry.kind === "plugin" ? tp.busy : t.installing}
       </span>
     );
   }
@@ -683,10 +793,40 @@ function StatusButton({
   const label = (
     <span className="inline-flex h-8 items-center gap-1 text-xs text-muted">
       {status === "installed" && <Icon name="check" size="xs" />}
-      {t.status[status]}
+      {status === "installed" && entry.kind === "plugin"
+        ? state.installed?.enabled
+          ? tp.enabled
+          : tp.disabled
+        : t.status[status]}
     </span>
   );
   return hint ? <Tooltip content={hint}>{label}</Tooltip> : label;
+}
+
+function PluginToggle({
+  inst,
+  name,
+  disabled,
+  onToggle,
+}: {
+  inst: MarketInstalled;
+  name: string;
+  disabled: boolean;
+  onToggle: () => void;
+}) {
+  if (inst.broken) return <span className="text-xs text-muted">{t.status.broken}</span>;
+  const action = inst.enabled ? tp.disable : tp.enable;
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onToggle}
+      aria-label={fill(t.action, { action, name })}
+      className={settingsButtonClass}
+    >
+      {action}
+    </button>
+  );
 }
 
 function EntryCard({
@@ -817,6 +957,9 @@ function EntryDetail({
   onClose,
   onInstall,
   onUninstall,
+  onTogglePlugin,
+  runPluginAction,
+  pluginError,
   test,
   onTest,
   onSaveEnv,
@@ -829,6 +972,9 @@ function EntryDetail({
   onClose: () => void;
   onInstall: (v: MarketVersion, values?: Record<string, string>) => void;
   onUninstall: () => void;
+  onTogglePlugin: (inst: MarketInstalled) => void;
+  runPluginAction: PluginAction;
+  pluginError: { title: string; message: string } | null;
   test: TestState | undefined;
   onTest: (inst: MarketInstalled) => void;
   onSaveEnv: (
@@ -925,6 +1071,14 @@ function EntryDetail({
                       : t.statusHint.incompatible}
                 </span>
                 <div className="flex items-center gap-2">
+                  {entry.kind === "plugin" && inst && !inst.broken && !busy && (
+                    <PluginToggle
+                      inst={inst}
+                      name={localized(entry.title)}
+                      disabled={disabled}
+                      onToggle={() => onTogglePlugin(inst)}
+                    />
+                  )}
                   {state.installed && !busy && (
                     <button
                       type="button"
@@ -946,6 +1100,26 @@ function EntryDetail({
               </div>
               <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 pb-6">
                 <p className="text-2xs text-muted">{t.detail.source}</p>
+                {entry.kind === "plugin" && <p className="text-xs text-muted">{tp.sessionHint}</p>}
+                {entry.kind === "plugin" && pluginError && (
+                  <SettingsAlert title={pluginError.title} message={pluginError.message} />
+                )}
+                {entry.kind === "plugin" &&
+                  (inst?.connector ? (
+                    <PluginConnectionPanel
+                      key={inst.installId}
+                      inst={inst}
+                      disabled={disabled}
+                      run={runPluginAction}
+                    />
+                  ) : (
+                    !inst &&
+                    pending?.mcp?.transport === "http" && (
+                      <p className="text-xs text-muted">
+                        {tp.beforeInstall} {pending.mcp.url}
+                      </p>
+                    )
+                  ))}
                 {isMcp && template && needsEnv && (
                   <div className="flex flex-col gap-3">
                     <McpEnvForm

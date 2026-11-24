@@ -16,6 +16,7 @@
 | `forbidden-sdk.json` | 被禁包名规则、`enforceCore`、导入图入口与 SBOM 配置 |
 | `build-market.mjs` | `pnpm build:market --root <primus-releases 检出目录>`：校验资源仓根的 `skills/`、`mcp/`、`plugins/`，生成确定性安装包、索引、图标与说明，默认输出到 `dist/market/`。`--previous` 指定已发布的索引（保留旧版本、拒绝复用版本号）；有 MCP 时先从同一资源目录预装和冒烟，再传 `--prebuilt`、`--smoked`。`--keep-list` 输出发布后应保留的附件；发布仓工作流以资源提交的 SHA 和时间填入 `--commit`、`--generated-at`。规范见 ADR 0024 和资源仓各目录 README。 |
 | `market-skill.mjs` | 生成器用的技能规则（frontmatter 提取与校验），与前端 `skill-frontmatter.ts` 逐条一致，一致性由 `apps/desktop/src/features/market/skill-parity.test.ts` 核对 |
+| `fixtures/market-plugin.mjs` | 独立插件探针，不上架；`pnpm contract:core --case market_plugin` 用生成器打出 ZIP，验证真实 Core 按 `packages` 加载与停用 |
 | `market-mcp.mjs` | MCP 市场条目的 CI 辅助：`prepare` 把各 MCP 的 `server/` 复制到 `<out>/<arch>/<名>/` 并装依赖（Node 用运行器上的 `npm ci --omit=dev --ignore-scripts`，Python 先校验精确锁定再用内置 `python.exe -m pip install --target site-packages --no-compile --only-binary=:all: --no-deps -r requirements.txt`，传递依赖也须锁定写进清单）；`smoke --published` 按发布计划选择新包或沿用的已发布包，按 `marketMcpServerEntry` 合成 `mcp.json` 条目，直接走 MCP stdio 握手并列出工具，给出 `--core` 时再用 Core `mcp list --json` 验证，通过后写出 `<prebuilt>/<arch>/smoked-<arch>.json` 供 `build-market.mjs --smoked` 核对（单测 `market-mcp.test.ts`） |
 | `check-tauri-imports.mjs` | 只允许 `src/lib/platform/tauri/` import `@tauri-apps/*` |
 | `check-icons.mjs` | 图标规范（技术方案第 16.1.1 节“图标”）：前端不得 import `lucide-react` 等图标库；`apps/desktop/src/components/icons/` 里的颜色只能是 `currentColor` / `none`；`<Icon>` 上不写透明度、任意颜色与数值 `size` / `strokeWidth` / `fill`（单测 `check-icons.test.ts`） |

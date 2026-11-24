@@ -1475,11 +1475,12 @@ pub(crate) async fn market_asset(
     Ok(crate::market::fetch_asset(&dirs, &path).await?)
 }
 
-/// 从市场安装条目的指定版本（技能与 MCP）：按缓存的索引下载安装包（MCP 取本机架构的包），核对大小与 SHA-256，
-/// 解压到 `<用户根>/<类>/<name>`。技能另确保该目录在 Core 设置 `skills` 中（新会话生效）；MCP 的 `mcp.json`
+/// 从市场安装条目的指定版本：按缓存的索引下载安装包（MCP 取本机架构的包），核对大小与 SHA-256，
+/// 解压到 `<用户根>/<类>/<name>`。技能与插件更新 Core 设置（新会话生效）；MCP 的 `mcp.json`
 /// 条目由前端用返回的 `command`（内置运行时）与 `dir` 合成后写入。不一致时以 code `integrity` 拒绝。
 #[tauri::command]
 pub(crate) async fn market_install(
+    app: tauri::AppHandle,
     paths: State<'_, DataPaths>,
     model_config: State<'_, ModelConfigState>,
     kind: String,
@@ -1500,7 +1501,18 @@ pub(crate) async fn market_install(
         model_config.ensure_skills_dir(&dirs.skills)?;
     }
     tauri::async_runtime::spawn_blocking(move || {
-        crate::market::install(&dirs, &kind, &name, &version, &located, &data)
+        if kind == "plugin" {
+            crate::market::install_plugin(
+                &dirs,
+                &app.state::<ModelConfigState>(),
+                &name,
+                &version,
+                &located,
+                &data,
+            )
+        } else {
+            crate::market::install(&dirs, &kind, &name, &version, &located, &data)
+        }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1512,19 +1524,44 @@ pub(crate) async fn market_install(
 #[tauri::command(async)]
 pub(crate) fn market_uninstall(
     paths: State<'_, DataPaths>,
+    model_config: State<'_, ModelConfigState>,
     kind: String,
     name: String,
 ) -> Result<(), CapabilityError> {
     let dirs = crate::market::MarketDirs::new(&paths);
+    if kind == "plugin" {
+        return Ok(crate::market::uninstall_plugin(
+            &dirs,
+            &model_config,
+            &name,
+        )?);
+    }
     Ok(crate::market::uninstall(&dirs, &kind, &name)?)
 }
 
-/// 市场安装的条目（`<用户根>/skills`、`<用户根>/mcp` 下带 `install.json` 的目录，以及 `mcp.json` 里目录已丢失的 MCP）。
+/// 市场安装的条目（带 `install.json` 的目录，以及 `mcp.json` 里目录已丢失的 MCP）。
 #[tauri::command(async)]
 pub(crate) fn market_installed_list(
     paths: State<'_, DataPaths>,
 ) -> Vec<crate::market::InstalledEntry> {
     crate::market::installed(&crate::market::MarketDirs::new(&paths))
+}
+
+/// 启停已安装的独立插件，只影响新启动的 Core 进程。
+#[tauri::command(async)]
+pub(crate) fn market_plugin_set_enabled(
+    paths: State<'_, DataPaths>,
+    model_config: State<'_, ModelConfigState>,
+    name: String,
+    enabled: bool,
+) -> Result<crate::market::InstalledEntry, CapabilityError> {
+    let dirs = crate::market::MarketDirs::new(&paths);
+    Ok(crate::market::plugin::set_enabled(
+        &dirs,
+        &model_config,
+        &name,
+        enabled,
+    )?)
 }
 
 /// 读取市场 MCP 保存的环境变量（`<用户根>/app/market/env.json`，明文）。

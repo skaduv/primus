@@ -74,6 +74,78 @@ export interface MarketMcpTemplate {
   exposure?: string;
 }
 
+/** 已安装的远程插件保存公开的连接声明，不含用户填写的值。 */
+export interface MarketPluginConnector {
+  url: string;
+  auth: "oauth" | "apiKey";
+  headers?: Record<string, MarketMcpField>;
+  exposure?: string;
+}
+
+/** 可供当前客户端连接的模板子集；不识别的组合绝不作为独立插件安装。 */
+export function pluginConnector(mcp: MarketMcpTemplate | undefined): MarketPluginConnector | null {
+  if (
+    mcp?.transport !== "http" ||
+    (mcp.auth !== "oauth" && mcp.auth !== "apiKey") ||
+    typeof mcp.url !== "string" ||
+    !mcp.url.startsWith("https://") ||
+    /[\s\\?#]/u.test(mcp.url) ||
+    [...mcp.url].some((ch) => (ch.codePointAt(0) ?? 0) < 32 || ch === "\x7f") ||
+    !/^[^/@]+(?:\/|$)/u.test(mcp.url.slice(8)) ||
+    mcp.env !== undefined ||
+    mcp.runtime !== undefined ||
+    mcp.entry !== undefined ||
+    mcp.args !== undefined
+  )
+    return null;
+  const Url = (
+    globalThis as unknown as {
+      URL?: new (url: string) => { hostname: string; username: string; password: string };
+    }
+  ).URL;
+  if (!Url) return null;
+  try {
+    const parsed = new Url(mcp.url);
+    if (!parsed.hostname || parsed.username || parsed.password) return null;
+  } catch {
+    return null;
+  }
+  if (
+    mcp.exposure !== undefined &&
+    !["direct", "deferred", "codemode", "hidden"].includes(mcp.exposure)
+  )
+    return null;
+  const headers = Object.entries(mcp.headers ?? {});
+  const names = headers.map(([k]) => k.toLowerCase());
+  if (
+    headers.length > 64 ||
+    new Set(names).size !== names.length ||
+    headers.some(([k]) => !isValidEnvName(k)) ||
+    names.some((n) =>
+      /^(?:host|connection|content-length|transfer-encoding|upgrade|proxy-.*|mcp-.*|accept|content-type)$/u.test(
+        n,
+      ),
+    ) ||
+    (mcp.auth === "oauth" ? headers.length !== 0 : !headers.some(([, field]) => field.required))
+  )
+    return null;
+  return {
+    url: mcp.url,
+    auth: mcp.auth,
+    ...(headers.length ? { headers: mcp.headers } : {}),
+    ...(mcp.exposure ? { exposure: mcp.exposure } : {}),
+  };
+}
+
+/** 公开契约相同的更新沿用原连接；文案与字段顺序不改变凭据的用途。 */
+export function pluginConnectionContract(c: MarketPluginConnector | null | undefined): string {
+  if (!c) return "";
+  const fields = Object.keys(c.headers ?? {})
+    .sort()
+    .map((k) => [k, c.headers?.[k]?.required === true, c.headers?.[k]?.secret === true]);
+  return JSON.stringify([c.url, c.auth, c.exposure ?? null, fields]);
+}
+
 export interface MarketVersion {
   version: string;
   /** 发布时间（Unix 秒） */
@@ -438,6 +510,8 @@ function mcpTemplate(v: unknown, path: string, issues: Issues): MarketMcpTemplat
   } else {
     const url = httpsUrl(v.url, `${path}.url`, issues);
     if (url) out.url = url;
+    if (v.runtime !== undefined || v.entry !== undefined || v.args !== undefined)
+      issues.add(path, "HTTP 服务器不能声明 stdio 启动参数");
   }
   if (v.auth !== undefined) {
     if (v.auth !== "oauth" && v.auth !== "apiKey" && v.auth !== "none")
