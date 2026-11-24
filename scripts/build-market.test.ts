@@ -32,6 +32,7 @@ import {
   deterministicZip,
   MarketError,
   parseArgs,
+  resolveMarketRoot,
   scanSecrets,
   writeMarket,
 } from "./build-market.mjs";
@@ -113,6 +114,19 @@ const errorsOf = (fn: () => unknown): string[] => {
 };
 
 describe("build-market：生成索引与安装包（ADR 0024 第 6 节）", () => {
+  it("CLI 要求完整的上游目录，不把缺失目录当成空市场", () => {
+    expect(() => resolveMarketRoot(undefined)).toThrow("--root");
+    const incomplete = repo({ "skills/README.md": "", "mcp/README.md": "" });
+    expect(() => resolveMarketRoot(incomplete)).toThrow("plugins/");
+    const empty = repo({
+      "skills/README.md": "",
+      "mcp/README.md": "",
+      "plugins/README.md": "",
+    });
+    expect(resolveMarketRoot(empty)).toBe(empty);
+    expect(buildMarket({ root: empty, generatedAt: 1 }).index.entries).toEqual([]);
+  });
+
   it("打包技能：确定性 zip、排除元数据与点文件，README 与图标作为单独附件", () => {
     const root = repo({
       ...skill("alpha", {

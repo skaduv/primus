@@ -1,9 +1,8 @@
 #!/usr/bin/env node
-// 能力市场生成器（ADR 0024 第 6 节）：校验仓库根目录的 skills/、mcp/、plugins/，为每个条目打安装包，
-// 生成 `primus-market` format 1 索引 index.json 与图标、README 附件，交给 .github/workflows/market.yml 发布到
-// skaduv/primus-releases 的固定 Release `market`。
+// 能力市场生成器（ADR 0024 第 6 节）：校验 primus-releases 根目录的 skills/、mcp/、plugins/，为每个条目打安装包，
+// 生成 `primus-market` format 1 索引 index.json 与图标、README 附件，供发布仓的工作流发布到固定 Release `market`。
 //
-//   node scripts/build-market.mjs [--root <仓库根>] [--out <输出目录，默认 dist/market>]
+//   node scripts/build-market.mjs --root <primus-releases 检出目录> [--out <输出目录，默认 dist/market>]
 //     [--previous <已发布的 index.json>] [--commit <提交哈希>] [--generated-at <Unix 秒>]
 //     [--keep-list <文件>] [--prebuilt <预装依赖的目录>] [--smoked <冒烟记录所在的预装目录>]
 //
@@ -1017,10 +1016,22 @@ export function parseArgs(argv) {
   return opts;
 }
 
+/** CLI 必须指向完整资源仓，避免把漏检出目录误当成下架。 */
+export function resolveMarketRoot(root) {
+  if (!root) throw new Error("需要 --root 指向 primus-releases 检出目录");
+  const dir = resolve(root);
+  for (const name of Object.values(KIND_DIRS)) {
+    if (!lstatSync(join(dir, name), { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error(`市场源缺少普通目录 ${name}/：${dir}`);
+    }
+  }
+  return dir;
+}
+
 function main() {
   const repo = fileURLToPath(new URL("..", import.meta.url));
   const opts = parseArgs(process.argv.slice(2));
-  const root = resolve(opts.root ?? repo);
+  const root = resolveMarketRoot(opts.root);
   const out = resolve(opts.out ?? join(repo, "dist/market"));
   const previous = opts.previous ? JSON.parse(readFileSync(opts.previous, "utf8")) : undefined;
   const result = buildMarket({

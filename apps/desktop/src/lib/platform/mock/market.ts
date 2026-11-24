@@ -4,11 +4,6 @@
 // 拒绝、之后读取返回缓存并带上原因；卸载 MCP 同时删掉 env.json 里它的值。
 
 import type { MarketIndex } from "@primus/protocol";
-import wordIcon from "../../../../../../skills/docx/icon.png";
-import pdfIcon from "../../../../../../skills/pdf/icon.png";
-import powerpointIcon from "../../../../../../skills/pptx/icon.png";
-import skillIcon from "../../../../../../skills/skill-creator/icon.png";
-import excelIcon from "../../../../../../skills/xlsx/icon.png";
 import { strings } from "../../strings";
 import {
   MARKET_INTEGRITY,
@@ -18,6 +13,11 @@ import {
   type Platform,
   PlatformError,
 } from "../types";
+import wordIcon from "./market-assets/docx.png";
+import pdfIcon from "./market-assets/pdf.png";
+import powerpointIcon from "./market-assets/pptx.png";
+import skillIcon from "./market-assets/skill-creator.png";
+import excelIcon from "./market-assets/xlsx.png";
 
 type MarketMethods = Pick<
   Platform,

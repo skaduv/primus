@@ -78,6 +78,9 @@ primus/
 
 ## 常用命令
 
+官方能力市场资源在 `skaduv/primus-releases` 的 `skills/`、`mcp/`、`plugins/`；本仓保留构建工具。
+本地校验市场：`pnpm build:market --root <primus-releases 的检出目录>`。
+
 ```bash
 pnpm install --frozen-lockfile   # 安装依赖
 pnpm dev:web                     # 浏览器预览前端（mock 平台 + 假 Core 事件流，无需 Rust/Windows）

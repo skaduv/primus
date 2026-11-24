@@ -53,7 +53,7 @@
 | `packages/ui/` | 共享 UI 组件（Radix，shadcn 方式） | |
 | `agent-core/` | Agent Core 源码（git subtree） | 第 2.3 节；不在 pnpm 工作区内，用 `npm ci` |
 | `e2e/` | WebdriverIO + tauri-driver | 模型用 Faux provider |
-| `skills/`、`mcp/`、`plugins/` | 能力市场的官方源清单（ADR 0024）：每个子目录一个条目 + `market.yaml`，规范见各目录 README | 不进 pnpm 工作区；上架 / 下架走 PR；`main` 上变化时 `market.yml` 发布到 `primus-releases` 的 Release `market`；已发布的版本号不复用 |
+| `skaduv/primus-releases`（独立仓） | 能力市场的官方源清单（ADR 0024）：`skills/`、`mcp/`、`plugins/` 下每个子目录一个条目 + `market.yaml` | 上架 / 下架在发布仓走 PR；该仓 `main` 的 `market.yml` 发布到 Release `market`；已发布的版本号不复用 |
 | `scripts/` | Core 构建、检查脚本、MSI 构建、能力市场生成器 `build-market.mjs` | |
 | `docs/` | 技术方案、ADR、用户手册 | 重要决策写 ADR |
 
