@@ -1535,8 +1535,8 @@ html.window-effects.solid-window body {
 }
 
 /*
- * 语音胶囊：麦克风按钮按下后宽度 30 → 168 弹性展开、底色渐变成浅红；展开后波形与计时再淡入。
- * 收起时内容先淡出，宽度稍后收回，颜色同时褪回。
+ * 语音控制组：麦克风按钮按下后宽度 30 → 88 平滑展开（脉动微点 + 计时 + 圆形停止键），
+ * 声波可视化由卡片底边的 Murmur Dots 点阵画布承担；同时右侧发送键平滑收起让停止键贴右。
  */
 .voice-pill {
   position: relative;
@@ -1545,22 +1545,13 @@ html.window-effects.solid-window body {
   width: 30px;
   flex: none;
   align-items: center;
-  overflow: hidden;
-  border-radius: 15px;
-  transition:
-    width 300ms cubic-bezier(0.3, 1.25, 0.6, 1) 60ms,
-    background-color 220ms ease,
-    box-shadow 220ms ease;
+  overflow: visible;
+  transition: width 280ms cubic-bezier(0.22, 1, 0.36, 1) 40ms;
 }
 
 .voice-pill[data-recording] {
-  width: 168px;
-  background-color: color-mix(in srgb, var(--color-danger) 10%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-danger) 25%, transparent);
-  transition:
-    width 340ms cubic-bezier(0.34, 1.4, 0.64, 1),
-    background-color 220ms ease,
-    box-shadow 220ms ease;
+  width: 88px;
+  transition: width 320ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .voice-idle,
@@ -1578,9 +1569,7 @@ html.window-effects.solid-window body {
   inset: 0;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 4px 0 10px;
-  color: var(--color-danger);
+  gap: 6px;
   opacity: 0;
   pointer-events: none;
 }
@@ -1590,25 +1579,34 @@ html.window-effects.solid-window body {
   pointer-events: auto;
 }
 
-.voice-wave,
 .voice-time {
   opacity: 0;
   transition: opacity 180ms ease;
 }
 
-.voice-pill[data-recording] :is(.voice-wave, .voice-time) {
+.voice-pill[data-recording] .voice-time {
   opacity: 1;
-  transition-delay: 200ms;
+  transition-delay: 120ms;
 }
 
-.voice-wave i {
-  display: block;
-  width: 2.5px;
-  min-height: 3px;
-  border-radius: 2px;
-  background: currentColor;
-  opacity: 0.85;
-  transition: height 90ms linear;
+.voice-send-slot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  width: 32px;
+  overflow: hidden;
+  opacity: 1;
+  transition:
+    width 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    margin-left 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 160ms ease;
+}
+
+.voice-send-slot[data-hidden] {
+  width: 0;
+  margin-left: -10px;
+  opacity: 0;
+  pointer-events: none;
 }
 
 @keyframes voice-dot {
@@ -1618,24 +1616,29 @@ html.window-effects.solid-window body {
     scale: 1;
   }
   50% {
-    opacity: 0.45;
-    scale: 0.8;
+    opacity: 0.35;
+    scale: 0.78;
   }
 }
 
 .voice-dot {
-  animation: voice-dot 1.2s ease-in-out infinite;
+  animation: voice-dot 1.4s ease-in-out infinite;
 }
 
-/* 语音识别：灰色的临时文本定稿后过渡成正文色 */
-@keyframes voice-final {
+/* Murmur Dots：新听到的文本先隐身占位供飞点拼字，飞点落位后平滑显现真实排版 */
+@keyframes voice-murmur-reveal {
   from {
-    color: var(--color-muted);
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
   }
 }
 
-.voice-final {
-  animation: voice-final 320ms ease-out;
+.voice-murmur-chunk {
+  animation-name: voice-murmur-reveal;
+  animation-timing-function: ease-out;
+  animation-fill-mode: both;
 }
 
 /* 上下文卡片：标题行的箭头旋转；展开区 grid 行 0fr → 1fr，分项逐行错开淡入上移 */
@@ -1793,18 +1796,15 @@ html.window-effects.solid-window body {
     animation: att-fade-in 200ms ease both;
   }
   .voice-pill,
-  .voice-pill[data-recording] {
-    transition:
-      background-color 200ms ease,
-      box-shadow 200ms ease;
-  }
-  .voice-pill[data-recording] :is(.voice-wave, .voice-time) {
-    transition-delay: 0ms;
-  }
-  .voice-wave i {
+  .voice-pill[data-recording],
+  .voice-send-slot {
     transition: none;
   }
-  .voice-dot {
+  .voice-pill[data-recording] .voice-time {
+    transition-delay: 0ms;
+  }
+  .voice-dot,
+  .voice-murmur-chunk {
     animation: none;
   }
   .ctx-chevron,

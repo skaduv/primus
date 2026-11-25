@@ -4,19 +4,17 @@
 // 麦克风在 WebView 里采集，16 kHz PCM 经 speechAudio 交给薄壳；临时结果（interim）随时替换，
 // 定稿（final）交给 onFinal 插入到光标处；会话结束时还没定稿的临时文本也一并插入，不丢用户说过的话。
 // 出错（额度用完、网络不通、拿不到麦克风）只提示“语音转文字暂不可用”。
-// 波形取 18 格音量历史：优先 WebView 麦克风实测音量，否则用平台推送的音量（mock）。
+// 音量：优先 WebView 麦克风实测音量，否则用平台推送的音量（mock），供点阵画布按帧读取，不触发 React 重渲染。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getPlatform, isTauriRuntime } from "@/lib/platform";
 import type { SpeechEvent } from "@/lib/platform/types";
 import { strings } from "@/lib/strings";
 import { useMicLevel } from "./use-mic-level";
 
-export const WAVE_BARS = 18;
-const WAVE_STEP_MS = 80;
 /** 点停止后再采集的时长：大于一块采集缓冲（128ms），保证最后一块音频交出 */
 const TAIL_MS = 160;
 /**
- * 停止后最多等识别收尾这么久，再收起录音胶囊。平时识别在 1 秒内收尾；慢的时候（第一次连接识别服务、
+ * 停止后最多等识别收尾这么久，再收起录音界面。平时识别在 1 秒内收尾；慢的时候（第一次连接识别服务、
  * 额度用完换下一款模型重放录音、服务迟迟不回结果）后台可能要十几秒以上，不能让用户一直关不掉。
  * 到时间先结束界面上的录音，已显示的临时文字照常插入；之后迟到的识别结果不再插入。
  */
@@ -31,13 +29,15 @@ export interface VoiceInput {
   /** 平台支持语音输入（首帧为 false，不可用时隐藏按钮） */
   available: boolean;
   recording: boolean;
+  /** 已点击停止，正在等尾音与识别收尾（点阵转为柔和的收尾波动） */
+  stopping: boolean;
   /** 当前这一句的临时文本 */
   interim: string;
-  /** 最近 18 格音量（0–1），最新的在最后 */
-  levels: number[];
   /** 已录音秒数 */
   elapsed: number;
   error: VoiceError | null;
+  /** 实时读取当前麦克风音量（0–1），稳定引用，供 rAF 动画帧直接读取 */
+  getLevel: () => number;
   start: () => void;
   stop: () => void;
 }
@@ -56,10 +56,10 @@ export function useVoiceInput({
 }): VoiceInput {
   const [available, setAvailable] = useState(false);
   const [recording, setRecording] = useState(false);
+  const [stoppingState, setStoppingState] = useState(false);
   // 麦克风开着（点停止后立即关麦克风，录音状态保持到识别完成）
   const [capturing, setCapturing] = useState(false);
   const [interim, setInterim] = useState("");
-  const [levels, setLevels] = useState<number[]>(() => Array(WAVE_BARS).fill(0));
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState<VoiceError | null>(null);
   const callbacks = useRef({ onStart, onFinal, onEnd });
@@ -88,9 +88,11 @@ export function useVoiceInput({
     sessionId.current = null;
     const pending = interimRef.current;
     interimRef.current = "";
+    pushedLevel.current = 0;
     setInterim("");
     if (pending) callbacks.current.onFinal(pending);
     setCapturing(false);
+    setStoppingState(false);
     setRecording(false);
     callbacks.current.onEnd?.();
   }, []);
@@ -131,6 +133,7 @@ export function useVoiceInput({
       unavailable();
       if (stopping.current === token) return;
       stopping.current = token;
+      setStoppingState(true);
       setCapturing(false);
       if (id) endSession(token, id);
       else finish(token);
@@ -162,6 +165,8 @@ export function useVoiceInput({
     },
   });
 
+  const getLevel = useCallback(() => readMic() ?? pushedLevel.current, [readMic]);
+
   useEffect(() => {
     let cancelled = false;
     getPlatform()
@@ -179,10 +184,10 @@ export function useVoiceInput({
     session.current = token;
     setError(null);
     setElapsed(0);
-    setLevels(Array(WAVE_BARS).fill(0));
     interimRef.current = "";
     pushedLevel.current = 0;
     callbacks.current.onStart?.();
+    setStoppingState(false);
     setRecording(true);
     setCapturing(true);
     const onEvent = (e: SpeechEvent) => {
@@ -212,31 +217,27 @@ export function useVoiceInput({
     const id = sessionId.current;
     if (!token || !id || stopping.current === token) return;
     stopping.current = token;
+    setStoppingState(true);
     // 采集按整块（2048 帧，16 kHz 下 128ms）交出音频：再采一块，让点停止前说的最后几个字也送进去，
     // 然后关麦克风，等已采的音频全部送达后再结束识别
     setTimeout(() => {
       if (session.current !== token) return;
       setCapturing(false);
       void audioSent.current.then(() => endSession(token, id));
-      // 识别收尾慢时不让录音胶囊一直关不掉（见 STOP_WAIT_MS）
+      // 识别收尾慢时不让录音界面一直关不掉（见 STOP_WAIT_MS）
       setTimeout(() => abandon(token, id), STOP_WAIT_MS);
     }, TAIL_MS);
   }, [abandon, endSession]);
 
-  // 录音中：波形与计时
+  // 录音中：计时（音量由画布按帧通过 getLevel 读取）
   useEffect(() => {
     if (!recording) return;
     const started = Date.now();
-    const wave = setInterval(() => {
-      const level = readMic() ?? pushedLevel.current;
-      setLevels((prev) => [...prev.slice(1), level]);
-    }, WAVE_STEP_MS);
     const clock = setInterval(() => setElapsed(Math.floor((Date.now() - started) / 1000)), 250);
     return () => {
-      clearInterval(wave);
       clearInterval(clock);
     };
-  }, [recording, readMic]);
+  }, [recording]);
 
   // 卸载时结束仍在进行的识别
   useEffect(
@@ -250,5 +251,15 @@ export function useVoiceInput({
     [],
   );
 
-  return { available, recording, interim, levels, elapsed, error, start, stop };
+  return {
+    available,
+    recording,
+    stopping: stoppingState,
+    interim,
+    elapsed,
+    error,
+    getLevel,
+    start,
+    stop,
+  };
 }
