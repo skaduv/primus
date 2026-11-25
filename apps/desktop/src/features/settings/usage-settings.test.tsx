@@ -54,6 +54,15 @@ describe("用量设置", () => {
     for (const label of [t.callCount, t.tokenUsage, t.cacheRate, t.cost]) {
       expect(screen.getByText(label)).toBeTruthy();
     }
+    expect(screen.getByText(t.periodLabels.month)).toBeTruthy();
+    const overview = screen.getByRole("region", { name: t.heatmap }).previousElementSibling;
+    const overviewRegion = overview ?? document.body;
+    const monthHeatmap = buildMockUsageHeatmap(
+      { range: "month", page: 0, tzOffsetMinutes: -new Date().getTimezoneOffset() },
+      NOW,
+    );
+    expect(overviewRegion.textContent).toContain(String(monthHeatmap.overview.calls));
+
     const chart = within(screen.getByRole("region", { name: t.heatmap }));
     expect(chart.getByRole("tablist", { name: t.viewModeLabel })).toBeTruthy();
     expect(chart.getByRole("list", { name: t.legendLabel })).toBeTruthy();
@@ -66,6 +75,25 @@ describe("用量设置", () => {
     fireEvent.mouseDown(grid);
     expect(grid.getAttribute("aria-selected")).toBe("true");
     fireEvent.mouseDown(ranges.getByRole("tab", { name: t.ranges.week }));
+    await screen.findByText(t.periodLabels.week);
+    await screen.findByText("Model 0");
+    const weekHeatmap = buildMockUsageHeatmap(
+      { range: "week", page: 0, tzOffsetMinutes: -new Date().getTimezoneOffset() },
+      NOW,
+    );
+    expect(overviewRegion.textContent).toContain(String(weekHeatmap.overview.calls));
+    expect(weekHeatmap.overview.calls).not.toBe(monthHeatmap.overview.calls);
+
+    fireEvent.mouseDown(ranges.getByRole("tab", { name: t.ranges.all }));
+    await screen.findByText(t.periodLabels.all);
+    const allHeatmap = buildMockUsageHeatmap(
+      { range: "all", page: 0, tzOffsetMinutes: -new Date().getTimezoneOffset() },
+      NOW,
+    );
+    expect(overviewRegion.textContent).toContain(String(allHeatmap.overview.calls));
+
+    fireEvent.mouseDown(ranges.getByRole("tab", { name: t.ranges.week }));
+    await screen.findByText(t.periodLabels.week);
     await screen.findByText("Model 0");
     expect(usageHeatmap).toHaveBeenLastCalledWith(
       expect.objectContaining({ range: "week", page: 0 }),
@@ -74,7 +102,7 @@ describe("用量设置", () => {
       expect.objectContaining({ range: "week", page: 0 }),
     );
     await act(async () => fireEvent.click(screen.getByRole("button", { name: t.refresh })));
-    expect(usageStats).toHaveBeenCalledTimes(3);
+    expect(usageStats).toHaveBeenCalledTimes(5);
   });
 
   it("每页最多 20 条，翻页时保留速度与缓存率，不再显示调用时间表头", async () => {

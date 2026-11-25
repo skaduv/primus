@@ -72,6 +72,13 @@ export interface UsageCost {
   estimated: boolean;
 }
 
+/** 上一等长周期的总览摘要（用于计算环比变化）。 */
+export interface UsageOverviewPrevious {
+  calls: number;
+  totalTokens: number | null;
+  cacheRate: number | null;
+}
+
 /** 范围汇总不受热力图分段和调用明细分页影响。 */
 export interface UsageOverview {
   calls: number;
@@ -81,8 +88,12 @@ export interface UsageOverview {
   totalTokens: number | null;
   /** 仅在有缓存数据的记录上，按输入 Token 加权。 */
   cacheRate: number | null;
+  /** 计入缓存命中率计算的缓存读取 Token 数。 */
+  cacheReadTokens?: number | null;
   /** 各币种分别汇总，不做汇率换算。 */
   costs: UsageCost[];
+  /** 相邻上一等长周期的摘要；`week` / `month` 且上一周期有数据时提供。 */
+  previous?: UsageOverviewPrevious;
 }
 
 export interface UsageHeatmapData {

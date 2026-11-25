@@ -50,16 +50,15 @@ function weekday(day: number): number {
   return (((day + 3) % 7) + 7) % 7;
 }
 
-/** 同一天的示例调用在热力图、总览和分页中保持一致。 */
-function mockPeriod(range: UsageRange, tzMinutes: number, now: number) {
-  const offset = Math.min(840, Math.max(-840, Math.trunc(tzMinutes))) * 60_000;
-  const localNow = now + offset;
-  const today = Math.floor(localNow / DAY_MS);
-  const nowHour = Math.floor((((localNow % DAY_MS) + DAY_MS) % DAY_MS) / HOUR_MS);
-  const historyStart = today - HISTORY_DAYS + 1;
-  const requestedStart = range === "all" ? historyStart : today - (range === "week" ? 6 : 29);
+/** 按本地自然日区间确定性地生成示例调用，便于当前周期与上一周期横向对比。 */
+function generateMockCalls(
+  startDay: number,
+  endDay: number,
+  offset: number,
+  now: number,
+): MockCall[] {
   const calls: MockCall[] = [];
-  for (let day = today; day >= requestedStart; day -= 1) {
+  for (let day = endDay; day >= startDay; day -= 1) {
     const wave = Math.abs(Math.sin(day * 27.61));
     const count = Math.floor(wave * (weekday(day) < 5 ? 24 : 8));
     // 让每日调用自然分布在上午、下午与晚间，保证一周(24×7)与一月(30×6)热力波形有真实作息层次
@@ -93,10 +92,22 @@ function mockPeriod(range: UsageRange, tzMinutes: number, now: number) {
       });
     }
   }
+  return calls;
+}
+
+/** 同一天的示例调用在热力图、总览和分页中保持一致。 */
+function mockPeriod(range: UsageRange, tzMinutes: number, now: number) {
+  const offset = Math.min(840, Math.max(-840, Math.trunc(tzMinutes))) * 60_000;
+  const localNow = now + offset;
+  const today = Math.floor(localNow / DAY_MS);
+  const nowHour = Math.floor((((localNow % DAY_MS) + DAY_MS) % DAY_MS) / HOUR_MS);
+  const historyStart = today - HISTORY_DAYS + 1;
+  const requestedStart = range === "all" ? historyStart : today - (range === "week" ? 6 : 29);
+  const calls = generateMockCalls(requestedStart, today, offset, now);
   const minAllStart = today - weekday(today) - (HEATMAP_PAGE_WEEKS - 1) * 7;
   const start =
     range === "all" ? Math.min(calls.at(-1)?.day ?? minAllStart, minAllStart) : requestedStart;
-  return { start, today, nowHour, calls };
+  return { start, today, nowHour, offset, calls };
 }
 
 function heatLevel(value: number, max: number): UsageHeatLevel {
@@ -116,7 +127,7 @@ function buildBreakdown(counts: Map<string, number> | undefined) {
     .sort((a, b) => b.value - a.value || a.name.localeCompare(b.name));
 }
 
-function buildOverview(calls: readonly MockCall[]): UsageOverview {
+function summarizeCalls(calls: readonly MockCall[]) {
   let successfulCalls = 0;
   let input = 0;
   let output = 0;
@@ -140,7 +151,27 @@ function buildOverview(calls: readonly MockCall[]): UsageOverview {
     outputTokens: calls.length ? output : null,
     totalTokens: calls.length ? input + output : null,
     cacheRate: cacheInput > 0 ? cached / cacheInput : null,
+    cacheReadTokens: cacheInput > 0 ? cached : null,
     costs: cost > 0 ? [{ amount: cost, currency: "USD", estimated: true }] : [],
+  };
+}
+
+function buildOverview(
+  calls: readonly MockCall[],
+  previousCalls?: readonly MockCall[],
+): UsageOverview {
+  const current = summarizeCalls(calls);
+  if (!previousCalls || previousCalls.length === 0) {
+    return current;
+  }
+  const prev = summarizeCalls(previousCalls);
+  return {
+    ...current,
+    previous: {
+      calls: prev.calls,
+      totalTokens: prev.totalTokens,
+      cacheRate: prev.cacheRate,
+    },
   };
 }
 
@@ -168,8 +199,18 @@ function finalizeCells(
 }
 
 export function buildMockUsageHeatmap(query: UsageHeatmapQuery, now: number): UsageHeatmapData {
-  const { start, today, nowHour, calls } = mockPeriod(query.range, query.tzOffsetMinutes, now);
-  const overview = buildOverview(calls);
+  const { start, today, nowHour, offset, calls } = mockPeriod(
+    query.range,
+    query.tzOffsetMinutes,
+    now,
+  );
+  const previousCalls =
+    query.range === "week"
+      ? generateMockCalls(start - 7, start - 1, offset, now)
+      : query.range === "month"
+        ? generateMockCalls(start - 30, start - 1, offset, now)
+        : undefined;
+  const overview = buildOverview(calls, previousCalls);
 
   if (query.range === "week") {
     const bucketModels = new Map<string, Map<string, number>>();

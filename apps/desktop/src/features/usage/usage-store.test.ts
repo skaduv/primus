@@ -34,10 +34,18 @@ describe("useUsageStore", () => {
     await get().setRange("all");
     expect(get().selectedDate).toBe("");
     expect(get().data?.range).toBe("all");
+    expect(get().data?.overview.calls).toBeGreaterThan(0);
     expect(get().calls?.page).toBe(0);
+    const allCalls = get().data?.overview.calls ?? 0;
+
+    await get().setRange("week");
+    expect(get().data?.range).toBe("week");
+    expect(get().data?.overview.calls).toBeLessThan(allCalls);
+
+    await get().setRange("all");
     await get().loadHeatmap(1);
     expect(get().data?.page).toBe(1);
-    expect(usageStats).toHaveBeenCalledTimes(4);
+    expect(usageStats).toHaveBeenCalledTimes(6);
   });
 
   it("快速切换范围时分别丢弃两个接口的过期响应", async () => {

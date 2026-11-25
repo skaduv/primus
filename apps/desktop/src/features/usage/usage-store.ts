@@ -54,8 +54,8 @@ export const useUsageStore = create<UsageStoreState>((set, get) => ({
 
   setRange: async (range) => {
     if (get().range === range) return;
-    set({ range, selectedDate: "", data: null, calls: null });
-    await get().loadAll();
+    set({ range, selectedDate: "", calls: null });
+    await Promise.all([get().loadHeatmap(0), get().loadCalls(0)]);
   },
 
   loadHeatmap: async (page = get().data?.page ?? 0) => {
