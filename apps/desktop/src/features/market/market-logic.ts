@@ -176,7 +176,7 @@ function nameKey(name: string): string {
   return name.toLowerCase();
 }
 
-function findInstalled(
+export function findInstalled(
   installed: ReadonlyMap<string, MarketInstalled>,
   kind: MarketKind,
   name: string,

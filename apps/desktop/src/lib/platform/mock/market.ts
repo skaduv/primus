@@ -149,6 +149,17 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
       const connector = kind === "plugin" ? pluginConnector(advertised?.mcp) : null;
       if (kind === "plugin" && advertised?.mcp && !connector)
         throw new PlatformError(strings.settings.market.statusHint.unsupported, MARKET_UNSUPPORTED);
+      const caseConflict = [...installed.values()].find(
+        (item) =>
+          item.kind === kind &&
+          item.name !== name &&
+          item.name.toLowerCase() === name.toLowerCase(),
+      );
+      if (caseConflict) {
+        throw new PlatformError(
+          `已安装大小写不同的条目“${caseConflict.name}”，请先卸载后再安装“${name}”`,
+        );
+      }
       const old = installed.get(name);
       const contractChanged =
         kind === "plugin" &&

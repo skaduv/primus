@@ -103,6 +103,40 @@ describe("设置页", () => {
     fireEvent.click(screen.getByRole("switch", { name: ssh.enable }));
     expect(create.matches(":disabled")).toBe(true);
   });
+
+  it("SSH 保存失败时在对话框内展示错误并保留草稿可直接重试", async () => {
+    let failOnce = true;
+    const settingsSet = vi.fn(async (partial: Record<string, unknown>) => {
+      if ("sshServers" in partial && failOnce) {
+        failOnce = false;
+        throw new Error("磁盘写入失败");
+      }
+    });
+    setPlatformForTesting({
+      settingsGet: async () => ({ advancedEnabled: true, sshServers: [] }),
+      settingsSet,
+    } as unknown as Platform);
+    render(<SettingsView />);
+    fireEvent.click(screen.getByRole("button", { name: t.groups.advanced }));
+    const ssh = t.ssh;
+    const create = await screen.findByRole("button", { name: ssh.create });
+    await waitFor(() => expect(create.matches(":disabled")).toBe(false));
+    fireEvent.click(create);
+
+    const dialog = screen.getByRole("dialog");
+    const form = within(dialog);
+    fireEvent.change(form.getByLabelText(ssh.name), { target: { value: "重试服务器" } });
+    fireEvent.change(form.getByLabelText(ssh.address), { target: { value: "retry.example.com" } });
+    fireEvent.change(form.getByLabelText(ssh.username), { target: { value: "ops" } });
+    fireEvent.click(form.getByRole("button", { name: ssh.add }));
+
+    expect((await form.findByRole("alert")).textContent).toContain("磁盘写入失败");
+    expect((form.getByLabelText(ssh.name) as HTMLInputElement).value).toBe("重试服务器");
+
+    fireEvent.click(form.getByRole("button", { name: ssh.add }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(await screen.findByRole("button", { name: /重试服务器/ })).toBeTruthy();
+  });
   afterEach(() => {
     useAppearanceStore.setState(initialAppearance);
     useAppStore.setState(initialAppState);

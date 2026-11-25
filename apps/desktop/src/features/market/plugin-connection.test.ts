@@ -206,4 +206,42 @@ describe("市场插件的远程连接", () => {
     expect((await file()).mcpServers[name]).toBeUndefined();
     expect(await p.marketEnvGet(name)).toEqual({});
   });
+
+  it("插件名称仅大小写不同时仍执行连接契约检查并拒绝创建重复安装", async () => {
+    const installedName = "Service-Plugin";
+    const indexName = "service-plugin";
+    const v1 = version(apiKey, "1.0.0");
+    const v2 = version({ ...apiKey, url: "https://second.example/mcp" }, "2.0.0");
+    const index = {
+      ...MOCK_MARKET_INDEX,
+      entries: [
+        {
+          name: installedName,
+          kind: "plugin" as const,
+          metadata: { labels: [] },
+          title: { zh: "服务" },
+          versions: [v1],
+        },
+        {
+          name: indexName,
+          kind: "plugin" as const,
+          metadata: { labels: [] },
+          title: { zh: "服务" },
+          versions: [v2],
+        },
+      ],
+    };
+    const p = { ...createMockPlatform(), ...createMockMarket({ index }) };
+    const inst = await installPlugin(p, installedName, v1, null);
+    await connectPlugin(p, inst, { Authorization: "fixture" });
+
+    const installSpy = vi.spyOn(p, "marketInstall");
+    await expect(installPlugin(p, indexName, v2, null)).rejects.toThrow(t.changed);
+    await expect(installPlugin(p, indexName, v2, inst)).rejects.toThrow(t.disconnectFirst);
+    expect(installSpy).not.toHaveBeenCalled();
+
+    await disconnectPlugin(p, inst);
+    await expect(installPlugin(p, indexName, v2, inst)).rejects.toThrow(installedName);
+    expect((await p.marketInstalledList()).map((item) => item.name)).toEqual([installedName]);
+  });
 });

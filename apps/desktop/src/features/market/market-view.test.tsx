@@ -925,4 +925,37 @@ describe("设置·能力中心页签", () => {
       window.history.replaceState(null, "", "/");
     }
   });
+
+  it("插件实际安装名与索引名大小写不同时，从详情抽屉卸载使用实际安装名并显示索引标题", async () => {
+    const market = createTestMarket({
+      index: { ...MOCK_MARKET_INDEX, entries: [plugin] },
+      installed: [
+        {
+          kind: "plugin",
+          name: "Sample-Plugin",
+          version: "1.0.0",
+          sha256: "a".repeat(64),
+          installedAt: 1,
+          source: "official",
+          dir: "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock\\plugins\\Sample-Plugin",
+          broken: false,
+          enabled: true,
+          installId: "inst-plugin-1",
+        },
+      ],
+    });
+    const uninstallSpy = vi.spyOn(market, "marketUninstall");
+    setupMarket("plugin", market);
+
+    const openBtn = await screen.findByRole("button", { name: "查看 示例插件 的详情" });
+    fireEvent.click(openBtn);
+    const drawer = within(await screen.findByRole("dialog"));
+    fireEvent.click(drawer.getByRole("button", { name: t.uninstall }));
+
+    const confirmDialog = within(await screen.findByRole("dialog", { name: /示例插件/ }));
+    fireEvent.click(confirmDialog.getByRole("button", { name: t.uninstallConfirmAction }));
+
+    await waitFor(() => expect(uninstallSpy).toHaveBeenCalledWith("plugin", "Sample-Plugin"));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });

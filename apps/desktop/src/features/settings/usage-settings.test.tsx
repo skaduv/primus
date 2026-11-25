@@ -160,7 +160,14 @@ describe("用量设置", () => {
           ...data.overview,
           calls: 0,
           successfulCalls: 0,
+          totalTokens: 1500,
+          cacheRate: 0.6,
           costs: [{ amount: 1.5, currency: "USD", estimated: false }],
+          previous: {
+            calls: 10,
+            totalTokens: 1000,
+            cacheRate: 0.4,
+          },
         },
       };
     });
@@ -169,11 +176,16 @@ describe("用量设置", () => {
     render(<UsageSettings />);
     expect(await screen.findByText(t.recordedCost)).toBeTruthy();
     expect(screen.queryByText(t.noCostData)).toBeNull();
+    expect(screen.getByText("↓ 100%").getAttribute("data-tooltip")).toBe(t.vsPrevious.month);
+    expect(screen.getByText("↑ 50%").getAttribute("data-tooltip")).toBe(t.vsPrevious.month);
+    expect(screen.getByText("↑ 20pp").getAttribute("data-tooltip")).toBe(t.vsPrevious.month);
 
     const ranges = within(screen.getByRole("tablist", { name: t.rangeLabel }));
     fireEvent.mouseDown(ranges.getByRole("tab", { name: t.ranges.week }));
     expect(await screen.findByText(t.loadFailed)).toBeTruthy();
-    expect(screen.queryByText(t.vsPrevious.week)).toBeNull();
+    expect(screen.queryByText("↓ 100%")).toBeNull();
+    expect(screen.queryByText("↑ 50%")).toBeNull();
+    expect(screen.queryByText("↑ 20pp")).toBeNull();
     expect(screen.getByText("1.50").closest("dd")?.className).toContain("opacity-55");
   });
 });

@@ -214,9 +214,11 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
     );
   }
 
+  const dialogOpen = enabled && selected !== null;
+
   return (
     <div className="flex flex-col gap-7">
-      {settingsError && <SettingsAlert message={settingsError} />}
+      {!dialogOpen && settingsError && <SettingsAlert message={settingsError} />}
 
       <fieldset
         disabled={!enabled}
@@ -277,7 +279,7 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
       </fieldset>
 
       <GlassDialog
-        open={enabled && selected !== null}
+        open={dialogOpen}
         onOpenChange={(openState) => {
           if (!openState && !submitting) close();
         }}
@@ -339,6 +341,7 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
                 />
               </div>
             )}
+            {settingsError && <SettingsAlert message={settingsError} />}
             {notice && (
               <p role="status" className="text-sm text-muted">
                 {notice}

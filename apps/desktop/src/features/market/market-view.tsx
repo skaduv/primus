@@ -49,6 +49,7 @@ import {
   categoryTitle,
   type EntryState,
   entryState,
+  findInstalled,
   type InstalledItem,
   type MarketFilter,
   type MarketSort,
@@ -207,7 +208,7 @@ export function MarketView({
       const index = indexRef.current;
       const templateFor = (inst: MarketInstalled) =>
         index?.entries
-          .find((e) => e.kind === "mcp" && e.name === inst.name)
+          .find((e) => e.kind === "mcp" && e.name.toLowerCase() === inst.name.toLowerCase())
           ?.versions.find((v) => v.version === inst.version)?.mcp;
       for (const name of staleServers(file.text, list, templateFor)) lost.add(name);
       setLostServers(lost);
@@ -335,15 +336,14 @@ export function MarketView({
   ) => {
     setActionError(null);
     setNotice(null);
-    const previous = installed.get(entry.name);
-    const prev = previous && previous.kind === entry.kind ? previous : null;
+    const prev = findInstalled(installed, entry.kind, entry.name);
     if (entry.kind === "mcp") {
       // 从卡片安装：用已保存的值；必填项没填时先打开详情让用户填写
       const platform = await getPlatform();
       let saved = values;
       if (!saved) {
         try {
-          saved = await platform.marketEnvGet(entry.name);
+          saved = await platform.marketEnvGet(prev?.name ?? entry.name);
         } catch (e) {
           if (Object.keys(version.mcp?.env ?? {}).length) {
             setDetail(entry.name);
@@ -426,10 +426,10 @@ export function MarketView({
     setNotice(null);
     try {
       const platform = await getPlatform();
-      const inst = installed.get(entry.name);
+      const inst = findInstalled(installed, entry.kind, entry.name);
       if (entry.kind === "mcp" && inst?.kind === "mcp") {
         await uninstallMarketMcp(platform, inst);
-        setTests(({ [entry.name]: _, ...rest }) => rest);
+        setTests(({ [inst.name]: _, ...rest }) => rest);
         setDetail(null);
         setNotice(fill(tm.uninstalled, { name: localized(entry.title) }));
       } else {
@@ -438,8 +438,9 @@ export function MarketView({
           await uninstallPlugin(platform, inst);
           setDetail(null);
         } else {
-          await platform.marketUninstall(entry.kind, entry.name);
-          setDetail((cur) => (cur === entry.name ? null : cur));
+          const actualName = inst?.name ?? entry.name;
+          await platform.marketUninstall(entry.kind, actualName);
+          setDetail((cur) => (cur?.toLowerCase() === actualName.toLowerCase() ? null : cur));
         }
         setNotice(fill(t.uninstalled, { name: localized(entry.title) }));
       }
@@ -541,6 +542,7 @@ export function MarketView({
     : null;
   const stateOf = (entry: MarketEntry) =>
     entryState(entry, installed, appVersion, { arch, missingServers: lostServers });
+  const detailState = detailEntry ? stateOf(detailEntry) : null;
   const patch = (p: Partial<Omit<ViewFilter, "query">>) => setFilter((f) => ({ ...f, ...p }));
 
   const showInstalledSection =
@@ -686,12 +688,22 @@ export function MarketView({
                   key={item.inst.name}
                   item={item}
                   active={active}
-                  busyAction={busy?.name === item.inst.name ? busy.action : null}
+                  busyAction={
+                    busy && busy.name.toLowerCase() === item.inst.name.toLowerCase()
+                      ? busy.action
+                      : null
+                  }
                   disabled={busy !== null}
-                  detailOpen={detail === item.inst.name}
+                  detailOpen={
+                    detail !== null && detail.toLowerCase() === item.inst.name.toLowerCase()
+                  }
                   onOpen={() => setDetail(item.inst.name)}
                   onToggleConnection={() =>
-                    setDetail(detail === item.inst.name ? null : item.inst.name)
+                    setDetail(
+                      detail !== null && detail.toLowerCase() === item.inst.name.toLowerCase()
+                        ? null
+                        : item.inst.name,
+                    )
                   }
                   onInstall={(v) => item.entry && void install(item.entry, v)}
                   onTogglePlugin={(displayName) => void togglePlugin(item.inst, displayName)}
@@ -858,16 +870,32 @@ export function MarketView({
         entry={detailEntry}
         runPluginAction={exclusive}
         pluginError={actionError}
-        state={detailEntry ? stateOf(detailEntry) : null}
-        busy={detailEntry !== null && busy?.name === detailEntry.name}
+        state={detailState}
+        busy={
+          detailEntry !== null &&
+          busy !== null &&
+          (busy.name === detailEntry.name || busy.name === detailState?.installed?.name)
+        }
         disabled={busy !== null}
         onClose={() => setDetail(null)}
         onInstall={(v, values) => detailEntry && void install(detailEntry, v, values)}
-        onUninstall={() => detailEntry && setPendingUninstall(detailEntry)}
+        onUninstall={() => {
+          if (!detailEntry) return;
+          const inst = detailState?.installed;
+          setPendingUninstall({
+            kind: inst?.kind ?? detailEntry.kind,
+            name: inst?.name ?? detailEntry.name,
+            title: detailEntry.title,
+          });
+        }}
         onTogglePlugin={(inst) =>
           detailEntry && void togglePlugin(inst, localized(detailEntry.title))
         }
-        test={detailEntry ? tests[detailEntry.name] : undefined}
+        test={
+          detailEntry
+            ? (tests[detailState?.installed?.name ?? detailEntry.name] ?? tests[detailEntry.name])
+            : undefined
+        }
         onTest={(inst) => void testConnection(inst)}
         onSaveEnv={(inst, version, values) =>
           detailEntry && void saveEnv(detailEntry, inst, version, values)
@@ -1427,7 +1455,7 @@ function EntryDetail({
     | null
   >(null);
   const [reload, setReload] = useState(0);
-  const entryName = open && isMcp ? entry.name : null;
+  const entryName = open && isMcp ? (inst?.name ?? entry.name) : null;
   // biome-ignore lint/correctness/useExhaustiveDependencies: reload 只用来触发重新读取
   useEffect(() => {
     if (!entryName) return;

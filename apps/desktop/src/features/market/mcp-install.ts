@@ -567,7 +567,7 @@ async function currentRecord(
  */
 function sameInstall(now: MarketInstalled | undefined, seen: MarketInstalled | null): boolean {
   if (!seen) return now === undefined;
-  if (!now || !!now.missing !== !!seen.missing) return false;
+  if (!now || now.name !== seen.name || !!now.missing !== !!seen.missing) return false;
   if (seen.missing) return true;
   return now.version === seen.version && now.dir === seen.dir && now.installId === seen.installId;
 }
@@ -620,11 +620,15 @@ async function installLocked(
   // 排队期间同名条目可能已被安装、修复、卸载或换了版本：按锁内读到的记录确认界面上的状态仍成立
   // （如两次修复同一条 missing 记录，第二次不会把第一次修好的安装当作全新安装覆盖、失败时再卸载掉）
   const allInstalled = await platform.marketInstalledList();
-  const now = allInstalled.find((i) => i.kind === "mcp" && i.name === entry.name);
+  const mcps = allInstalled.filter((i) => i.kind === "mcp");
+  const key = entry.name.toLowerCase();
+  const now =
+    mcps.find((i) => i.name === entry.name) ?? mcps.find((i) => i.name.toLowerCase() === key);
   if (!sameInstall(now, previous)) throw new Error(t.changed);
   const cur = now ?? null;
+  const envKey = cur?.name ?? entry.name;
   // 没给值（沿用已保存的）：用锁内读到的，排队期间别处保存的新值不会被旧值覆盖；读不出就不动任何东西
-  const values = given ?? (await platform.marketEnvGet(entry.name));
+  const values = given ?? (await platform.marketEnvGet(envKey));
   const missing = missingRequiredEnv(template, values);
   if (missing.length) throw new Error(fill(t.missingEnv, { names: missing.join("、") }));
   const rawSaved = envValues(template, values);
@@ -634,7 +638,7 @@ async function installLocked(
       ? (rebaseEnvValues(rawSaved, migrationSources(cur), cur.dir) ?? rawSaved)
       : rawSaved;
   // 值能否存进 env.json（含整个文件的上限）由薄壳在换文件之前校验：装好新版本才被拒绝会让更新停在半路
-  await platform.marketEnvCheck(entry.name, saved);
+  await platform.marketEnvCheck(envKey, saved);
   // 先确认没有同名的手写服务器（用户级与共享的 ~/.agents/mcp.json），写进去也不超过 mcp.json 的大小上限，
   // 免得装好文件才发现写不进 mcp.json（missing 记录的条目也算自己的）
   const before = await platform.mcpConfigRead();
@@ -678,7 +682,7 @@ async function installLocked(
   const installed =
     resume && cur ? cur : await platform.marketInstall("mcp", entry.name, version.version);
   try {
-    await platform.marketEnvSet(entry.name, saved);
+    await platform.marketEnvSet(installed.name, saved);
     // 补写的是中断的保存值（configEnvOnly）：只改 env，保留用户自加的变量；补写中断的安装或更新：按新模板整体重写
     // 启动字段（旧版本声明、新版本不再要的变量随之去掉）
     await updateMcpJson(platform, (text, file) => {
@@ -690,7 +694,7 @@ async function installLocked(
         ? applyMarketEnv(text, installed, template, saved)
         : applyMarketServer(text, installed, template, saved);
     });
-    const done = await platform.marketConfigMark(entry.name, installed.installId ?? "", false);
+    const done = await platform.marketConfigMark(installed.name, installed.installId ?? "", false);
     let test: McpTestResult | null = null;
     try {
       test = await testMarketMcp(platform, serverName(done));
