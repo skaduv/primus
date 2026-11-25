@@ -172,6 +172,34 @@ function hasPackageFor(v: MarketVersion, arch: MarketArch | null | undefined): b
   return v.packages?.[arch] !== undefined;
 }
 
+function nameKey(name: string): string {
+  return name.toLowerCase();
+}
+
+function findInstalled(
+  installed: ReadonlyMap<string, MarketInstalled>,
+  kind: MarketKind,
+  name: string,
+): MarketInstalled | null {
+  const exact = installed.get(name);
+  if (exact && exact.kind === kind) return exact;
+  const key = nameKey(name);
+  for (const item of installed.values()) {
+    if (item.kind === kind && nameKey(item.name) === key) return item;
+  }
+  return null;
+}
+
+function hasServerName(set: ReadonlySet<string> | undefined, name: string): boolean {
+  if (!set || set.size === 0) return false;
+  if (set.has(name)) return true;
+  const key = nameKey(name);
+  for (const item of set) {
+    if (nameKey(item) === key) return true;
+  }
+  return false;
+}
+
 /** 条目的状态：`appVersion` 为 null（版本未知）时只看范围是否合法 */
 export function entryState(
   entry: MarketEntry,
@@ -189,8 +217,7 @@ export function entryState(
     ),
   };
   const target = recommendedVersion(usable, appVersion);
-  const mine = installed.get(entry.name);
-  const inst = mine && mine.kind === entry.kind ? mine : null;
+  const inst = findInstalled(installed, entry.kind, entry.name);
   if (inst) {
     // 配置待写且文件完好时优先补写已安装版本（不换包、保留用户自加 env），补写后再提供索引推荐版本的更新；
     // 索引里已找不到该版本、或文件损坏 / 丢失时退回兼容的推荐版本重新安装
@@ -198,7 +225,7 @@ export function entryState(
       const current = entry.versions.find((v) => v.version === inst.version) ?? null;
       return { status: "broken", target: current ?? target, installed: inst };
     }
-    if (inst.broken || inst.missing || options.missingServers?.has(inst.name))
+    if (inst.broken || inst.missing || hasServerName(options.missingServers, inst.name))
       return { status: "broken", target, installed: inst };
     if (target && compareSemVer(target.version, inst.version) > 0)
       return { status: "update", target, installed: inst };
@@ -239,6 +266,8 @@ export interface PartitionedKindEntries {
   totalInstalled: number;
   /** 未安装的当前类别市场条目（已按分类、query、sort 筛选排序） */
   marketEntries: MarketEntry[];
+  /** 当前类别在市场索引中的总上架数（含已安装项） */
+  totalMarketCatalog: number;
   /** 当前类别中尚未安装的市场条目总数（不受搜索、分类过滤影响） */
   totalMarketAvailable: number;
   /** 未安装市场条目实际用到的分类键（按索引声明顺序） */
@@ -286,14 +315,25 @@ export function partitionKindEntries(
   options: EntryStateOptions = {},
 ): PartitionedKindEntries {
   const entriesOfKind = index ? index.entries.filter((e) => e.kind === kind) : [];
-  const entryByName = new Map(entriesOfKind.map((e) => [e.name, e]));
+  const entryByKey = new Map(entriesOfKind.map((e) => [nameKey(e.name), e]));
   const installedList = [...installed.values()].filter((e) => e.kind === kind);
-  const installedNames = new Set(installedList.map((e) => e.name));
+  const installedKeys = new Set(installedList.map((e) => nameKey(e.name)));
 
   const allInstalledItems: InstalledItem[] = installedList.map((inst) => {
-    const entry = entryByName.get(inst.name) ?? null;
-    const state = entry ? entryState(entry, installed, appVersion, options) : null;
-    return { inst, entry, state };
+    const entry = entryByKey.get(nameKey(inst.name)) ?? null;
+    if (entry) {
+      return { inst, entry, state: entryState(entry, installed, appVersion, options) };
+    }
+    const localBroken =
+      inst.broken ||
+      inst.missing ||
+      inst.configPending ||
+      hasServerName(options.missingServers, inst.name);
+    return {
+      inst,
+      entry: null,
+      state: localBroken ? { status: "broken", target: null, installed: inst } : null,
+    };
   });
 
   allInstalledItems.sort((a, b) => {
@@ -313,12 +353,13 @@ export function partitionKindEntries(
       installedItems,
       totalInstalled: allInstalledItems.length,
       marketEntries: [],
+      totalMarketCatalog: 0,
       totalMarketAvailable: 0,
       availableCategories: [],
     };
   }
 
-  const uninstalledPool = entriesOfKind.filter((e) => !installedNames.has(e.name));
+  const uninstalledPool = entriesOfKind.filter((e) => !installedKeys.has(nameKey(e.name)));
   const usedCatSet = new Set(
     uninstalledPool.map((e) => e.metadata.category).filter((c): c is string => !!c),
   );
@@ -333,12 +374,13 @@ export function partitionKindEntries(
     ...filter,
     category: effectiveCategory,
     kind,
-  }).filter((e) => !installedNames.has(e.name));
+  }).filter((e) => !installedKeys.has(nameKey(e.name)));
 
   return {
     installedItems,
     totalInstalled: allInstalledItems.length,
     marketEntries,
+    totalMarketCatalog: entriesOfKind.length,
     totalMarketAvailable: uninstalledPool.length,
     availableCategories,
   };

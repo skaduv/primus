@@ -16,6 +16,13 @@ import { Dialog } from "radix-ui";
 import { type MouseEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useExternalLinkConfirm } from "@/components/external-link-confirm";
 import { Icon } from "@/components/icons";
+import {
+  GlassDialog,
+  GlassDialogClose,
+  GlassDialogContent,
+  GlassDialogDescription,
+  GlassDialogTitle,
+} from "@/components/ui/glass-dialog";
 import { Tooltip } from "@/components/ui/tooltip";
 import {
   getPlatform,
@@ -98,6 +105,11 @@ interface Loaded {
   fetch: MarketIndexFetch;
 }
 
+type BusyState = {
+  name: string;
+  action: "install" | "uninstall" | "other";
+};
+
 const cardInstallPillClass =
   "inline-flex h-7 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full bg-black/[0.06] px-3 text-xs font-medium text-fg transition-[background-color,color,transform] duration-150 enabled:hover:bg-fg enabled:hover:text-surface enabled:active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/45 disabled:cursor-not-allowed disabled:opacity-45 motion-reduce:transition-none dark:bg-white/[0.1] dark:enabled:hover:bg-fg dark:enabled:hover:text-surface";
 
@@ -133,7 +145,11 @@ export function MarketView({
   });
   const [searchOpen, setSearchOpen] = useState(false);
   const [installedExpanded, setInstalledExpanded] = useState(false);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busy, setBusy] = useState<BusyState | null>(null);
+  const [pendingUninstall, setPendingUninstall] = useState<Pick<
+    MarketEntry,
+    "kind" | "name" | "title"
+  > | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<{ title: string; message: string } | null>(null);
   const [detail, setDetail] = useState<string | null>(null);
@@ -293,10 +309,14 @@ export function MarketView({
   }, [refreshTrigger, active]);
 
   /** 一次只做一个安装、卸载或保存：在第一次 await 之前同步加锁，连点不会开出第二个操作 */
-  const exclusive = async (name: string, fn: () => Promise<void>) => {
+  const exclusive = async (
+    name: string,
+    fn: () => Promise<void>,
+    action: BusyState["action"] = "other",
+  ) => {
     if (acting.current) return;
     acting.current = true;
-    setBusy(name);
+    setBusy({ name, action });
     try {
       await fn();
     } finally {
@@ -306,7 +326,7 @@ export function MarketView({
   };
 
   const install = (entry: MarketEntry, version: MarketVersion, values?: Record<string, string>) =>
-    exclusive(entry.name, () => installNow(entry, version, values));
+    exclusive(entry.name, () => installNow(entry, version, values), "install");
 
   const installNow = async (
     entry: MarketEntry,
@@ -341,7 +361,7 @@ export function MarketView({
         setNotice(fill(tm.fillFirst, { name: localized(entry.title) }));
         return;
       }
-      setBusy(entry.name);
+      setBusy({ name: entry.name, action: "install" });
       try {
         const declared = Object.keys(version.mcp?.env ?? {}).length > 0;
         const { installed: inst, test } = await installMarketMcp(
@@ -370,7 +390,7 @@ export function MarketView({
       }
       return;
     }
-    setBusy(entry.name);
+    setBusy({ name: entry.name, action: "install" });
     try {
       const platform = await getPlatform();
       const inst =
@@ -399,7 +419,7 @@ export function MarketView({
   };
 
   const uninstall = (entry: Pick<MarketEntry, "kind" | "name" | "title">) =>
-    exclusive(entry.name, () => uninstallNow(entry));
+    exclusive(entry.name, () => uninstallNow(entry), "uninstall");
 
   const uninstallNow = async (entry: Pick<MarketEntry, "kind" | "name" | "title">) => {
     setActionError(null);
@@ -505,6 +525,7 @@ export function MarketView({
     installedItems,
     totalInstalled,
     marketEntries,
+    totalMarketCatalog,
     totalMarketAvailable,
     availableCategories,
   } = partition;
@@ -514,7 +535,9 @@ export function MarketView({
   const browsing = !hasQuery && effectiveCategory === null;
 
   const detailEntry = active
-    ? (index?.entries.find((e) => e.kind === kind && e.name === detail) ?? null)
+    ? (index?.entries.find(
+        (e) => e.kind === kind && e.name.toLowerCase() === (detail ?? "").toLowerCase(),
+      ) ?? null)
     : null;
   const stateOf = (entry: MarketEntry) =>
     entryState(entry, installed, appVersion, { arch, missingServers: lostServers });
@@ -527,9 +550,7 @@ export function MarketView({
     canCollapseInstalled && !installedExpanded
       ? installedItems.slice(0, INSTALLED_COLLAPSE_LIMIT)
       : installedItems;
-  const marketTrulyEmpty = Boolean(
-    index && totalMarketAvailable === 0 && totalInstalled === 0 && browsing,
-  );
+  const marketCatalogEmpty = Boolean(index && totalMarketCatalog === 0 && browsing);
   const searchEmpty = Boolean(
     hasQuery &&
       installedItems.length === 0 &&
@@ -665,7 +686,7 @@ export function MarketView({
                   key={item.inst.name}
                   item={item}
                   active={active}
-                  busy={busy === item.inst.name}
+                  busyAction={busy?.name === item.inst.name ? busy.action : null}
                   disabled={busy !== null}
                   detailOpen={detail === item.inst.name}
                   onOpen={() => setDetail(item.inst.name)}
@@ -675,7 +696,7 @@ export function MarketView({
                   onInstall={(v) => item.entry && void install(item.entry, v)}
                   onTogglePlugin={(displayName) => void togglePlugin(item.inst, displayName)}
                   onUninstall={() =>
-                    void uninstall({
+                    setPendingUninstall({
                       kind: item.inst.kind,
                       name: item.inst.name,
                       title: item.entry?.title ?? { zh: item.inst.name },
@@ -688,6 +709,19 @@ export function MarketView({
           )}
         </section>
       )}
+
+      {loadError &&
+        (!index ? (
+          <div className="settings-card flex flex-col items-start gap-3 rounded-2xl p-4">
+            <SettingsAlert message={loadError} className="w-full" />
+            <button type="button" className={settingsButtonClass} onClick={() => void load(true)}>
+              <Icon name="retry" size="xs" />
+              {t.retry}
+            </button>
+          </div>
+        ) : (
+          <SettingsAlert message={loadError} />
+        ))}
 
       {searchEmpty ? (
         <div className="settings-card flex flex-col items-center gap-2.5 rounded-2xl px-6 py-10 text-center">
@@ -709,7 +743,7 @@ export function MarketView({
             {t.clearSearch}
           </button>
         </div>
-      ) : marketTrulyEmpty ? (
+      ) : marketCatalogEmpty ? (
         <div className="settings-card flex flex-col items-center gap-2 rounded-2xl px-6 py-12 text-center">
           <span
             aria-hidden
@@ -776,19 +810,7 @@ export function MarketView({
           </div>
 
           {!index ? (
-            loadError ? (
-              <div className="settings-card flex flex-col items-start gap-3 rounded-2xl p-4">
-                <SettingsAlert message={loadError} className="w-full" />
-                <button
-                  type="button"
-                  className={settingsButtonClass}
-                  onClick={() => void load(true)}
-                >
-                  <Icon name="retry" size="xs" />
-                  {t.retry}
-                </button>
-              </div>
-            ) : (
+            !loadError && (
               <div
                 role="status"
                 className="settings-card flex items-center justify-center gap-2 rounded-2xl px-4 py-10 text-sm text-muted"
@@ -797,38 +819,36 @@ export function MarketView({
                 <span>{t.loading}</span>
               </div>
             )
+          ) : totalMarketCatalog > 0 &&
+            totalMarketAvailable === 0 &&
+            totalInstalled > 0 &&
+            browsing ? (
+            <div className="settings-card flex items-center justify-center gap-2 rounded-2xl px-4 py-6 text-xs text-muted">
+              <Icon name="check-circle" size="sm" className="text-success" />
+              <span>{t.allInstalled[kind]}</span>
+            </div>
+          ) : marketEntries.length > 0 ? (
+            <ul
+              aria-label={t.marketTitle}
+              className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2"
+            >
+              {marketEntries.map((entry) => (
+                <MarketCard
+                  key={entry.name}
+                  index={index}
+                  entry={entry}
+                  state={stateOf(entry)}
+                  busy={busy?.name === entry.name}
+                  disabled={busy !== null}
+                  onOpen={() => setDetail(entry.name)}
+                  onInstall={(v) => void install(entry, v)}
+                />
+              ))}
+            </ul>
           ) : (
-            <>
-              {loadError && <SettingsAlert message={loadError} />}
-              {totalMarketAvailable === 0 && totalInstalled > 0 && browsing ? (
-                <div className="settings-card flex items-center justify-center gap-2 rounded-2xl px-4 py-6 text-xs text-muted">
-                  <Icon name="check-circle" size="sm" className="text-success" />
-                  <span>{t.allInstalled[kind]}</span>
-                </div>
-              ) : marketEntries.length > 0 ? (
-                <ul
-                  aria-label={t.marketTitle}
-                  className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2"
-                >
-                  {marketEntries.map((entry) => (
-                    <MarketCard
-                      key={entry.name}
-                      index={index}
-                      entry={entry}
-                      state={stateOf(entry)}
-                      busy={busy === entry.name}
-                      disabled={busy !== null}
-                      onOpen={() => setDetail(entry.name)}
-                      onInstall={(v) => void install(entry, v)}
-                    />
-                  ))}
-                </ul>
-              ) : (
-                <div className="settings-card flex items-center justify-center rounded-2xl px-4 py-8 text-xs text-muted">
-                  {t.empty}
-                </div>
-              )}
-            </>
+            <div className="settings-card flex items-center justify-center rounded-2xl px-4 py-8 text-xs text-muted">
+              {t.empty}
+            </div>
           )}
         </section>
       )}
@@ -839,11 +859,11 @@ export function MarketView({
         runPluginAction={exclusive}
         pluginError={actionError}
         state={detailEntry ? stateOf(detailEntry) : null}
-        busy={detailEntry !== null && busy === detailEntry.name}
+        busy={detailEntry !== null && busy?.name === detailEntry.name}
         disabled={busy !== null}
         onClose={() => setDetail(null)}
         onInstall={(v, values) => detailEntry && void install(detailEntry, v, values)}
-        onUninstall={() => detailEntry && void uninstall(detailEntry)}
+        onUninstall={() => detailEntry && setPendingUninstall(detailEntry)}
         onTogglePlugin={(inst) =>
           detailEntry && void togglePlugin(inst, localized(detailEntry.title))
         }
@@ -853,6 +873,47 @@ export function MarketView({
           detailEntry && void saveEnv(detailEntry, inst, version, values)
         }
       />
+
+      <GlassDialog
+        open={pendingUninstall !== null}
+        onOpenChange={(openState) => {
+          if (!openState) setPendingUninstall(null);
+        }}
+      >
+        <GlassDialogContent>
+          {pendingUninstall && (
+            <>
+              <GlassDialogTitle>
+                {fill(t.uninstallConfirmTitle, { name: localized(pendingUninstall.title) })}
+              </GlassDialogTitle>
+              <GlassDialogDescription>
+                {pendingUninstall.kind === "mcp"
+                  ? fill(tm.uninstallConfirm, { name: localized(pendingUninstall.title) })
+                  : t.uninstallConfirmBody}
+              </GlassDialogDescription>
+              <div className="mt-5 flex items-center justify-end gap-2">
+                <GlassDialogClose asChild>
+                  <button type="button" className={settingsButtonClass}>
+                    {t.cancel}
+                  </button>
+                </GlassDialogClose>
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  className={settingsDangerButtonClass}
+                  onClick={() => {
+                    const target = pendingUninstall;
+                    setPendingUninstall(null);
+                    void uninstall(target);
+                  }}
+                >
+                  {t.uninstallConfirmAction}
+                </button>
+              </div>
+            </>
+          )}
+        </GlassDialogContent>
+      </GlassDialog>
     </div>
   );
 }
@@ -1033,7 +1094,7 @@ function PluginToggle({
 function InstalledRow({
   item,
   active,
-  busy,
+  busyAction,
   disabled,
   detailOpen,
   onOpen,
@@ -1045,7 +1106,7 @@ function InstalledRow({
 }: {
   item: InstalledItem;
   active: boolean;
-  busy: boolean;
+  busyAction: BusyState["action"] | null;
   disabled: boolean;
   detailOpen: boolean;
   onOpen: () => void;
@@ -1105,13 +1166,17 @@ function InstalledRow({
         </div>
 
         <div className="relative z-10 flex shrink-0 items-center gap-1">
-          {busy ? (
+          {busyAction ? (
             <span
               role="status"
               className="inline-flex h-7 items-center gap-1.5 px-1.5 text-xs text-muted"
             >
               <Icon name="loader" size="xs" className="session-spinner" />
-              {inst.kind === "plugin" ? tp.busy : t.uninstalling}
+              {busyAction === "uninstall"
+                ? t.uninstalling
+                : busyAction === "install"
+                  ? t.installing
+                  : tp.busy}
             </span>
           ) : (
             <>

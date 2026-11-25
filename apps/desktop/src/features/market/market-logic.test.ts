@@ -260,4 +260,40 @@ describe("已安装与市场互斥分区（partitionKindEntries）", () => {
     expect(hitOffline.installedItems.map((i) => i.inst.name)).toEqual(["custom-tool"]);
     expect(hitOffline.marketEntries).toEqual([]);
   });
+
+  it("忽略大小写关联已安装条目与索引条目，且离线时仍识别 MCP 配置损坏", () => {
+    const idx = index();
+    const mixedCaseInstalled = new Map<string, MarketInstalled>([
+      ["Weekly-Report", skillInst("Weekly-Report", "1.0.0")],
+    ]);
+    const part = partitionKindEntries(
+      "skill",
+      idx,
+      mixedCaseInstalled,
+      { query: "", category: null, sort: "recommended" },
+      "0.1.6",
+    );
+    expect(part.installedItems[0]?.entry?.name).toBe("weekly-report");
+    expect(part.installedItems[0]?.state?.status).toBe("update");
+    expect(part.marketEntries.some((e) => e.name === "weekly-report")).toBe(false);
+    expect(part.totalMarketCatalog).toBe(6);
+
+    const offlineMcp = new Map<string, MarketInstalled>([
+      ["amap-weather", { ...skillInst("amap-weather", "1.0.0"), kind: "mcp" }],
+      ["ok-mcp", { ...skillInst("ok-mcp", "1.0.0"), kind: "mcp" }],
+    ]);
+    const offlinePart = partitionKindEntries(
+      "mcp",
+      null,
+      offlineMcp,
+      { query: "", category: null, sort: "recommended" },
+      null,
+      { missingServers: new Set(["amap-weather"]) },
+    );
+    expect(offlinePart.installedItems[0]?.inst.name).toBe("amap-weather");
+    expect(offlinePart.installedItems[0]?.state).toMatchObject({
+      status: "broken",
+      target: null,
+    });
+  });
 });

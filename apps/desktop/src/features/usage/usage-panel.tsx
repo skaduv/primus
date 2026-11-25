@@ -143,7 +143,9 @@ export function UsagePanel() {
             data={data}
             viewMode={viewMode}
             selectedDate={selectedDate}
-            onSelectDate={(date) => void setSelectedDate(date)}
+            onSelectDate={(date) => {
+              if (data?.range === range) void setSelectedDate(date);
+            }}
           />
 
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">

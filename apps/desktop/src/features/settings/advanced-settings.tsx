@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Icon } from "@/components/icons";
 import {
   GlassDialog,
@@ -29,19 +29,14 @@ const empty = { name: "", address: "", port: "22", username: "" };
 
 type ServerDraft = Omit<SshServerConfig, "id">;
 
-function hasWhitespaceOrControl(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x20 || code === 0x7f) return true;
-  }
-  return false;
-}
+const SAFE_HOST_PATTERN = /^[A-Za-z0-9._:[\]-]+$/;
+const SAFE_USER_PATTERN = /^[A-Za-z0-9._@+-]+$/;
 
 function validateEndpoint(
   draft: Pick<ServerDraft, "address" | "port" | "username">,
 ): { ok: true; address: string; port: string; username: string } | { ok: false; error: string } {
   const address = draft.address.trim();
-  if (!address || address.startsWith("-") || hasWhitespaceOrControl(address)) {
+  if (!address || address.startsWith("-") || !SAFE_HOST_PATTERN.test(address)) {
     return { ok: false, error: t.invalidAddress };
   }
   const portText = draft.port.trim();
@@ -53,7 +48,7 @@ function validateEndpoint(
     return { ok: false, error: t.invalidPort };
   }
   const username = draft.username.trim();
-  if (!username || username.startsWith("-") || hasWhitespaceOrControl(username)) {
+  if (!username || username.startsWith("-") || !SAFE_USER_PATTERN.test(username)) {
     return { ok: false, error: t.invalidUsername };
   }
   return { ok: true, address, port: String(portNum), username };
@@ -99,11 +94,13 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
   const [notice, setNotice] = useState("");
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const dialogSessionRef = useRef(0);
   const creating = selected === "new";
   const editingServer = selected && selected !== "new" ? selected : null;
 
   useEffect(() => {
     if (!enabled) {
+      dialogSessionRef.current += 1;
       setSelected(null);
       setPassword("");
       setNotice("");
@@ -112,6 +109,7 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
   }, [enabled]);
 
   function close() {
+    dialogSessionRef.current += 1;
     setSelected(null);
     setPassword("");
     setNotice("");
@@ -119,6 +117,7 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
   }
 
   function open(server: SshServerConfig | "new") {
+    dialogSessionRef.current += 1;
     setDraft(
       server === "new"
         ? empty
@@ -138,8 +137,7 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
   async function saveServers(next: SshServerConfig[]): Promise<boolean> {
     setSubmitting(true);
     try {
-      await patchSettings({ sshServers: next });
-      return !useSettingsStore.getState().error;
+      return await patchSettings({ sshServers: next });
     } finally {
       setSubmitting(false);
     }
@@ -159,9 +157,10 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
       setNotice(validated.error);
       return false;
     }
+    const session = dialogSessionRef.current;
     const updated: SshServerConfig = { id: editingServer.id, ...validated.value };
     const ok = await saveServers(servers.map((s) => (s.id === editingServer.id ? updated : s)));
-    if (ok) {
+    if (ok && session === dialogSessionRef.current) {
       setSelected(updated);
       setDraft(validated.value);
       setNotice(t.saved);
@@ -176,18 +175,20 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
       setNotice(validated.error);
       return;
     }
+    const session = dialogSessionRef.current;
     if (creating) {
       const ok = await saveServers([...servers, { ...validated.value, id: crypto.randomUUID() }]);
-      if (ok) close();
+      if (ok && session === dialogSessionRef.current) close();
       return;
     }
     if (editingServer && isDirty) {
       const updated: SshServerConfig = { id: editingServer.id, ...validated.value };
       const ok = await saveServers(servers.map((s) => (s.id === editingServer.id ? updated : s)));
       if (!ok) {
-        setPassword("");
+        if (session === dialogSessionRef.current) setPassword("");
         return;
       }
+      if (session !== dialogSessionRef.current) return;
       setSelected(updated);
       setDraft(validated.value);
     }
@@ -278,7 +279,7 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
       <GlassDialog
         open={enabled && selected !== null}
         onOpenChange={(openState) => {
-          if (!openState) close();
+          if (!openState && !submitting) close();
         }}
       >
         <GlassDialogContent>
@@ -305,6 +306,7 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
                   id={prefix + field}
                   className={fieldClass}
                   value={draft[field]}
+                  disabled={submitting}
                   required
                   type={field === "port" ? "number" : "text"}
                   min={field === "port" ? 1 : undefined}
@@ -330,6 +332,7 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
                   id={`${prefix}password`}
                   type="password"
                   value={password}
+                  disabled={submitting}
                   autoComplete="off"
                   className={fieldClass}
                   onChange={(event) => setPassword(event.target.value)}

@@ -2178,13 +2178,8 @@ html.window-effects.solid-window body {
   }
   .settings-nav-icon-pop,
   .settings-pane-in,
-  .settings-popover-in,
-  .market-drawer-in,
-  .market-search-in {
+  .settings-popover-in {
     animation: none;
-  }
-  .market-card {
-    transition: none;
   }
 }
 
@@ -2229,6 +2224,16 @@ html.window-effects.solid-window body {
 
 .market-search-in {
   animation: market-search-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .market-drawer-in,
+  .market-search-in {
+    animation: none;
+  }
+  .market-card {
+    transition: none;
+  }
 }
 
 /* 用量热力图暗色悬浮明细卡片：深炭黑表面、细腻亮边与高对比阴影 */

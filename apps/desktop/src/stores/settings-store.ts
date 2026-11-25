@@ -45,7 +45,7 @@ interface SettingsStoreState extends PersistedSettings {
       permissionMode?: PermissionMode;
       autoCompaction?: boolean;
     },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
 }
 
 const VALID_MODEL_MODES = new Set<string>(["automatic", "manual"]);
@@ -170,6 +170,7 @@ export const useSettingsStore = create<SettingsStoreState>()((set, get) => ({
       await platform.settingsSet(partial as Record<string, unknown>);
       pendingSaves--;
       set({ saving: pendingSaves > 0 });
+      return true;
     } catch (e) {
       pendingSaves--;
       const rollback: Partial<PersistedSettings> = {};
@@ -185,6 +186,7 @@ export const useSettingsStore = create<SettingsStoreState>()((set, get) => ({
       });
       if (stillOwns("permissionMode")) useAppStore.getState().setPermissionMode(prevPerm);
       if (stillOwns("autoCompaction")) useAppStore.getState().setAutoCompaction(prevCompact);
+      return false;
     }
   },
 }));

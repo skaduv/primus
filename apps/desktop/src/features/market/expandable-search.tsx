@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef } from "react";
+import { type FocusEvent, useEffect, useId, useRef } from "react";
 import { Icon } from "@/components/icons";
 import { Tooltip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
@@ -37,13 +37,21 @@ export function ExpandableSearch({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const wasExpanded = useRef(expanded);
+  const userOpenedRef = useRef(false);
 
   useEffect(() => {
-    if (expanded && !wasExpanded.current && open) {
+    if (expanded && !wasExpanded.current && userOpenedRef.current) {
       inputRef.current?.focus();
     }
+    userOpenedRef.current = false;
     wasExpanded.current = expanded;
-  }, [expanded, open]);
+  }, [expanded]);
+
+  const handleContainerBlur = (e: FocusEvent<HTMLElement>) => {
+    const next = e.relatedTarget as Node | null;
+    if (next && containerRef.current?.contains(next)) return;
+    if (!value.trim()) onOpenChange(false);
+  };
 
   if (!expanded) {
     return (
@@ -54,7 +62,10 @@ export function ExpandableSearch({
           aria-label={label}
           aria-expanded={false}
           disabled={disabled}
-          onClick={() => onOpenChange(true)}
+          onClick={() => {
+            userOpenedRef.current = true;
+            onOpenChange(true);
+          }}
           className={cn(
             settingsIconButtonClass,
             "bg-surface shadow-[0_1px_2px_rgb(0_0_0/0.05)] ring-1 ring-inset ring-black/[0.08] dark:bg-white/[0.07] dark:shadow-none dark:ring-white/[0.1]",
@@ -84,18 +95,15 @@ export function ExpandableSearch({
         value={value}
         disabled={disabled}
         onChange={(e) => onChange(e.currentTarget.value)}
+        onBlur={handleContainerBlur}
         onKeyDown={(e) => {
           if (e.key === "Escape") {
+            if (e.nativeEvent.isComposing) return;
             e.preventDefault();
             onChange("");
             onOpenChange(false);
             requestAnimationFrame(() => triggerRef.current?.focus());
           }
-        }}
-        onBlur={(e) => {
-          const next = e.relatedTarget as Node | null;
-          if (next && containerRef.current?.contains(next)) return;
-          if (!value.trim()) onOpenChange(false);
         }}
         className={cn(settingsInputClass, "h-8 py-1 pr-7 pl-8 text-xs")}
       />
@@ -103,6 +111,7 @@ export function ExpandableSearch({
         type="button"
         aria-label={value ? clearLabel : closeLabel}
         onMouseDown={(e) => e.preventDefault()}
+        onBlur={handleContainerBlur}
         onClick={() => {
           if (value) {
             onChange("");

@@ -141,13 +141,21 @@ fn cost_table() -> &'static HashMap<String, ModelCost> {
     })
 }
 
-/// 规范化模型 ID（与生成脚本的 normalizeModelId 一致）。
+/// 规范化模型 ID（与生成脚本的 normalizeModelId 一致，用于能力查表）。
 pub(crate) fn normalize_model_id(id: &str) -> String {
     let s = id.trim().to_lowercase();
     let s = s.strip_prefix('~').unwrap_or(&s);
     let s = s.rsplit('/').next().unwrap_or(s);
     let s = s.split(':').next().unwrap_or(s);
     s.replace(['.', '_'], "-")
+}
+
+/// 价格查表专用 ID 规范化：保留 `:batch` 等付费档位后缀，仅把 `.` `_` `:` 统一成 `-`。
+fn normalize_cost_model_id(id: &str) -> String {
+    let s = id.trim().to_lowercase();
+    let s = s.strip_prefix('~').unwrap_or(&s);
+    let s = s.rsplit('/').next().unwrap_or(s);
+    s.replace(['.', '_', ':'], "-")
 }
 
 /// 可去掉的末尾后缀：推理强度、思考开关、档位、别名与渠道变体（只用于查表）。
@@ -207,7 +215,7 @@ fn strip_suffix(key: &str) -> Option<String> {
     strip_date_suffix(key)
 }
 
-/// 价格查找可去掉的末尾后缀：只含推理强度、思考开关与时间别名，不剥离会改变定价档位的 `pro` / `mini` / `flash` / `batch` 等。
+/// 价格查找可去掉的末尾后缀：只含推理强度、思考开关与时间别名，不剥离会改变定价档位的 `pro` / `mini` / `flash` / `batch` / `highspeed` 等。
 const COST_VARIANT_SUFFIXES: &[&str] = &[
     "xhigh",
     "high",
@@ -223,13 +231,27 @@ const COST_VARIANT_SUFFIXES: &[&str] = &[
     "latest",
     "preview",
     "exp",
-    "highspeed",
 ];
 
 /// 会改变定价档位或版本的末尾词，价格逐段去尾时不跨越它们。
 const PRICE_TIER_SEGMENTS: &[&str] = &[
-    "pro", "mini", "nano", "lite", "flash", "flashx", "turbo", "plus", "ultra", "batch", "fast",
-    "spark", "codex", "free", "air", "prime",
+    "pro",
+    "mini",
+    "nano",
+    "lite",
+    "flash",
+    "flashx",
+    "turbo",
+    "plus",
+    "ultra",
+    "batch",
+    "fast",
+    "highspeed",
+    "spark",
+    "codex",
+    "free",
+    "air",
+    "prime",
 ];
 
 fn strip_cost_suffix(key: &str) -> Option<String> {
@@ -399,7 +421,7 @@ pub(crate) fn lookup_cost(id: &str) -> Option<ModelCost> {
         return None;
     }
     let costs = cost_table();
-    let mut key = normalize_model_id(id);
+    let mut key = normalize_cost_model_id(id);
     if let Some(cost) = costs.get(&key) {
         return Some(cost.clone());
     }
@@ -653,9 +675,15 @@ mod tests {
             (kimi_fast.input, kimi_fast.output, kimi_fast.cache_read),
             (4.0, 20.0, 0.2)
         );
-        // 未单独定价的高速变体退到主模型价格
-        assert_eq!(lookup_cost("glm-5.3-highspeed"), lookup_cost("glm-5.3"));
-        assert_eq!(lookup_cost("zai/glm-5.4-highspeed"), lookup_cost("glm-5.4"));
+        // 未知高速变体不得回退到标准价
+        assert_eq!(lookup_cost("kimi-k3-highspeed"), None);
+        assert_eq!(lookup_cost("glm-5.3-highspeed"), None);
+        assert_eq!(lookup_cost("zai/glm-5.4-highspeed"), None);
+
+        // 保留冒号后的付费档位标记（`:batch` 命中批处理价，不误套标准价）
+        let gpt54_batch = lookup_cost("gpt-5.4:batch").unwrap();
+        assert_eq!(Some(&gpt54_batch), lookup_cost("gpt-5-4-batch").as_ref());
+        assert_eq!((gpt54_batch.input, gpt54_batch.output), (1.25, 7.5));
 
         let ds = lookup_cost("deepseek-v4.1-flash").unwrap();
         assert_eq!((ds.input, ds.output, ds.cache_read), (0.3, 1.2, 0.006));

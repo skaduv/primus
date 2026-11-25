@@ -122,6 +122,8 @@ describe("设置·能力中心·Skills 市场（ADR 0024）", () => {
     expect(document.querySelector("[role=dialog] script")).toBeNull();
     expect(dialog.getByText(/<script>alert\(1\)<\/script>/)).toBeTruthy();
     fireEvent.click(dialog.getByRole("button", { name: t.uninstall }));
+    const confirm = within(await screen.findByRole("dialog"));
+    fireEvent.click(confirm.getByRole("button", { name: t.uninstallConfirmAction }));
     expect(await screen.findByText(/已卸载“周报撰写”/)).toBeTruthy();
 
     // 卸载后回到下方市场
@@ -399,6 +401,12 @@ describe("设置·能力中心·独立插件（ADR 0024 M3）", () => {
     fireEvent.click(screen.getByRole("button", { name: t.refresh }));
     expect(await screen.findByText(t.plugin.otherInstalled)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "卸载 sample-plugin" }));
+    const cancelDialog = within(await screen.findByRole("dialog"));
+    fireEvent.click(cancelDialog.getByRole("button", { name: t.cancel }));
+    expect(await platform.marketInstalledList()).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "卸载 sample-plugin" }));
+    const confirmDialog = within(await screen.findByRole("dialog"));
+    fireEvent.click(confirmDialog.getByRole("button", { name: t.uninstallConfirmAction }));
     expect(await screen.findByText(/已卸载“sample-plugin”/)).toBeTruthy();
     expect(await platform.marketInstalledList()).toEqual([]);
   });
@@ -446,6 +454,8 @@ describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {
     expect(await dialog.findByText(/已连接 · 2 个工具/)).toBeTruthy();
 
     fireEvent.click(dialog.getByRole("button", { name: t.uninstall }));
+    const confirm = within(await screen.findByRole("dialog"));
+    fireEvent.click(confirm.getByRole("button", { name: t.uninstallConfirmAction }));
     expect(await screen.findByText(/已卸载“高德天气”：mcp\.json 条目/)).toBeTruthy();
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect((await mcpJson(platform))["amap-weather"]).toBeUndefined();
@@ -844,5 +854,75 @@ describe("设置·能力中心页签", () => {
     fireEvent.mouseDown(screen.getByRole("tab", { name: tabs.skills }));
     await card("Word 文档");
     expect(screen.queryByRole("button", { name: "查看 示例插件 的详情" })).toBeNull();
+  });
+
+  it("断网搜索无命中时仍保留加载失败提示与重试按钮；目录空上架时即使有本地已安装也不提示均已安装", async () => {
+    setupMarket("skill", {
+      ...createTestMarket({
+        offline: true,
+        installed: [
+          {
+            kind: "skill",
+            name: "offline-only",
+            version: "1.0.0",
+            sha256: "a".repeat(64),
+            installedAt: 1,
+            source: "official",
+            dir: "C:\\x\\offline-only",
+            broken: false,
+          },
+        ],
+      }),
+    });
+    expect(await screen.findByRole("button", { name: t.retry })).toBeTruthy();
+    const search = openSearchBox();
+    fireEvent.change(search, { target: { value: "不存在的技能" } });
+    expect(await screen.findByText(t.empty)).toBeTruthy();
+    expect(screen.getByRole("button", { name: t.retry })).toBeTruthy();
+
+    setPlatformForTesting({
+      ...createMockPlatform(),
+      ...createTestMarket({
+        index: { ...MOCK_MARKET_INDEX, entries: [] },
+        installed: [
+          {
+            kind: "skill",
+            name: "offline-only",
+            version: "1.0.0",
+            sha256: "a".repeat(64),
+            installedAt: 1,
+            source: "official",
+            dir: "C:\\x\\offline-only",
+            broken: false,
+          },
+        ],
+      }),
+    });
+    render(<CapabilitySettings />);
+    expect(await screen.findByText(t.emptyMarkets.skill)).toBeTruthy();
+    expect(screen.queryByText(t.allInstalled.skill)).toBeNull();
+  });
+
+  it("切换页签恢复已保存搜索词时，焦点保持在页签上而不被搜索框抢走", async () => {
+    window.history.replaceState(null, "", "/settings/?group=capabilities");
+    try {
+      setPlatformForTesting({ ...createMockPlatform(), ...createTestMarket() });
+      render(<CapabilitySettings />);
+      await card("周报撰写");
+
+      const search = openSearchBox();
+      fireEvent.change(search, { target: { value: "周报" } });
+      const mcpTab = screen.getByRole("tab", { name: tabs.mcp });
+      fireEvent.mouseDown(mcpTab);
+      expect(screen.queryByRole("searchbox")).toBeNull();
+
+      const skillsTab = screen.getByRole("tab", { name: tabs.skills });
+      skillsTab.focus();
+      fireEvent.mouseDown(skillsTab);
+      expect((await screen.findByRole("searchbox")).getAttribute("value")).toBe("周报");
+      expect(document.activeElement).toBe(skillsTab);
+    } finally {
+      window.history.replaceState(null, "", "/");
+    }
   });
 });

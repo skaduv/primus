@@ -74,6 +74,10 @@ describe("设置页", () => {
     fireEvent.click(form.getByRole("button", { name: ssh.add }));
     expect(screen.getByRole("status").textContent).toBe(ssh.invalidAddress);
 
+    fireEvent.change(form.getByLabelText(ssh.address), { target: { value: "host;id" } });
+    fireEvent.click(form.getByRole("button", { name: ssh.add }));
+    expect(screen.getByRole("status").textContent).toBe(ssh.invalidAddress);
+
     fireEvent.change(form.getByLabelText(ssh.address), { target: { value: "test.example.com" } });
     fireEvent.click(form.getByRole("button", { name: ssh.add }));
     const serverRow = await screen.findByRole("button", { name: /测试服务器/ });

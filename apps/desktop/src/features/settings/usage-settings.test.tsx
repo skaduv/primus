@@ -149,4 +149,31 @@ describe("用量设置", () => {
     fireEvent.click(screen.getByRole("button", { name: t.clearDate }));
     expect(await screen.findByText("Model 0")).toBeTruthy();
   });
+
+  it("切换范围失败保留旧快照时继续置灰且不显示新范围环比；非估算实测费用不显示暂无计费记录", async () => {
+    const usageHeatmap = vi.fn(async (query: UsageHeatmapQuery) => {
+      if (query.range === "week") throw new Error("boom");
+      const data = buildMockUsageHeatmap(query, NOW);
+      return {
+        ...data,
+        overview: {
+          ...data.overview,
+          calls: 0,
+          successfulCalls: 0,
+          costs: [{ amount: 1.5, currency: "USD", estimated: false }],
+        },
+      };
+    });
+    const usageStats = vi.fn(async ({ page }: UsageCallsQuery) => ({ calls: [], page, total: 0 }));
+    setPlatformForTesting({ usageHeatmap, usageStats } as unknown as Platform);
+    render(<UsageSettings />);
+    expect(await screen.findByText(t.recordedCost)).toBeTruthy();
+    expect(screen.queryByText(t.noCostData)).toBeNull();
+
+    const ranges = within(screen.getByRole("tablist", { name: t.rangeLabel }));
+    fireEvent.mouseDown(ranges.getByRole("tab", { name: t.ranges.week }));
+    expect(await screen.findByText(t.loadFailed)).toBeTruthy();
+    expect(screen.queryByText(t.vsPrevious.week)).toBeNull();
+    expect(screen.getByText("1.50").closest("dd")?.className).toContain("opacity-55");
+  });
 });

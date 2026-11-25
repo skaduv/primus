@@ -55,9 +55,11 @@ describe("设置保存", () => {
   });
 
   it("单个请求失败时回滚本次修改", async () => {
+    settingsSet.mockResolvedValueOnce(undefined);
+    expect(await useSettingsStore.getState().patch({ minimizeToTray: true })).toBe(true);
     settingsSet.mockRejectedValueOnce(new Error("x"));
-    await useSettingsStore.getState().patch({ minimizeToTray: true });
-    expect(useSettingsStore.getState().minimizeToTray).toBe(false);
+    expect(await useSettingsStore.getState().patch({ minimizeToTray: false })).toBe(false);
+    expect(useSettingsStore.getState().minimizeToTray).toBe(true);
   });
 
   it("读取设置时过滤历史内置示例服务器，只保留用户保存的配置", async () => {

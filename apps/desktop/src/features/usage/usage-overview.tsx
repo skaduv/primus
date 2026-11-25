@@ -240,9 +240,15 @@ export function UsageOverviewCards({
 }) {
   const overview = data?.overview;
   const prev = overview?.previous;
-  const dimmed = loading && data?.range !== range;
+  const rangeMismatch = data !== null && data.range !== range;
+  const dimmed = rangeMismatch || (loading && data === null);
+  const snapshotRange = !rangeMismatch && data ? data.range : undefined;
   const vsLabel =
-    range === "week" ? t.vsPrevious.week : range === "month" ? t.vsPrevious.month : undefined;
+    snapshotRange === "week"
+      ? t.vsPrevious.week
+      : snapshotRange === "month"
+        ? t.vsPrevious.month
+        : undefined;
 
   const calls = overview?.calls ?? null;
   const success = overview?.successfulCalls ?? null;
@@ -289,7 +295,7 @@ export function UsageOverviewCards({
         t.avgPerCall.replace("{cost}", formatCost({ ...cost, amount: cost.amount / calls })),
       );
     }
-    return parts.length > 0 ? parts.join(" · ") : t.noCostData;
+    return parts.length > 0 ? parts.join(" · ") : t.recordedCost;
   })();
 
   return (
@@ -298,7 +304,7 @@ export function UsageOverviewCards({
         index={0}
         label={t.callCount}
         icon="activity"
-        delta={callsDelta}
+        delta={rangeMismatch ? null : callsDelta}
         deltaLabel={vsLabel}
         dimmed={dimmed}
         visual={<ActivitySparkline data={data} />}
@@ -321,7 +327,7 @@ export function UsageOverviewCards({
         index={1}
         label={t.tokenUsage}
         icon="layers"
-        delta={tokensDelta}
+        delta={rangeMismatch ? null : tokensDelta}
         deltaLabel={vsLabel}
         dimmed={dimmed}
         footer={
@@ -375,7 +381,7 @@ export function UsageOverviewCards({
         index={2}
         label={t.cacheRate}
         icon="bolt"
-        delta={cacheDelta}
+        delta={rangeMismatch ? null : cacheDelta}
         deltaLabel={vsLabel}
         dimmed={dimmed}
         visual={<CacheRingGauge rate={cacheRate} />}
