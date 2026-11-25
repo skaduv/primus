@@ -75,14 +75,17 @@ pub(crate) fn models_json(
                     context_window: m.context_window,
                     max_tokens: m.max_tokens,
                 });
-                json!({
-                    "id": m.id,
-                    "name": m.name,
-                    "reasoning": m.reasoning,
-                    "input": m.input,
-                    "contextWindow": m.context_window,
-                    "maxTokens": m.max_tokens,
-                })
+                let mut entry = Map::new();
+                entry.insert("id".into(), Value::String(m.id.clone()));
+                entry.insert("name".into(), Value::String(m.name.clone()));
+                entry.insert("reasoning".into(), Value::Bool(m.reasoning));
+                entry.insert("input".into(), json!(m.input));
+                entry.insert("contextWindow".into(), json!(m.context_window));
+                entry.insert("maxTokens".into(), json!(m.max_tokens));
+                if let Some(cost) = crate::model_catalog::lookup_cost(&m.id) {
+                    entry.insert("cost".into(), json!(cost));
+                }
+                Value::Object(entry)
             })
             .collect();
         out.insert(
@@ -1066,6 +1069,53 @@ mod tests {
             json!({ "providers": {} })
         );
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn models_json_includes_official_cost_for_known_models() {
+        let s = store(vec![provider(
+            "ioply",
+            Api::OpenAiResponses,
+            &[
+                "glm-5.4",
+                "deepseek-v4.1-flash",
+                "kimi-k3.1-pro",
+                "gpt-5.4",
+                "my-private-model",
+            ],
+        )]);
+        let (text, _) = models_json(&s, |_| true, |id| format!("!cmd {id}"));
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let models = v["providers"]["ioply"]["models"].as_array().unwrap();
+        assert_eq!(
+            models[0]["cost"],
+            json!({ "input": 1.4, "output": 4.4, "cacheRead": 0.26, "cacheWrite": 0.0 })
+        );
+        assert_eq!(
+            models[1]["cost"],
+            json!({ "input": 0.3, "output": 1.2, "cacheRead": 0.006, "cacheWrite": 0.0 })
+        );
+        assert_eq!(
+            models[2]["cost"],
+            json!({ "input": 2.0, "output": 10.0, "cacheRead": 0.2, "cacheWrite": 0.0 })
+        );
+        assert_eq!(
+            models[3]["cost"],
+            json!({
+                "input": 2.5,
+                "output": 15.0,
+                "cacheRead": 0.25,
+                "cacheWrite": 0.0,
+                "tiers": [{
+                    "inputTokensAbove": 272000,
+                    "input": 5.0,
+                    "output": 22.5,
+                    "cacheRead": 0.5,
+                    "cacheWrite": 0.0
+                }]
+            })
+        );
+        assert!(models[4].get("cost").is_none(), "未知模型不写 cost");
     }
 
     #[test]
