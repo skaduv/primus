@@ -111,7 +111,7 @@ const REFERENCES_ANSWER = [
 ].join("\n");
 
 /** 为一次 prompt 生成完整事件序列 */
-/** 消息里带 `#写入` 时，工具调用换成 write（相对路径 notes.md），用于检查一轮结束后的自动预览 */
+/** 消息里带 `#写入` 时，工具调用换成 write（相对路径 notes.md），用于检查写入文件后不会自动打开预览 */
 export const WRITE_TAG = "#写入";
 
 export function promptScenario(prompt: string, now: number): ScenarioResult {

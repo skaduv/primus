@@ -23,8 +23,6 @@ import { useMediaQuery } from "@/components/theme/appearance-controller";
 import { GlassButton } from "@/components/ui/glass-button";
 import { Tooltip } from "@/components/ui/tooltip";
 import { usePreviewRequest } from "@/features/files/preview-request";
-import { showPreview } from "@/features/files/preview-store";
-import { lastWrittenFile } from "@/features/files/written-file";
 import { useAttentionAlerts } from "@/features/notifications/use-attention-alerts";
 import { type ChatTab, useSessionsStore } from "@/features/sessions/sessions-store";
 import { useSessionDefaultWorkspace } from "@/features/sessions/use-default-workspace";
@@ -61,7 +59,6 @@ import {
 } from "./composer-menus";
 import { ContextButton } from "./context-card";
 import type { ErrorActions } from "./error-card";
-import { resolveFileRefPath } from "./file-ref";
 import { FileRefBase } from "./file-ref-actions";
 import { ThinkingIndicator } from "./message-content";
 import { type IndexItem, MessageIndex } from "./message-index";
@@ -897,27 +894,6 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
   useEffect(() => {
     if (!submitting && !runningRef.current) sendResume();
   }, [submitting]);
-
-  // 一轮结束（运行中 → 空闲）：把 Agent 这一轮最后写出的文件在右栏打开预览。
-  // 在后台标签结束的轮次先记下，切回该标签时再预览；新一轮开始时作废。
-  const activeTabId = useSessionsStore((s) => s.activeTabId);
-  const wasRunning = useRef(false);
-  const pendingPreview = useRef(false);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: 只在运行状态或当前标签变化时判断
-  useEffect(() => {
-    const finished = wasRunning.current && !state.running;
-    wasRunning.current = state.running;
-    if (state.running) {
-      pendingPreview.current = false;
-      return;
-    }
-    if (finished) pendingPreview.current = true;
-    if (!pendingPreview.current || (tabId !== undefined && tabId !== activeTabId)) return;
-    pendingPreview.current = false;
-    const written = lastWrittenFile(state.messages);
-    const path = written && resolveFileRefPath(written, fileRefBase);
-    if (path) showPreview(path);
-  }, [state.running, activeTabId]);
 
   // 任务完成、需要确认或回答时的系统通知与提示音（ADR 0023）
   useAttentionAlerts(state, tabId);
