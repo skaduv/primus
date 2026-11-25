@@ -57,6 +57,7 @@ import {
   type ScenarioStep,
   steerRecords,
 } from "./scenario";
+import { mockSubagentTranscript } from "./subagent";
 import { buildMockUsageHeatmap, buildMockUsageStats } from "./usage";
 
 // 浏览器预览用的 mock 平台（第 16.1.1 节）：不依赖 Tauri 与 Rust，
@@ -1103,6 +1104,13 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
       const absolute = mockAbsolutePath(path);
       const name = absolute.split(/[\\/]/).pop() ?? "image.png";
       return `C:\\Users\\demo\\Downloads\\${name}`;
+    },
+    // 浏览器预览没有子会话文件：返回一段示例过程（只校验路径格式）
+    subagentTranscript: async (path) => {
+      mockAbsolutePath(path);
+      if (!/[\\/]artifacts[\\/]subagents[\\/]/.test(path) || !path.endsWith(".jsonl"))
+        throw new Error("只能查看子 Agent 的过程记录");
+      return mockSubagentTranscript();
     },
     notificationSettingsGet: async () => ({ ...notificationSettings }),
     notificationSettingsSet: async (next) => {

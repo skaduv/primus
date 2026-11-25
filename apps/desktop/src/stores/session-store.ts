@@ -11,6 +11,7 @@ import type {
   PreviewData,
   RpcResponse,
   SessionStats,
+  SubagentsData,
   TodoItem,
   ToolResult,
 } from "@primus/protocol";
@@ -23,6 +24,7 @@ import {
   normalizeTodoItems,
   PLAN_WIDGET,
   PREVIEW_WIDGET,
+  SUBAGENTS_WIDGET,
   TODO_WIDGET,
 } from "@primus/protocol";
 import { produce } from "immer";
@@ -121,6 +123,11 @@ export interface SessionState {
   ask?: AskData;
   /** 待办清单（primus-plan 的 todo 工具，经 setWidget("primus:todo") 推送；整体替换） */
   todos: TodoItem[];
+  /**
+   * 本会话正在排队或运行的子 Agent（primus-subagent 经 setWidget("primus:subagents") 推送；整体替换，ADR 0025）。
+   * 只给唇条显示活跃数；卡片状态以工具结果的 details 为准
+   */
+  subagents: SubagentsData["active"];
   /** 自动压缩开关（get_state 的 autoCompactionEnabled；切换时乐观更新，set_auto_compaction 失败回滚）。Core 的全局持久设置 */
   autoCompaction?: boolean;
   /**
@@ -162,6 +169,7 @@ export const initialSessionState: SessionState = {
   toolRuns: {},
   uiRequests: [],
   todos: [],
+  subagents: [],
   compacting: false,
   steering: [],
 };
@@ -323,6 +331,22 @@ function applyPlanWidget(draft: SessionState, key: string, lines: string[] | und
   else if (data !== undefined) console.warn(`忽略 ${key}：数据缺少 phase`);
 }
 
+/** `primus:subagents`：整体替换；缺省 widgetLines 或数据不合法时清空（只影响唇条显示） */
+function applySubagentsWidget(draft: SessionState, key: string, lines: string[] | undefined): void {
+  const data =
+    lines === undefined
+      ? undefined
+      : (parsePrimusData(key, lines)?.data as Partial<SubagentsData> | undefined);
+  const active = Array.isArray(data?.active) ? data.active : [];
+  draft.subagents = active.filter(
+    (a): a is SubagentsData["active"][number] =>
+      !!a &&
+      typeof a.id === "string" &&
+      typeof a.name === "string" &&
+      (a.status === "queued" || a.status === "running"),
+  );
+}
+
 /** 即发即弃的 setWidget：只处理前端认识的 `primus:*` 主题，其余忽略 */
 function applyWidget(draft: SessionState, key: string, lines: string[] | undefined): void {
   if (key === ASK_WIDGET) {
@@ -342,6 +366,10 @@ function applyWidget(draft: SessionState, key: string, lines: string[] | undefin
   }
   if (key === PREVIEW_WIDGET) {
     applyPreviewWidget(draft, key, lines);
+    return;
+  }
+  if (key === SUBAGENTS_WIDGET) {
+    applySubagentsWidget(draft, key, lines);
     return;
   }
   if (key !== CONTEXT_STATS_WIDGET) return;

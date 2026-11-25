@@ -6,7 +6,7 @@ import contextStats from "./context-stats/index.ts";
 import primusContinue from "./continue/index.ts";
 import guard from "./guard/index.ts";
 import imagegen from "./imagegen/index.ts";
-import primus, { modules } from "./index.ts";
+import primus, { childModules, modules } from "./index.ts";
 import narrate from "./narrate/index.ts";
 import plan from "./plan/index.ts";
 import preview from "./preview/index.ts";
@@ -50,5 +50,15 @@ describe("primus-bundle 扩展入口", () => {
 
   it("工厂可被 Core 调用：依次注册各模块不抛错", () => {
     expect(() => primus({})).not.toThrow();
+  });
+
+  it("子 Agent 进程只注册 guard、auth（分配了联网工具时加 web），不注册 checkpoint 等其他扩展", () => {
+    expect(childModules({ PRIMUS_SUBAGENT: "1" })).toEqual([guard, auth]);
+    expect(childModules({ PRIMUS_SUBAGENT: "1", PRIMUS_SUBAGENT_WEB: "1" })).toEqual([
+      guard,
+      auth,
+      web,
+    ]);
+    expect(childModules({ PRIMUS_SUBAGENT: "1" })).not.toContain(checkpoint);
   });
 });

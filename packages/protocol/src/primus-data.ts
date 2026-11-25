@@ -456,3 +456,100 @@ export interface WebSettings {
   /** 允许 AI 联网搜索与读取网页（默认开） */
   enabled: boolean;
 }
+
+// ---------- primus-subagent：子 Agent（技术方案第 14.1 节、ADR 0025） ----------
+
+/** 子 Agent 工具名（primus-subagent 注册的自定义工具） */
+export const SUBAGENT_TOOL = "subagent";
+/** 本会话正在运行的子 Agent（只给唇条显示活跃计数与摘要；卡片以工具结果的 details 为准） */
+export const SUBAGENTS_WIDGET = "primus:subagents";
+
+/** 子 Agent 可用的只读工具（默认全部给） */
+export const SUBAGENT_READ_TOOLS = ["read", "grep", "find", "ls"] as const;
+/** 子 Agent 可申请的修改文件工具 */
+export const SUBAGENT_EDIT_TOOLS = ["edit", "write"] as const;
+/** 子 Agent 可申请的命令工具 */
+export const SUBAGENT_COMMAND_TOOLS = ["bash", "powershell"] as const;
+/** 子 Agent 可申请的全部工具（白名单）；联网工具即 WEB_TOOLS */
+export const SUBAGENT_TOOLS = [
+  ...SUBAGENT_READ_TOOLS,
+  WEBSEARCH_TOOL,
+  WEBFETCH_TOOL,
+  ...SUBAGENT_EDIT_TOOLS,
+  ...SUBAGENT_COMMAND_TOOLS,
+] as const;
+export type SubagentToolName = (typeof SUBAGENT_TOOLS)[number];
+
+/** 每个会话同时运行的子 Agent 上限（可在设置里调低，不能调高） */
+export const SUBAGENT_MAX_CONCURRENCY = 3;
+
+/**
+ * 子 Agent 的状态：queued 排队等空位；running 运行中；done 完成；failed 失败（原因在 error）；
+ * cancelled 用户停止；timeout 超过时长上限；limit 超过工具回合上限（已有结论作为部分结果返回）
+ */
+export type SubagentStatus =
+  | "queued"
+  | "running"
+  | "done"
+  | "failed"
+  | "cancelled"
+  | "timeout"
+  | "limit";
+
+/** 子 Agent 调用过的一次工具（卡片的过程摘要） */
+export interface SubagentStep {
+  tool: string;
+  /** 一行摘要：路径、命令或关键词 */
+  summary: string;
+  /** 运行中为 true；结束后缺省 */
+  running?: boolean;
+  isError?: boolean;
+}
+
+/** 子 Agent 的累计用量（与 Usage 同口径） */
+export interface SubagentUsage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  /** 费用合计（美元） */
+  cost: number;
+  /** 模型调用次数 */
+  turns: number;
+}
+
+/** subagent 工具的 details（tool_execution_update 实时推送，结束后随工具结果落盘） */
+export interface SubagentDetails {
+  v: 1;
+  /** 本次调用的 toolCallId */
+  id: string;
+  /** 简短名称（模型给的 name，没有时取任务首行） */
+  name: string;
+  task: string;
+  status: SubagentStatus;
+  /** 子 Agent 实际可用的工具 */
+  tools: string[];
+  /** `<渠道 ID>/<模型 ID>` */
+  model?: string;
+  thinking?: string;
+  /** 最近的工具调用（最多 SUBAGENT_MAX_STEPS 条，更早的只计入 stepCount） */
+  steps: SubagentStep[];
+  /** 调用过的工具总数 */
+  stepCount: number;
+  usage: SubagentUsage;
+  /** 完整过程（子会话 JSONL）的绝对路径，位于 `users/<SID>/artifacts/subagents/` 下 */
+  transcript?: string;
+  /** Unix 毫秒 */
+  startedAt?: number;
+  endedAt?: number;
+  /** 失败原因（给用户看） */
+  error?: string;
+}
+
+/** details.steps 保留的最近工具调用数 */
+export const SUBAGENT_MAX_STEPS = 20;
+
+/** `primus:subagents` 的 data：本会话正在排队或运行的子 Agent */
+export interface SubagentsData {
+  active: { id: string; name: string; status: "queued" | "running"; currentTool?: string }[];
+}

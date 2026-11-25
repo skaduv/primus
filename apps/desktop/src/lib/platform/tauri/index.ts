@@ -34,6 +34,7 @@ export function createTauriPlatform(): Platform {
     dialogPickFolder: () => call("dialogPickFolder"),
     dialogPickFiles: () => call("dialogPickFiles"),
     imageSave: (path) => call("imageSave", { path }),
+    subagentTranscript: (path) => call("subagentTranscript", { path }),
     webSettingsGet: () => call("webSettingsGet"),
     webSettingsSet: (enabled) => call("webSettingsSet", { enabled }),
     notificationSettingsGet: () => call("notificationSettingsGet"),

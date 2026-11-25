@@ -14,14 +14,25 @@
 // 当前模式经 setWidget("primus:mode") 告知前端。
 // 计划模式（primus-plan 经 plan/gate.ts 打开只读开关）压过上面三种模式：修改文件一律拒绝，命令按只读分类器
 // 放行 / 拒绝 / 询问（询问时不提供“始终允许”），其他未声明只读的工具询问（decidePlan）。
+// 子 Agent（subagent，ADR 0025）：只读 / 联网的直接放行；申请修改文件或命令时计划模式下拒绝（不起进程），
+// 每次询问模式下申请命令时先确认一次，其余交给子进程里的 guard 按实际操作逐次把关（decideSubagent）。
+// 本进程是子 Agent 时（PRIMUS_SUBAGENT=1）以父会话的权限模式启动，“始终允许”只在本子任务内有效。
 
 import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { IMAGEGEN_TOOL, WEB_TOOLS } from "@primus/protocol";
+import {
+  IMAGEGEN_TOOL,
+  SUBAGENT_COMMAND_TOOLS,
+  SUBAGENT_EDIT_TOOLS,
+  SUBAGENT_TOOL,
+  WEB_TOOLS,
+} from "@primus/protocol";
 import { type PlanGate, planGate } from "../plan/gate.ts";
 import { classifyCommand, shellWords, splitSegments } from "../plan/readonly.ts";
+import { inheritedMode, isSubagentProcess } from "../subagent/env.ts";
+import { type ModeChannel, modeChannel } from "./mode.ts";
 
 export const MODES = ["ask", "edit", "full"] as const;
 export type PermissionMode = (typeof MODES)[number];
@@ -40,6 +51,9 @@ export const CHOICES = {
   always: "本会话内始终允许",
   deny: "拒绝",
 } as const;
+
+/** 子 Agent 进程里“始终允许”的说法：记住的范围只是这一次子任务（子进程结束即失效） */
+export const SUBAGENT_ALWAYS = "本子任务内始终允许";
 
 /** 只读取文件内容的内置工具 */
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
@@ -366,6 +380,7 @@ export function decide(
   // 完全访问：所有操作直接放行，包括受保护路径的读写与始终询问的命令（计划模式另由 decidePlan 判断）
   if (mode === "full") return "allow";
   if (call.toolName === IMAGEGEN_TOOL) return decideImageGen(mode, call, cwd, ge);
+  if (call.toolName === SUBAGENT_TOOL) return decideSubagent(mode, call);
   if (WEB_TOOL_NAMES.has(call.toolName)) return "allow";
   const raw = targetPath(call);
   const abs = raw === undefined ? undefined : resolveToolPath(raw, cwd, ge.platform, ge.home);
@@ -441,6 +456,24 @@ function decideImageGen(mode: PermissionMode, call: ToolCall, cwd: string, ge: G
   return "allow";
 }
 
+/** 子 Agent 申请的工具里是否有修改文件 / 运行命令的 */
+export function subagentRequests(call: ToolCall): { edit: boolean; command: boolean } {
+  const tools = call.input?.tools;
+  const list = Array.isArray(tools) ? tools.filter((t): t is string => typeof t === "string") : [];
+  return {
+    edit: list.some((t) => (SUBAGENT_EDIT_TOOLS as readonly string[]).includes(t)),
+    command: list.some((t) => (SUBAGENT_COMMAND_TOOLS as readonly string[]).includes(t)),
+  };
+}
+
+/**
+ * 子 Agent（subagent，ADR 0025）：只读与联网直接放行；申请修改文件也放行（每次修改由子进程里的 guard 按父会话的模式把关，
+ * 避免启动前、执行时各问一次）；只有每次询问模式下申请命令工具时，启动前先确认一次。计划模式由 decidePlan 先行拒绝。
+ */
+function decideSubagent(mode: PermissionMode, call: ToolCall): Decision {
+  return mode === "ask" && subagentRequests(call).command ? "ask" : "allow";
+}
+
 /**
  * 计划模式（primus-plan，只读）的判断，压过权限模式（完全访问也一样）：
  * 修改文件一律拒绝；命令按只读分类器放行、拒绝或询问；读取类工具与声明只读且不联网的工具交给常规规则（返回 undefined）；
@@ -456,6 +489,11 @@ export function decidePlan(
   if (READ_TOOLS.has(call.toolName)) return undefined;
   // 图片生成不改工作区：交给常规规则（参考图按读取判断）
   if (call.toolName === IMAGEGEN_TOOL) return undefined;
+  // 子 Agent：申请修改文件或命令时直接拒绝（不起进程）；只读 / 联网的交给常规规则（放行）
+  if (call.toolName === SUBAGENT_TOOL) {
+    const r = subagentRequests(call);
+    return r.edit || r.command ? "deny" : undefined;
+  }
   // 联网搜索与读取网页只读：交给常规规则（放行）
   if (WEB_TOOL_NAMES.has(call.toolName)) return undefined;
   if (call.toolName === "bash" || call.toolName === "powershell") {
@@ -711,6 +749,13 @@ export function describeCall(call: ToolCall, cwd: string): string {
         : [];
       return `把参考图上传到图片服务生成图片：${refs.join("、")}`;
     }
+    case SUBAGENT_TOOL: {
+      const name = typeof input.name === "string" && input.name.trim() ? input.name.trim() : "";
+      const task =
+        typeof input.task === "string" ? (input.task.trim().split(/\r?\n/)[0] ?? "") : "";
+      const what = (name || task).slice(0, 80);
+      return `启动可以运行命令的子 Agent${what ? `：${what}` : ""}`;
+    }
     default: {
       let args = "";
       try {
@@ -776,8 +821,15 @@ export function loadedSkillDirs(event: unknown): string[] {
     .filter((d): d is string => typeof d === "string" && d.length > 0);
 }
 
-export function createGuard(initial: PermissionMode = "ask", gate: PlanGate = planGate) {
+export function createGuard(
+  initial: PermissionMode = inheritedMode() ?? "ask",
+  gate: PlanGate = planGate,
+  channel: ModeChannel = modeChannel,
+  subagent: boolean = isSubagentProcess(),
+) {
   const state: GuardState = { mode: initial, alwaysAllowed: new Set(), skillDirs: [] };
+  channel.set(initial);
+  const always = subagent ? SUBAGENT_ALWAYS : CHOICES.always;
   function guard(pi: unknown): void {
     if (!isGuardApi(pi)) return;
     pi.registerCommand(MODE_COMMAND, {
@@ -789,6 +841,7 @@ export function createGuard(initial: PermissionMode = "ask", gate: PlanGate = pl
           return;
         }
         state.mode = mode;
+        channel.set(mode);
         publishMode(ctx, mode);
       },
     });
@@ -825,7 +878,7 @@ export function createGuard(initial: PermissionMode = "ask", gate: PlanGate = pl
       if (!ctx.hasUI) return { block: true, reason: "需要确认，但当前没有可以确认的界面，已拒绝" };
       const choice = await ctx.ui.select(
         `${inPlan ? PLAN_ASK_PREFIX : ""}${describeCall(call, ctx.cwd)}`,
-        alwaysAsk ? [CHOICES.allow, CHOICES.deny] : [CHOICES.allow, CHOICES.always, CHOICES.deny],
+        alwaysAsk ? [CHOICES.allow, CHOICES.deny] : [CHOICES.allow, always, CHOICES.deny],
         { signal: ctx.signal },
       );
       // 等确认期间可能开启了计划模式：该拒绝的调用不能因为之前弹出的确认而放行；
@@ -842,7 +895,7 @@ export function createGuard(initial: PermissionMode = "ask", gate: PlanGate = pl
           return { block: true, reason: PLAN_DENY_REASON };
         return again === CHOICES.allow ? undefined : { block: true, reason: "用户拒绝了这次操作" };
       }
-      if (choice === CHOICES.always) {
+      if (choice === always) {
         state.alwaysAllowed.add(key);
         return undefined;
       }

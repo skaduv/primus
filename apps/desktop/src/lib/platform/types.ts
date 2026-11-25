@@ -299,6 +299,13 @@ export type SpeechEvent =
   | { type: "error"; message: string }
   | { type: "end" };
 
+/** 子 Agent 的完整过程（`subagent_transcript`）：会话文件里的条目，前端按会话文件格式渲染 */
+export interface SubagentTranscript {
+  entries: unknown[];
+  /** 超过读取上限，只返回了开头 */
+  truncated: boolean;
+}
+
 export interface Platform {
   appInfo(): Promise<AppInfo>;
 
@@ -321,6 +328,12 @@ export interface Platform {
    * 取消时返回 null，成功返回保存的路径；不是生成的图片或图片已删除时报错（错误文案可直接显示）
    */
   imageSave(path: string): Promise<string | null>;
+  /**
+   * 子 Agent 的完整过程（ADR 0025）：读取数据目录 `users/<SID>/artifacts/subagents` 内的子会话 JSONL，
+   * 按行解析成会话条目（原样 JSON，按文件顺序）。末尾没写完的半行跳过；超过读取上限时只返回开头、`truncated` 为 true。
+   * 路径不在该目录内、不是 `.jsonl` 或文件已删除时报错（错误文案可直接显示）
+   */
+  subagentTranscript(path: string): Promise<SubagentTranscript>;
 
   /** 联网设置（ADR 0020）：是否允许 AI 联网搜索与读取网页；没有设置时为默认（开启） */
   webSettingsGet(): Promise<WebSettings>;
@@ -753,6 +766,7 @@ export const COMMANDS = {
   dialogPickFolder: "dialog_pick_folder",
   dialogPickFiles: "dialog_pick_files",
   imageSave: "image_save",
+  subagentTranscript: "subagent_transcript",
   webSettingsGet: "web_settings_get",
   webSettingsSet: "web_settings_set",
   notificationSettingsGet: "notification_settings_get",

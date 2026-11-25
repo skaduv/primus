@@ -23,6 +23,7 @@ import {
   type WebFetchDetails,
   type WebSearchDetails,
 } from "@primus/protocol";
+import { isSubagentProcess } from "../subagent/env.ts";
 import {
   type FetchParams,
   MAX_CHARS_LIMIT,
@@ -337,12 +338,14 @@ export function syncActiveTools(
   options: PromptOptions | undefined,
   registered: readonly string[],
   on: boolean,
+  /** 打开时可以补回的工具；缺省为全部已注册的（子 Agent 进程里只限分配给它的） */
+  addable: readonly string[] = registered,
 ): void {
   if (typeof api.getActiveTools !== "function" || typeof api.setActiveTools !== "function") return;
   const web = new Set<string>(registered);
   const apply = (list: string[]): string[] =>
     on
-      ? [...list, ...registered.filter((n) => !list.includes(n))]
+      ? [...list, ...addable.filter((n) => web.has(n) && !list.includes(n))]
       : list.filter((n) => !web.has(n));
   const active = api.getActiveTools();
   const next = apply(active);
@@ -387,15 +390,22 @@ export default function web(pi: unknown, deps: WebDeps = defaultDeps()): void {
   registered.push(WEBFETCH_TOOL);
 
   // 每轮开始前：按设置启用 / 停用工具；打开时在系统提示词里加一节当前日期（独立小节，不改动其他内容）
+  // 子 Agent 进程：联网工具以启动时 `--tools` 分配的为准（首轮开始前的活动清单），开关打开时也不补入未分配的
+  const child = isSubagentProcess(deps.env);
+  let assigned: string[] | undefined;
   api.on?.("before_agent_start", (event) => {
     const on = w.enabled();
     const options = event?.systemPromptOptions;
-    syncActiveTools(api, options, registered, on);
+    if (child && !assigned) {
+      const active = api.getActiveTools?.() ?? [];
+      assigned = registered.filter((n) => active.includes(n));
+    }
+    syncActiveTools(api, options, registered, on, assigned ?? registered);
     if (options?.sections && typeof options.sections === "object") {
       if (on)
         options.sections[PROMPT_SECTION] = TEXT.datePrompt(
           localDate(deps.now()),
-          registered.includes(WEBSEARCH_TOOL),
+          (assigned ?? registered).includes(WEBSEARCH_TOOL),
         );
       else delete options.sections[PROMPT_SECTION];
     }

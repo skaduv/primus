@@ -76,6 +76,9 @@ jobs:
       # 并检查 CycloneDX SBOM；--strict 要求这些入口与 SBOM 全部存在，缺失即失败
       - name: 构建第一方扩展（primus-bundle.js）
         run: pnpm build:extensions
+      # 子 Agent 契约用例要加载 primus-bundle.js，上面的全量契约测试在扩展构建前运行时会跳过它
+      - name: Agent Core RPC 契约测试 · 子 Agent（dist/agent-core + primus-bundle.js）
+        run: pnpm contract:core:dist --case subagent
       - name: 生成 SBOM（CycloneDX：pnpm 工作区 + agent-core）
         run: pnpm build:sbom
       - name: 被禁 SDK 检查（导入图 + SBOM，严格模式）
