@@ -13,7 +13,7 @@
 // 每条用例单独起一个 Core 进程与一个 Faux 模型服务（core-contract/faux-model.mjs），配置与会话目录在临时目录，
 // --offline 运行；模型请求只发到 127.0.0.1 上的 Faux 服务。
 // 记录类型对照 packages/protocol（Node 24 直接加载其 .ts 源码，类型注解在加载时擦除）。
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
@@ -31,7 +31,7 @@ import {
   startFauxModel,
 } from "./core-contract/faux-model.mjs";
 import { listZipEntries, readZipEntry } from "./core-dist.mjs";
-import { CoreTargetError, coreEnv, prepareCoreTarget } from "./core-target.mjs";
+import { CoreTargetError, coreEnv, prepareCoreTarget, repoRoot } from "./core-target.mjs";
 import { pluginCommand, pluginFiles, pluginName } from "./fixtures/market-plugin.mjs";
 
 // 桌面端会话 store：apps/desktop 不是 ESM 包（无 "type": "module"，Next.js 配置按 CommonJS 约定），
@@ -298,6 +298,20 @@ const RESUME_SESSION_ID = "primus-contract-resume";
 
 /** 个别用例的额外启动参数 */
 const CASE_ARGS = { resume: ["--session-id", RESUME_SESSION_ID] };
+
+/** 第一方扩展 primus-bundle.js：dist 布局在入口旁的 extensions/，否则用 pnpm build:extensions 的产物 */
+function bundlePath() {
+  const candidates = [
+    join(dirname(target.entry), "extensions", "primus-bundle.js"),
+    join(repoRoot, "dist", "agent-core", "extensions", "primus-bundle.js"),
+  ];
+  const found = candidates.find((p) => existsSync(p));
+  if (!found) throw new ContractError("未找到 primus-bundle.js，请先运行 pnpm build:extensions");
+  return found;
+}
+
+/** 用例的额外启动参数；subagent 用例加载第一方扩展（子 Agent 由 primus-subagent 拉起） */
+const caseArgs = (name) => (name === "subagent" ? ["-e", bundlePath()] : (CASE_ARGS[name] ?? []));
 
 const pluginSettings = (coreDir, enabled) =>
   writeFileSync(
@@ -794,6 +808,98 @@ const cases = {
     checkFauxRequests(faux);
     checkKnownRecords(core);
   },
+
+  /**
+   * subagent（ADR 0025）：主会话调用 subagent 工具 → primus-subagent 拉起真实的 RPC 模式子 Core（同一个 Faux 服务）
+   * → 子 Agent 的回答作为工具结果返回主会话；子会话写到 artifacts/subagents/，子进程不带 subagent 等工具、不连 MCP。
+   */
+  async subagent({ core, faux, coreDir }) {
+    const task = "数一下 a.txt 有几行";
+    faux.enqueue({
+      blocks: [
+        { type: "text", chunks: ["交给子 Agent。"] },
+        {
+          type: "tool_use",
+          id: "toolu_sub_1",
+          name: "subagent",
+          chunks: [json({ task, name: "数行数" })],
+        },
+      ],
+    });
+    faux.enqueue({ chunks: ["a.txt 有 3 行"] });
+    faux.enqueue({ chunks: ["子 Agent 说有 3 行。"] });
+
+    const from = core.records.length;
+    const r = await core.request({ type: "prompt", message: "a.txt 有几行？" });
+    check(r.success === true, `prompt 响应异常：${json(r)}`);
+    await core.waitFor((x) => x.type === "agent_settled", {
+      label: "agent_settled",
+      fromIndex: from,
+      timeoutMs: 60_000,
+    });
+
+    const end = core.records
+      .slice(from)
+      .find((x) => x.type === "tool_execution_end" && x.toolName === "subagent");
+    check(end, "缺少 subagent 的 tool_execution_end");
+    check(end.isError === false, `子 Agent 应成功：${json(end.result)}`);
+    check(
+      textOf(end.result) === "a.txt 有 3 行",
+      `工具结果应为子 Agent 的回答：${json(end.result)}`,
+    );
+    const details = end.result.details;
+    check(
+      details?.v === 1 && details.status === "done" && details.name === "数行数",
+      `details 不符：${json(details)}`,
+    );
+    check(
+      details.model === `${FAUX_PROVIDER}/${FAUX_MODEL}`,
+      `子 Agent 应沿用主会话模型：${details.model}`,
+    );
+    const updates = core.records
+      .slice(from)
+      .filter((x) => x.type === "tool_execution_update" && x.toolName === "subagent");
+    check(updates.length > 0, "子 Agent 运行中应推送 tool_execution_update");
+
+    // 子会话外置到 artifacts/subagents/<父会话>/<toolCallId>.jsonl
+    const transcript = details.transcript;
+    check(
+      typeof transcript === "string" &&
+        transcript.startsWith(join(coreDir, "..", "artifacts", "subagents")) &&
+        transcript.endsWith("toolu_sub_1.jsonl") &&
+        existsSync(transcript),
+      `子会话文件不符：${transcript}`,
+    );
+    check(
+      readFileSync(transcript, "utf8").includes("a.txt 有 3 行"),
+      "子会话文件应包含子 Agent 的回答",
+    );
+
+    // 三次模型请求：主会话 → 子 Agent → 主会话
+    check(faux.requests.length === 3, `应有 3 次模型请求，实际 ${faux.requests.length}`);
+    const toolNames = (q) => (q.body.tools ?? []).map((t) => t.name);
+    const systemText = (q) =>
+      typeof q.body.system === "string"
+        ? q.body.system
+        : (q.body.system ?? []).map((b) => b.text ?? "").join("\n");
+    const [parentReq, childReq] = faux.requests;
+    check(toolNames(parentReq).includes("subagent"), "主会话应提供 subagent 工具");
+    check(lastUserText(childReq.body) === task, "子 Agent 收到的应是任务说明");
+    const childTools = toolNames(childReq);
+    check(
+      childTools.includes("read") &&
+        !childTools.includes("subagent") &&
+        !childTools.includes("plan_submit") &&
+        !childTools.some((t) => t.startsWith("mcp__")),
+      `子 Agent 的工具不符：${json(childTools)}`,
+    );
+    check(systemText(childReq).includes("# 子 Agent"), "子 Agent 的系统提示词应带子 Agent 说明");
+    check(!systemText(childReq).includes("# 进度说明"), "子 Agent 不应加载 narrate 的进度说明");
+
+    await expectIdleState(core, {});
+    checkFauxRequests(faux);
+    checkKnownRecords(core);
+  },
 };
 
 // ---------- 运行 ----------
@@ -826,7 +932,7 @@ async function runCase(name, target) {
           no_proxy: "127.0.0.1,localhost",
         },
       });
-    core = startCore(CASE_ARGS[name] ?? []);
+    core = startCore(caseArgs(name));
     await cases[name]({ core, faux, coreDir, workDir, startCore });
     // 有序退出：关闭 stdin 后 Core 应以 0 退出；stdout 须读完（否则残余未计入，检查不完整），
     // 关闭阶段到达的记录同样要符合协议，且不得有非法行（含不以 LF 结尾的残余）

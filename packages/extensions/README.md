@@ -7,7 +7,7 @@
 | `guard` | `session_start`、`tool_call`、`tool_result`、`before_agent_start` | 权限模式（已实现）：计划模式下只读（压过三种模式，修改一律拒绝，命令按只读分类器放行 / 拒绝 / 询问）；每次询问 / 自动编辑按模式对修改文件、命令、联网与工作区外读取弹出确认（允许 / 本会话内始终允许 / 拒绝），受保护路径写入拒绝、读取确认；完全访问所有操作直接放行；协议白名单、受保护路径、外部内容标注待实现（`web` 的搜索与网页结果已自行标注） | `primus:mode`；`/primus-mode <模式>` |
 | `auth` | 扩展加载时 `registerProvider` | 不经 shell 直接拉起 `Primus.exe --secret` 取模型令牌，覆盖到 `models.json` 中使用取令牌命令的供应商（技术方案第 9.4 节） | — |
 | `checkpoint` | `turn_start`、`tool_call`（write/edit） | 影子仓库快照、回滚、变更清单 | `primus:changes`；`/primus-restore`、`/primus-revert-file` |
-| `subagent` | 自定义工具 `subagent` | 子 Agent 进程管理与结果汇总 | `primus:subagents` |
+| `subagent` | 自定义工具 `subagent`（guard 单独判断：只读 / 联网放行，计划模式下申请修改或命令拒绝）；`session_shutdown` | 子 Agent（ADR 0025）：每次调用拉起一个 RPC 模式的子 Core（`--no-mcp`、默认只读工具、继承父会话权限模式），完整过程写到 `artifacts/subagents/<会话>/<toolCallId>.jsonl`，子进程的确认框转到父会话界面；以 `agent_settled` 结束，返回最后一条回答；每会话最多 3 个并发；超时 / 超过回合上限时返回部分结论。进度经 `tool_execution_update` 推 `SubagentDetails`。修改文件与命令类工具待检查点就绪后开放 | `primus:subagents`（只给唇条） |
 | `plan` | `session_start`、`session_compact`、`before_agent_start`、`agent_start`、`turn_end`、`agent_before_settle`（待办提醒）；自定义工具 `plan_submit`、`todo`、`ask_user`（只读约束由 `guard` 经 `plan/gate.ts` 执行） | 计划模式（只读调研 → 提交结构化计划 → 审批后执行）、待办、澄清提问 | `primus:plan`、`primus:todo`、`primus:ask`；`/primus-plan on\|off\|status\|approve <JSON>\|revise <JSON>\|answer <JSON>` |
 | `narrate` | `before_agent_start` | 往系统提示词末尾追加“进度说明”：调用工具前、每个阶段结束时用一两句话说明在做什么，最后一条回复写总结（桌面端按“工作过程 + 总结”展示） | — |
 | `preview` | 自定义工具 `preview`（只读、不联网，guard 不弹确认） | 在右栏打开文件或文件夹的预览；返回结构化状态 `shown` / `unsupported` / `not_found` / `denied` / `too_large` / `no_ui`（`@primus/protocol` 的 `PreviewToolDetails`） | `primus:preview` |
@@ -15,3 +15,5 @@
 | `web` | 自定义工具 `web_search`、`web_fetch`（只读、联网，guard 任何模式放行）；`before_agent_start` | 联网搜索（内置 LangSearch，两把密钥轮流、故障切换）与读取网页（公网 http / https，HTML 转 Markdown，分段与页内查找）；按设置里的“联网”开关（`PRIMUS_WEB_SETTINGS`）每轮增减工具，打开时在系统提示词加当前日期（ADR 0020） | — |
 
 数据格式：`{ "v": 1, "type": "<主题>", "data": { ... } }`，通过 `ctx.ui.setWidget("primus:<主题>", [JSON])` 发送。
+
+子 Agent 进程（`PRIMUS_SUBAGENT=1`）里 `primus-bundle.js` 只注册 `guard`、`auth`，分配了联网工具时再加 `web`；检查点只由父进程统一管理（ADR 0025）。

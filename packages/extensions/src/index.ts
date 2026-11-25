@@ -9,8 +9,10 @@ import primusContinue from "./continue/index.ts";
 import guard from "./guard/index.ts";
 import imagegen from "./imagegen/index.ts";
 import narrate from "./narrate/index.ts";
+import { planGate } from "./plan/gate.ts";
 import plan from "./plan/index.ts";
 import preview from "./preview/index.ts";
+import { inheritedPlanReadOnly, inheritedWeb, isSubagentProcess } from "./subagent/env.ts";
 import subagent from "./subagent/index.ts";
 import web from "./web/index.ts";
 
@@ -39,6 +41,24 @@ export const modules: readonly PrimusExtension[] = [
   primusContinue,
 ];
 
+/**
+ * 子 Agent 进程（PRIMUS_SUBAGENT=1，ADR 0025）只注册这些：guard 按父会话的权限模式把关、auth 设置模型令牌、
+ * web 只在分配了联网工具时注册。checkpoint（检查点只由父进程统一管理）、narrate（面向桌面时间线的进度说明）、
+ * plan（计划、待办、提问）、preview、imagegen、context-stats、attach、continue 与 subagent（只有 1 层）都不注册，
+ * 避免工具泄漏、widget 推送与系统提示词污染。
+ */
+export function childModules(
+  env: Record<string, string | undefined> = process.env,
+): PrimusExtension[] {
+  return inheritedWeb(env) ? [guard, auth, web] : [guard, auth];
+}
+
 export default function primus(pi: unknown): void {
+  if (isSubagentProcess()) {
+    // 父会话在计划模式时启动的子 Agent 也是只读的（plan 模块不在子进程里，直接打开 guard 读取的开关）
+    if (inheritedPlanReadOnly()) planGate.readOnly = true;
+    for (const register of childModules()) register(pi);
+    return;
+  }
   for (const register of modules) register(pi);
 }

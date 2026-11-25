@@ -24,7 +24,10 @@ import {
   PLAN_ASK_PREFIX,
   PLAN_DENY_REASON,
   resolveToolPath,
+  SUBAGENT_ALWAYS,
+  subagentRequests,
 } from "./index.ts";
+import { createModeChannel } from "./mode.ts";
 
 const cwd = "/work/proj";
 
@@ -1025,5 +1028,65 @@ describe("primus-guard 联网搜索与读取网页（ADR 0020）", () => {
 
   it("名字相近的其他联网工具仍按常规规则询问", () => {
     expect(decide("ask", { toolName: "web_browse", input: {} }, "/w", ro)).toBe("ask");
+  });
+});
+
+describe("primus-guard 子 Agent（subagent，ADR 0025）", () => {
+  const sub = (tools?: string[]) => ({
+    toolName: "subagent",
+    input: { task: "找调用点", name: "查调用点", ...(tools ? { tools } : {}) },
+  });
+
+  it("只读 / 联网的子 Agent 在任何模式都放行", () => {
+    for (const mode of MODES) {
+      expect(decide(mode, sub(), cwd)).toBe("allow");
+      expect(decide(mode, sub(["read", "web_search"]), cwd)).toBe("allow");
+    }
+  });
+
+  it("申请修改文件不在启动前询问（交给子进程按实际操作把关）；每次询问模式下申请命令先确认一次", () => {
+    expect(decide("ask", sub(["edit"]), cwd)).toBe("allow");
+    expect(decide("ask", sub(["bash"]), cwd)).toBe("ask");
+    expect(decide("edit", sub(["bash"]), cwd)).toBe("allow");
+    expect(decide("full", sub(["powershell"]), cwd)).toBe("allow");
+    expect(subagentRequests(sub(["write", "powershell"]))).toEqual({ edit: true, command: true });
+  });
+
+  it("计划模式：申请修改或命令直接拒绝，只读的交给常规规则", () => {
+    expect(decidePlan(sub(["edit"]))).toBe("deny");
+    expect(decidePlan(sub(["bash"]))).toBe("deny");
+    expect(decidePlan(sub())).toBeUndefined();
+  });
+
+  it("确认标题可读，不显示原始 JSON", () => {
+    expect(describeCall(sub(["bash"]), cwd)).toBe("启动可以运行命令的子 Agent：查调用点");
+  });
+
+  it("模式变化写到 mode 出口；子进程以继承的模式启动，“始终允许”只在本子任务内", async () => {
+    const channel = createModeChannel();
+    const { guard } = createGuard("full", createPlanGate(), channel, true);
+    expect(channel.current()).toBe("full");
+    const seen: string[] = [];
+    channel.onChange((m) => seen.push(m));
+    const { pi, commands, handlers } = fakePi();
+    guard(pi);
+    await commands[MODE_COMMAND]?.("ask", ctx());
+    expect(channel.current()).toBe("ask");
+    expect(seen).toEqual(["ask"]);
+    const c = ctx(SUBAGENT_ALWAYS);
+    expect(await handlers.tool_call?.({ toolName: "bash", input: { command: "ls" } }, c)).toBe(
+      undefined,
+    );
+    expect(c.ui.select).toHaveBeenCalledWith(
+      expect.any(String),
+      [CHOICES.allow, SUBAGENT_ALWAYS, CHOICES.deny],
+      expect.anything(),
+    );
+    // 记住了：同一条命令不再询问
+    const again = ctx();
+    expect(await handlers.tool_call?.({ toolName: "bash", input: { command: "ls" } }, again)).toBe(
+      undefined,
+    );
+    expect(again.ui.select).not.toHaveBeenCalled();
   });
 });
