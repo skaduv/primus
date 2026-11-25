@@ -518,20 +518,16 @@ function ProviderDialog({
               </label>
               <SettingsSelect
                 id={ids.api}
+                size="lg"
+                align="start"
                 value={api}
                 wrapperClassName="w-full"
-                className="h-9 w-full font-normal"
-                onChange={(e) => {
+                onValueChange={(value) => {
                   invalidateFetch();
-                  setApi(e.target.value as ProviderApi);
+                  setApi(value as ProviderApi);
                 }}
-              >
-                {APIS.map((a) => (
-                  <option key={a} value={a}>
-                    {protocols[a]}
-                  </option>
-                ))}
-              </SettingsSelect>
+                options={APIS.map((a) => ({ value: a, label: protocols[a] }))}
+              />
             </div>
             <div>
               <label htmlFor={ids.baseUrl} className="mb-1 block text-xs text-muted">

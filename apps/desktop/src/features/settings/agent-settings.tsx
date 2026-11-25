@@ -51,35 +51,25 @@ export function AgentSettings() {
           <SettingsSelect
             aria-label={t.replyStyle}
             value={replyStyle}
-            onChange={(event) =>
+            onValueChange={(value) =>
               void patchSettings({
-                agentReplyStyle: event.currentTarget.value as AgentReplyStyle,
+                agentReplyStyle: value as AgentReplyStyle,
               })
             }
-          >
-            {t.replyStyles.map((option) => (
-              <option key={option} value={option}>
-                {option}
-              </option>
-            ))}
-          </SettingsSelect>
+            options={t.replyStyles.map((option) => ({ value: option, label: option }))}
+          />
         </Row>
         <Row icon="globe" label={t.replyLanguage} hint={t.replyLanguageHint}>
           <SettingsSelect
             aria-label={t.replyLanguage}
             value={replyLanguage}
-            onChange={(event) =>
+            onValueChange={(value) =>
               void patchSettings({
-                agentReplyLanguage: event.currentTarget.value as AgentReplyLanguage,
+                agentReplyLanguage: value as AgentReplyLanguage,
               })
             }
-          >
-            {t.replyLanguages.map((option) => (
-              <option key={option} value={option}>
-                {option}
-              </option>
-            ))}
-          </SettingsSelect>
+            options={t.replyLanguages.map((option) => ({ value: option, label: option }))}
+          />
         </Row>
       </Section>
       <Section title={t.executionTitle}>
@@ -87,38 +77,31 @@ export function AgentSettings() {
           <SettingsSelect
             aria-label={t.execution}
             value={permissionMode}
-            onChange={(event) => {
-              const mode = event.currentTarget.value;
+            onValueChange={(mode) => {
               if (mode === "ask" || mode === "edit") {
                 void patchSettings({ permissionMode: mode });
               }
             }}
-          >
-            <option value="ask">{t.confirmFirst}</option>
-            <option value="edit">{t.automaticExecution}</option>
-            {permissionMode === "full" && (
-              <option value="full" disabled>
-                {permissions.full.label}
-              </option>
-            )}
-          </SettingsSelect>
+            options={[
+              { value: "ask", label: t.confirmFirst },
+              { value: "edit", label: t.automaticExecution },
+              ...(permissionMode === "full"
+                ? [{ value: "full", label: permissions.full.label, disabled: true }]
+                : []),
+            ]}
+          />
         </Row>
         <Row icon="list-check" label={t.plan} hint={t.planHint}>
           <SettingsSelect
             aria-label={t.plan}
             value={planMode}
-            onChange={(event) =>
+            onValueChange={(value) =>
               void patchSettings({
-                agentPlanMode: event.currentTarget.value as AgentPlanMode,
+                agentPlanMode: value as AgentPlanMode,
               })
             }
-          >
-            {t.planOptions.map((option) => (
-              <option key={option} value={option}>
-                {option}
-              </option>
-            ))}
-          </SettingsSelect>
+            options={t.planOptions.map((option) => ({ value: option, label: option }))}
+          />
         </Row>
         <Row icon="layers" label={t.context} hint={t.contextHint}>
           <Switch

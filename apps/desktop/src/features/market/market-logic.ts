@@ -225,3 +225,121 @@ export function usedCategories(index: MarketIndex, kind: KindFilter): string[] {
   );
   return Object.keys(index.metadata.categories).filter((k) => used.has(k));
 }
+
+export interface InstalledItem {
+  inst: MarketInstalled;
+  entry: MarketEntry | null;
+  state: EntryState | null;
+}
+
+export interface PartitionedKindEntries {
+  /** 已安装条目（已按优先级排序并按 query 过滤） */
+  installedItems: InstalledItem[];
+  /** 当前类别已安装总数（不受搜索过滤影响） */
+  totalInstalled: number;
+  /** 未安装的当前类别市场条目（已按分类、query、sort 筛选排序） */
+  marketEntries: MarketEntry[];
+  /** 当前类别中尚未安装的市场条目总数（不受搜索、分类过滤影响） */
+  totalMarketAvailable: number;
+  /** 未安装市场条目实际用到的分类键（按索引声明顺序） */
+  availableCategories: string[];
+}
+
+/** 已安装条目排序优先级：损坏最前（0），有更新次之（1），已启用/正常已安装（2），已停用插件（3） */
+export function installedPriority(item: InstalledItem): number {
+  const { inst, state } = item;
+  if (inst.broken || inst.missing || inst.configPending || state?.status === "broken") return 0;
+  if (state?.status === "update") return 1;
+  if (inst.kind === "plugin" && inst.enabled === false) return 3;
+  return 2;
+}
+
+/** 已安装条目是否匹配搜索词：有索引条目时复用 matchScore；离线或已下架时匹配本地名称与词/双字 */
+export function matchesInstalled(
+  item: InstalledItem,
+  query: string,
+  index?: Pick<MarketIndex, "metadata"> | null,
+): boolean {
+  const trimmed = query.trim();
+  if (!trimmed) return true;
+  if (item.entry) return matchScore(item.entry, trimmed, index ?? undefined) > 0;
+  const { words, grams } = tokenize(trimmed);
+  if (!words.length && !grams.length) return true;
+  const text = normalize(item.inst.name);
+  if (!words.every((w) => text.includes(w))) return false;
+  if (!grams.length) return true;
+  const hit = grams.filter((g) => text.includes(g)).length;
+  return hit * 3 >= grams.length;
+}
+
+/**
+ * 将某个类别的已安装记录与市场索引互斥分区：
+ * - 上方「已安装」：包含该类别全部已安装记录（无论仍在市场还是已下架/离线），按状态优先级排序并响应搜索；
+ * - 下方「市场」：排除已在当前类别安装过的条目，仅展示未安装的市场条目；分类胶囊也只统计未安装条目用到的分类。
+ */
+export function partitionKindEntries(
+  kind: MarketKind,
+  index: MarketIndex | null,
+  installed: ReadonlyMap<string, MarketInstalled>,
+  filter: Omit<MarketFilter, "kind">,
+  appVersion: string | null,
+  options: EntryStateOptions = {},
+): PartitionedKindEntries {
+  const entriesOfKind = index ? index.entries.filter((e) => e.kind === kind) : [];
+  const entryByName = new Map(entriesOfKind.map((e) => [e.name, e]));
+  const installedList = [...installed.values()].filter((e) => e.kind === kind);
+  const installedNames = new Set(installedList.map((e) => e.name));
+
+  const allInstalledItems: InstalledItem[] = installedList.map((inst) => {
+    const entry = entryByName.get(inst.name) ?? null;
+    const state = entry ? entryState(entry, installed, appVersion, options) : null;
+    return { inst, entry, state };
+  });
+
+  allInstalledItems.sort((a, b) => {
+    const diff = installedPriority(a) - installedPriority(b);
+    if (diff !== 0) return diff;
+    const titleA = a.entry ? localized(a.entry.title) : a.inst.name;
+    const titleB = b.entry ? localized(b.entry.title) : b.inst.name;
+    return titleA.localeCompare(titleB, "zh-CN") || a.inst.name.localeCompare(b.inst.name);
+  });
+
+  const installedItems = allInstalledItems.filter((item) =>
+    matchesInstalled(item, filter.query, index),
+  );
+
+  if (!index) {
+    return {
+      installedItems,
+      totalInstalled: allInstalledItems.length,
+      marketEntries: [],
+      totalMarketAvailable: 0,
+      availableCategories: [],
+    };
+  }
+
+  const uninstalledPool = entriesOfKind.filter((e) => !installedNames.has(e.name));
+  const usedCatSet = new Set(
+    uninstalledPool.map((e) => e.metadata.category).filter((c): c is string => !!c),
+  );
+  const availableCategories = Object.keys(index.metadata.categories).filter((k) =>
+    usedCatSet.has(k),
+  );
+
+  const effectiveCategory =
+    filter.category && availableCategories.includes(filter.category) ? filter.category : null;
+
+  const marketEntries = filterEntries(index, {
+    ...filter,
+    category: effectiveCategory,
+    kind,
+  }).filter((e) => !installedNames.has(e.name));
+
+  return {
+    installedItems,
+    totalInstalled: allInstalledItems.length,
+    marketEntries,
+    totalMarketAvailable: uninstalledPool.length,
+    availableCategories,
+  };
+}

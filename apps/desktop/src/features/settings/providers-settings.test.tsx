@@ -81,9 +81,8 @@ describe("设置·模型渠道", () => {
     const { save, fetch } = await setup();
     const dialog = await openAdd();
     fill(dialog, td.name, "  公司网关 ");
-    fireEvent.change(within(dialog).getByRole("combobox", { name: td.api }), {
-      target: { value: "anthropic-messages" },
-    });
+    fireEvent.click(within(dialog).getByRole("combobox", { name: td.api }));
+    fireEvent.click(screen.getByRole("option", { name: "Anthropic Messages" }));
     fill(dialog, td.baseUrl, "https://gw.example.com/v1");
     const key = within(dialog).getByLabelText(td.apiKey) as HTMLInputElement;
     expect(key.type).toBe("password");

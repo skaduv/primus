@@ -32,6 +32,7 @@ import {
   uninstallMarketMcp,
 } from "../market/mcp-install";
 import { Badge, errorText } from "../settings/account-models";
+import { SettingsSelect } from "../settings/settings-section";
 import {
   DEFAULT_EXPOSURE,
   formatPairs,
@@ -983,18 +984,18 @@ function ServerDialog({
             <>
               <div>
                 {label(ids.transport, td.transport)}
-                <select
+                <SettingsSelect
                   id={ids.transport}
+                  size="lg"
+                  align="start"
+                  wrapperClassName="w-full"
                   value={form.transport}
-                  onChange={(e) => set("transport", e.target.value as McpTransport)}
-                  className={inputClass}
-                >
-                  {(["stdio", "http"] as const).map((x) => (
-                    <option key={x} value={x}>
-                      {tm.transports[x]}
-                    </option>
-                  ))}
-                </select>
+                  onValueChange={(value) => set("transport", value as McpTransport)}
+                  options={(["stdio", "http"] as const).map((x) => ({
+                    value: x,
+                    label: tm.transports[x],
+                  }))}
+                />
               </div>
               {form.transport === "stdio" ? (
                 <>
@@ -1074,18 +1075,15 @@ function ServerDialog({
               </div>
               <div>
                 {label(ids.exposure, td.exposure)}
-                <select
+                <SettingsSelect
                   id={ids.exposure}
+                  size="lg"
+                  align="start"
+                  wrapperClassName="w-full"
                   value={form.exposure}
-                  onChange={(e) => set("exposure", e.target.value as McpExposure)}
-                  className={inputClass}
-                >
-                  {MCP_EXPOSURES.map((x) => (
-                    <option key={x} value={x}>
-                      {tm.exposures[x]}
-                    </option>
-                  ))}
-                </select>
+                  onValueChange={(value) => set("exposure", value as McpExposure)}
+                  options={MCP_EXPOSURES.map((x) => ({ value: x, label: tm.exposures[x] }))}
+                />
                 <p className="mt-1 text-xs text-muted">{tm.exposureHints[form.exposure]}</p>
               </div>
             </>

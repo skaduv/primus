@@ -1,5 +1,12 @@
-import type { ComponentProps, ReactNode } from "react";
+import type { ReactNode } from "react";
 import { Icon, type IconName } from "@/components/icons";
+import {
+  GlassSelect,
+  GlassSelectContent,
+  GlassSelectItem,
+  GlassSelectTrigger,
+  GlassSelectValue,
+} from "@/components/ui/glass-select";
 import { cn } from "@/lib/utils";
 
 /** 设置中心统一控件样式：克制圆角、细腻描边与微按压反馈 */
@@ -107,31 +114,60 @@ export function Row({
   );
 }
 
-/** 精致定制样式的原生下拉选择框：保留完整的无障碍 combobox 语义与键盘交互。 */
-export function SettingsSelect({
+export interface SelectOption<T extends string = string> {
+  value: T;
+  label: string;
+  disabled?: boolean;
+}
+
+/** 液态玻璃下拉选择框（对齐主界面弹出菜单样式，保留完整的无障碍 combobox 语义与键盘交互） */
+export function SettingsSelect<T extends string = string>({
+  value,
+  onValueChange,
+  options,
+  id,
+  disabled,
+  size = "md",
+  align = "end",
   className,
   wrapperClassName,
-  disabled,
-  children,
-  ...props
-}: ComponentProps<"select"> & { wrapperClassName?: string }) {
+  contentMinWidth,
+  "aria-label": ariaLabel,
+  "aria-labelledby": ariaLabelledby,
+}: {
+  value: T;
+  onValueChange: (value: T) => void;
+  options: readonly SelectOption<T>[];
+  id?: string;
+  disabled?: boolean;
+  size?: "sm" | "md" | "lg";
+  align?: "start" | "center" | "end";
+  className?: string;
+  wrapperClassName?: string;
+  contentMinWidth?: number;
+  "aria-label"?: string;
+  "aria-labelledby"?: string;
+}) {
   return (
-    <div className={cn("relative inline-flex max-w-full shrink-0 items-center", wrapperClassName)}>
-      <select
-        disabled={disabled}
-        className={cn(
-          "settings-select h-8 max-w-full cursor-pointer appearance-none rounded-lg bg-surface py-1 pr-8 pl-3 text-sm font-medium text-fg shadow-[0_1px_2px_rgb(0_0_0/0.05)] outline-none ring-1 ring-inset ring-black/[0.09] transition-[background-color,box-shadow,color] duration-150 hover:bg-black/[0.03] focus-visible:ring-2 focus-visible:ring-accent/45 disabled:cursor-not-allowed disabled:bg-black/[0.03] disabled:text-muted disabled:shadow-none disabled:hover:bg-black/[0.03] motion-reduce:transition-none dark:bg-white/[0.07] dark:shadow-none dark:ring-white/[0.1] dark:hover:bg-white/[0.11] dark:disabled:bg-white/[0.03] dark:disabled:hover:bg-white/[0.03]",
-          className,
-        )}
-        {...props}
-      >
-        {children}
-      </select>
-      <Icon
-        name="chevron-down"
-        size="xs"
-        className="pointer-events-none absolute right-2.5 text-muted"
-      />
+    <div className={cn("inline-flex max-w-full shrink-0", wrapperClassName)}>
+      <GlassSelect value={value} onValueChange={(v) => onValueChange(v as T)} disabled={disabled}>
+        <GlassSelectTrigger
+          id={id}
+          size={size}
+          aria-label={ariaLabel}
+          aria-labelledby={ariaLabelledby}
+          className={className}
+        >
+          <GlassSelectValue />
+        </GlassSelectTrigger>
+        <GlassSelectContent align={align} minWidth={contentMinWidth}>
+          {options.map((opt) => (
+            <GlassSelectItem key={opt.value} value={opt.value} disabled={opt.disabled}>
+              {opt.label}
+            </GlassSelectItem>
+          ))}
+        </GlassSelectContent>
+      </GlassSelect>
     </div>
   );
 }

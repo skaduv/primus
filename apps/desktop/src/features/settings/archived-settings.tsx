@@ -188,8 +188,18 @@ export function ArchivedSettings() {
       );
     });
   const menuItemClass =
-    "relative mx-2 flex cursor-default select-none items-center rounded-[10px] py-2 pl-8 pr-3 text-sm outline-none transition-colors data-[highlighted]:bg-black/8 data-[disabled]:text-muted dark:data-[highlighted]:bg-white/12";
-  const triggerClass = cn(settingsButtonClass, "h-9 px-3 font-normal data-[state=open]:bg-hover");
+    "mx-1.5 flex cursor-default select-none items-center justify-between gap-2.5 rounded-[10px] px-2.5 py-[7px] text-sm text-fg outline-none data-[highlighted]:bg-black/[0.06] data-[disabled]:opacity-45 dark:data-[highlighted]:bg-white/[0.1]";
+  const triggerClass = cn(
+    settingsButtonClass,
+    "group h-9 px-3 font-normal data-[state=open]:bg-black/[0.04] dark:data-[state=open]:bg-white/[0.12]",
+  );
+  const checkIndicator = (
+    <span aria-hidden className="flex w-3.5 shrink-0 justify-center">
+      <DropdownMenu.ItemIndicator>
+        <Icon name="check" size="sm" />
+      </DropdownMenu.ItemIndicator>
+    </span>
+  );
 
   return (
     <div className="flex flex-col gap-5">
@@ -226,11 +236,15 @@ export function ArchivedSettings() {
             <button type="button" className={triggerClass}>
               <Icon name="filter" size="sm" className="text-muted" />
               {kind === "local" ? t.local : t.allChats}
-              <Icon name="chevron-down" size="xs" className="text-muted" />
+              <Icon
+                name="chevron-down"
+                size="xs"
+                className="text-muted transition-transform duration-200 group-data-[state=open]:rotate-180 motion-reduce:transition-none"
+              />
             </button>
           </GlassPopoverTrigger>
-          <GlassPopoverContent align="end" tint={0.78}>
-            <DropdownMenu.Label className="px-5 py-1 text-xs text-muted">
+          <GlassPopoverContent align="end" tint={0.8}>
+            <DropdownMenu.Label className="px-4 pt-1 pb-0.5 text-2xs font-medium text-muted">
               {t.type}
             </DropdownMenu.Label>
             <DropdownMenu.RadioGroup value={kind} onValueChange={setKind}>
@@ -247,16 +261,18 @@ export function ArchivedSettings() {
                   disabled={value === "cloud"}
                   className={menuItemClass}
                 >
-                  <DropdownMenu.ItemIndicator className="absolute left-2">
-                    <Icon name="check" size="sm" />
-                  </DropdownMenu.ItemIndicator>
-                  {label}
-                  {value === "cloud" && <span className="ml-2 text-xs">{t.unavailable}</span>}
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span className="truncate">{label}</span>
+                    {value === "cloud" && (
+                      <span className="text-xs text-muted">{t.unavailable}</span>
+                    )}
+                  </span>
+                  {checkIndicator}
                 </DropdownMenu.RadioItem>
               ))}
             </DropdownMenu.RadioGroup>
-            <GlassPopoverSeparator />
-            <DropdownMenu.Label className="px-5 py-1 text-xs text-muted">
+            <GlassPopoverSeparator className="mx-3 my-1 bg-black/[0.07] dark:bg-white/[0.09]" />
+            <DropdownMenu.Label className="px-4 pt-1 pb-0.5 text-2xs font-medium text-muted">
               {t.sort}
             </DropdownMenu.Label>
             <DropdownMenu.RadioGroup value={sort} onValueChange={setSort}>
@@ -268,10 +284,8 @@ export function ArchivedSettings() {
                 ] as const
               ).map(([value, label]) => (
                 <DropdownMenu.RadioItem key={value} value={value} className={menuItemClass}>
-                  <DropdownMenu.ItemIndicator className="absolute left-2">
-                    <Icon name="check" size="sm" />
-                  </DropdownMenu.ItemIndicator>
-                  {label}
+                  <span className="truncate">{label}</span>
+                  {checkIndicator}
                 </DropdownMenu.RadioItem>
               ))}
             </DropdownMenu.RadioGroup>
@@ -286,40 +300,38 @@ export function ArchivedSettings() {
                 : project === defaultWorkspace
                   ? t.chats
                   : projectNames.get(project) || project}
-              <Icon name="chevron-down" size="xs" className="text-muted" />
+              <Icon
+                name="chevron-down"
+                size="xs"
+                className="text-muted transition-transform duration-200 group-data-[state=open]:rotate-180 motion-reduce:transition-none"
+              />
             </button>
           </GlassPopoverTrigger>
-          <GlassPopoverContent align="end" tint={0.78}>
+          <GlassPopoverContent align="end" tint={0.8}>
             <DropdownMenu.RadioGroup value={project} onValueChange={setProject}>
               <DropdownMenu.RadioItem value="" className={menuItemClass}>
-                <DropdownMenu.ItemIndicator className="absolute left-2">
-                  <Icon name="check" size="sm" />
-                </DropdownMenu.ItemIndicator>
-                {t.allProjects}
+                <span className="truncate">{t.allProjects}</span>
+                {checkIndicator}
               </DropdownMenu.RadioItem>
-              <GlassPopoverSeparator />
+              <GlassPopoverSeparator className="mx-3 my-1 bg-black/[0.07] dark:bg-white/[0.09]" />
               {Array.from(
                 projectNames,
                 ([path, name]) =>
                   path !== defaultWorkspace && (
                     <DropdownMenu.RadioItem key={path} value={path} className={menuItemClass}>
-                      <DropdownMenu.ItemIndicator className="absolute left-2">
-                        <Icon name="check" size="sm" />
-                      </DropdownMenu.ItemIndicator>
-                      {name}
+                      <span className="truncate">{name}</span>
+                      {checkIndicator}
                     </DropdownMenu.RadioItem>
                   ),
               )}
-              <GlassPopoverSeparator />
+              <GlassPopoverSeparator className="mx-3 my-1 bg-black/[0.07] dark:bg-white/[0.09]" />
               <DropdownMenu.RadioItem
                 value={defaultWorkspace ?? "__unavailable__"}
                 disabled={!defaultWorkspace}
                 className={menuItemClass}
               >
-                <DropdownMenu.ItemIndicator className="absolute left-2">
-                  <Icon name="check" size="sm" />
-                </DropdownMenu.ItemIndicator>
-                {t.chats}
+                <span className="truncate">{t.chats}</span>
+                {checkIndicator}
               </DropdownMenu.RadioItem>
             </DropdownMenu.RadioGroup>
           </GlassPopoverContent>

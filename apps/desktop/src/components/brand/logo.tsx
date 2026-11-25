@@ -55,21 +55,29 @@ const PIECES = [
 /**
  * 欢迎页的动态标志：三块拼件带透视从各自方向嵌入，拼成与 LogoMark 一致的完整标志，之后轻微浮动。
  * `leaving` 时三块按相反顺序沿各自来路飞出并淡去（欢迎页离场，约 0.6 秒）。
+ * `floatOnly` 时跳过三块拼件的飞入动画，直接展示拼合后的标志并保持轻微浮动（如设置·关于页）。
  * 颜色跟随文字色；系统开启“减少动态效果”时直接显示拼好的静态标志（见 globals.css `.logo-assemble`）。
  */
 export function LogoAssemble({
   size = 56,
   leaving = false,
+  floatOnly = false,
   className,
 }: {
   size?: number;
   leaving?: boolean;
+  floatOnly?: boolean;
   className?: string;
 }) {
   return (
     <span
       aria-hidden
-      className={cn("logo-assemble", leaving && "logo-assemble-leaving", className)}
+      className={cn(
+        "logo-assemble",
+        leaving && "logo-assemble-leaving",
+        floatOnly && "logo-assemble-float-only",
+        className,
+      )}
       style={{ "--logo-size": `${size}px` } as CSSProperties}
     >
       <span className="logo-assemble-float">
@@ -85,7 +93,7 @@ export function LogoAssemble({
                 "--piece-dy": p.dy,
                 "--piece-z": p.z,
                 "--piece-rotate": p.rotate,
-                animationDelay: `${leaving ? p.outDelay : p.delay}s`,
+                ...(floatOnly ? {} : { animationDelay: `${leaving ? p.outDelay : p.delay}s` }),
               } as CSSProperties
             }
           >

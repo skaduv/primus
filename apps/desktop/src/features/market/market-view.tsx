@@ -13,7 +13,7 @@ import {
 } from "@primus/protocol";
 import MarkdownIt from "markdown-it";
 import { Dialog } from "radix-ui";
-import { type MouseEvent, useEffect, useId, useMemo, useRef, useState } from "react";
+import { type MouseEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useExternalLinkConfirm } from "@/components/external-link-confirm";
 import { Icon } from "@/components/icons";
 import { Tooltip } from "@/components/ui/tooltip";
@@ -31,19 +31,21 @@ import { Badge, errorText } from "../settings/account-models";
 import {
   SettingsAlert,
   SettingsSelect,
+  StatusPill,
   settingsButtonClass,
+  settingsDangerButtonClass,
   settingsIconButtonClass,
-  settingsInputClass,
   settingsPrimaryButtonClass,
 } from "../settings/settings-section";
+import { ExpandableSearch } from "./expandable-search";
 import {
   categoryTitle,
   type EntryState,
   entryState,
-  filterEntries,
+  type InstalledItem,
   type MarketFilter,
   type MarketSort,
-  usedCategories,
+  partitionKindEntries,
 } from "./market-logic";
 import { McpEnvForm } from "./mcp-env-form";
 import {
@@ -61,12 +63,10 @@ import {
 import { installPlugin, setPluginEnabled, uninstallPlugin } from "./plugin-connection";
 import { type PluginAction, PluginConnectionPanel } from "./plugin-connection-panel";
 
-// 能力中心·市场（ADR 0024 第 9 节）：拉取官方索引（薄壳缓存，断网时显示缓存）→ 用 @primus/protocol 校验 →
-// 页签限定条目类型，搜索 / 分类 / 排序在内存中完成 → 卡片显示安装状态，详情看 README（禁用原始 HTML 与图片）。
-// 安装直接进行、对所有工作区生效，不弹信任或范围确认；薄壳只校验安装包的大小与 SHA-256。
-// MCP（M2）：详情抽屉里填写环境变量（明文保存在本机，界面注明），安装后由 mcp-install.ts 合成并写入 mcp.json、
-// 测试连接；必填项没填时点卡片上的“安装”先打开详情。读取市场时顺带对账 mcp.json（运行时路径变化时改写 command，
-// 条目被删掉的标为“已损坏”）。
+// 能力中心·已安装与市场（ADR 0024 第 9 节）：
+// - 三类（Skills / MCP / 插件）各自隔离，每类严格分为「上方已安装」与「下方市场」两个互斥区块；
+// - 已安装条目统一在上方管理（更新、修复、启停、连接、卸载），不再重复出现在下方市场网格；
+// - 离线或索引失败时，三类均照常拉取本地已安装记录，确保用户始终可管理已安装能力。
 
 const t = strings.settings.market;
 const tm = t.mcp;
@@ -98,7 +98,29 @@ interface Loaded {
   fetch: MarketIndexFetch;
 }
 
-export function MarketView({ kind, active = true }: { kind: MarketKind; active?: boolean }) {
+const cardInstallPillClass =
+  "inline-flex h-7 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full bg-black/[0.06] px-3 text-xs font-medium text-fg transition-[background-color,color,transform] duration-150 enabled:hover:bg-fg enabled:hover:text-surface enabled:active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/45 disabled:cursor-not-allowed disabled:opacity-45 motion-reduce:transition-none dark:bg-white/[0.1] dark:enabled:hover:bg-fg dark:enabled:hover:text-surface";
+
+const compactButtonClass = cn(settingsButtonClass, "h-7 rounded-full px-3 text-xs");
+const INSTALLED_COLLAPSE_LIMIT = 4;
+
+export function MarketView({
+  kind,
+  active = true,
+  hideToolbar = false,
+  externalQuery,
+  onExternalQueryChange,
+  refreshTrigger = 0,
+  onLoadingChange,
+}: {
+  kind: MarketKind;
+  active?: boolean;
+  hideToolbar?: boolean;
+  externalQuery?: string;
+  onExternalQueryChange?: (query: string) => void;
+  refreshTrigger?: number;
+  onLoadingChange?: (loading: boolean) => void;
+}) {
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -109,6 +131,8 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
     category: null,
     sort: "recommended",
   });
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [installedExpanded, setInstalledExpanded] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<{ title: string; message: string } | null>(null);
@@ -116,8 +140,8 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
   const [arch, setArch] = useState<MarketArch | null>(null);
   const [lostServers, setLostServers] = useState<ReadonlySet<string>>(new Set());
   const [tests, setTests] = useState<Record<string, TestState>>({});
-  const searchId = useId();
   const seq = useRef(0);
+  const prevRefreshRef = useRef(refreshTrigger);
 
   /** 最近一次读到的索引：对账时据此找已安装版本的模板 */
   const indexRef = useRef<MarketIndex | null>(null);
@@ -128,12 +152,21 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
   /** 正在进行的安装、卸载或保存（同步加锁：第一次 await 之前就拒绝重复操作） */
   const acting = useRef(false);
 
+  const query = externalQuery ?? filter.query;
+  const setQuery = (next: string) => {
+    if (onExternalQueryChange) onExternalQueryChange(next);
+    else setFilter((f) => ({ ...f, query: next }));
+  };
+
+  useEffect(() => {
+    onLoadingChange?.(loading);
+  }, [loading, onLoadingChange]);
+
   /**
    * 已安装列表与 mcp.json 对账：运行时路径或安装目录变了就改写启动字段；没有服务器条目、或启动参数与已安装版本的
    * 模板不一致的 MCP 记下来标为已损坏（修复即按模板重写）
    */
   const syncInstalled = async (platform: Platform, list: MarketInstalled[], gen: number) => {
-    // 只提交最新一次读到的列表：读完列表后又有安装 / 卸载（会重新读列表）时，旧快照作废，也不再拿它改写 mcp.json
     const stale = () => gen !== listGen.current;
     if (stale()) return;
     const prevInstalled = installedRef.current;
@@ -165,7 +198,6 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
       setActionError((prev) => (prev?.title === tm.configCheckFailed ? null : prev));
     } catch {
       if (stale()) return;
-      // 配置读取失败不能证明条目已恢复：保留仍对应同一次安装的已知损坏状态，并提示用户重试
       setLostServers((prev) => {
         const kept = new Set<string>();
         for (const name of prev) {
@@ -220,18 +252,15 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
       }
       const parsed = parseMarketIndex(raw);
       if (parsed.ok) indexRef.current = parsed.index;
-      // 索引写入之后再取代次、重读已安装列表并对账：等索引期间的安装 / 卸载已推进过代次也不会漏掉
-      // 按新索引的检查（如已安装版本的模板只在新索引里），列表也是写入之后的
       await refreshInstalled();
-      // 等列表期间又发起了新的读取：这次的索引已过时，不提交
       if (mine !== seq.current) return;
       if (!parsed.ok) throw new Error(fill(t.invalid, { message: parsed.errors[0] ?? "" }));
       if (parsed.warnings.length) console.warn("[market] 跳过不合格的条目：", parsed.warnings);
       setLoaded({ index: parsed.index, skipped: parsed.warnings.length, fetch: fetched });
       setLoadError(null);
     } catch (e) {
-      if (kind === "plugin" && mine === seq.current) {
-        // 官方索引不可用时，仍允许管理本机安装。
+      if (mine === seq.current) {
+        // 索引拉取失败或离线时，三类均仍读取本地已安装列表以便管理
         await refreshInstalled().catch(() => {});
       }
       if (mine === seq.current) setLoadError(errorText(e, t.loadFailed));
@@ -239,6 +268,11 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
       if (mine === seq.current) setLoading(false);
     }
   };
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 切换页签类型时重置展开状态
+  useEffect(() => {
+    setInstalledExpanded(false);
+  }, [kind]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: 市场可见时重新读取索引和安装状态
   useEffect(() => {
@@ -249,6 +283,14 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
       listGen.current++;
     };
   }, [active, kind]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 响应顶栏刷新按钮触发的强制刷新
+  useEffect(() => {
+    if (refreshTrigger !== prevRefreshRef.current) {
+      prevRefreshRef.current = refreshTrigger;
+      if (active) void load(true);
+    }
+  }, [refreshTrigger, active]);
 
   /** 一次只做一个安装、卸载或保存：在第一次 await 之前同步加锁，连点不会开出第二个操作 */
   const exclusive = async (name: string, fn: () => Promise<void>) => {
@@ -283,7 +325,6 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
         try {
           saved = await platform.marketEnvGet(entry.name);
         } catch (e) {
-          // 读不出已保存的值时不能当作空：安装会用空值覆盖它们。没有要填的变量时照常安装
           if (Object.keys(version.mcp?.env ?? {}).length) {
             setDetail(entry.name);
             setActionError({
@@ -302,8 +343,6 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
       }
       setBusy(entry.name);
       try {
-        // 从卡片安装（沿用已保存的值）时传 null：进入同名操作锁后再读，排队期间 MCP 页签保存的新值不会被这里
-        // 先读到的旧值覆盖；没有要填的变量时值无关紧要。详情里提交的值照用
         const declared = Object.keys(version.mcp?.env ?? {}).length > 0;
         const { installed: inst, test } = await installMarketMcp(
           platform,
@@ -313,7 +352,6 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
           prev,
         );
         await refreshInstalled();
-        // 新安装的测试结果；测试本身失败时清掉旧安装的结果，不把它显示在新版本上
         setTests((m) => {
           const { [inst.name]: _, ...rest } = m;
           return test ? { ...rest, [inst.name]: test } : rest;
@@ -372,7 +410,6 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
       if (entry.kind === "mcp" && inst?.kind === "mcp") {
         await uninstallMarketMcp(platform, inst);
         setTests(({ [entry.name]: _, ...rest }) => rest);
-        // 关掉详情：表单里还留着刚删除的值，再点安装会把它们写回
         setDetail(null);
         setNotice(fill(tm.uninstalled, { name: localized(entry.title) }));
       } else {
@@ -380,13 +417,15 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
           if (!inst) throw new Error(tp.changed);
           await uninstallPlugin(platform, inst);
           setDetail(null);
-        } else await platform.marketUninstall(entry.kind, entry.name);
+        } else {
+          await platform.marketUninstall(entry.kind, entry.name);
+          setDetail((cur) => (cur === entry.name ? null : cur));
+        }
         setNotice(fill(t.uninstalled, { name: localized(entry.title) }));
       }
       await refreshInstalled();
     } catch (e) {
       setActionError({ title: t.uninstallFailed, message: errorText(e, t.uninstallFailed) });
-      // 失败时也重读已安装列表：卸载可能已部分完成（如目录已改名），界面不能停在操作前的记录上
       await refreshInstalled().catch(() => {});
     }
   };
@@ -433,12 +472,10 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
         await saveMarketEnv(await getPlatform(), inst, version, values);
       } catch (e) {
         setActionError({ title: tm.saveFailed, message: errorText(e, tm.saveFailed) });
-        // 可能已停在“配置待写”：重读列表，界面改为提供修复（校验失败、什么也没改时照常可继续编辑）
         await refreshInstalled().catch(() => {});
         return;
       }
       setNotice(fill(tm.saved, { name: localized(entry.title) }));
-      // 重读安装记录：清掉保存期间并发刷新可能读到的 configPending，刷新失败时不把已提交的保存报为保存失败
       try {
         await refreshInstalled();
       } catch (e) {
@@ -451,215 +488,348 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
     });
 
   const index = loaded?.index ?? null;
-  const results = useMemo(
-    () => (index ? filterEntries(index, { ...filter, kind }) : []),
-    [index, filter, kind],
+  const partition = useMemo(
+    () =>
+      partitionKindEntries(
+        kind,
+        index,
+        installed,
+        { query, category: filter.category, sort: filter.sort },
+        appVersion,
+        { arch, missingServers: lostServers },
+      ),
+    [kind, index, installed, query, filter.category, filter.sort, appVersion, arch, lostServers],
   );
-  const browsing = !filter.query.trim() && filter.category === null;
-  const categories = index ? usedCategories(index, kind) : [];
-  const listedNames = useMemo(
-    () => new Set(index?.entries.filter((e) => e.kind === "plugin").map((e) => e.name)),
-    [index],
-  );
-  const otherPlugins =
-    kind === "plugin"
-      ? [...installed.values()].filter((e) => e.kind === "plugin" && !listedNames.has(e.name))
-      : [];
+
+  const {
+    installedItems,
+    totalInstalled,
+    marketEntries,
+    totalMarketAvailable,
+    availableCategories,
+  } = partition;
+  const effectiveCategory =
+    filter.category && availableCategories.includes(filter.category) ? filter.category : null;
+  const hasQuery = query.trim() !== "";
+  const browsing = !hasQuery && effectiveCategory === null;
+
   const detailEntry = active
     ? (index?.entries.find((e) => e.kind === kind && e.name === detail) ?? null)
     : null;
   const stateOf = (entry: MarketEntry) =>
     entryState(entry, installed, appVersion, { arch, missingServers: lostServers });
-  const patch = (p: Partial<ViewFilter>) => setFilter((f) => ({ ...f, ...p }));
+  const patch = (p: Partial<Omit<ViewFilter, "query">>) => setFilter((f) => ({ ...f, ...p }));
 
-  const cardProps = (entry: MarketEntry) => ({
-    entry,
-    state: stateOf(entry),
-    busy: busy === entry.name,
-    disabled: busy !== null,
-    onOpen: () => setDetail(entry.name),
-    onInstall: (v: MarketVersion) => void install(entry, v),
-  });
+  const showInstalledSection =
+    installedItems.length > 0 || (browsing && totalInstalled === 0 && totalMarketAvailable > 0);
+  const canCollapseInstalled = !hasQuery && installedItems.length > INSTALLED_COLLAPSE_LIMIT;
+  const visibleInstalled =
+    canCollapseInstalled && !installedExpanded
+      ? installedItems.slice(0, INSTALLED_COLLAPSE_LIMIT)
+      : installedItems;
+  const marketTrulyEmpty = Boolean(
+    index && totalMarketAvailable === 0 && totalInstalled === 0 && browsing,
+  );
+  const searchEmpty = Boolean(
+    hasQuery &&
+      installedItems.length === 0 &&
+      marketEntries.length === 0 &&
+      (index || totalInstalled > 0),
+  );
+  const totalMatches = installedItems.length + marketEntries.length;
 
   return (
     <div className="flex min-w-0 flex-col gap-5">
-      <div className="flex flex-col gap-3">
-        <div className="flex items-center gap-2">
-          <label htmlFor={searchId} className="sr-only">
-            {t.searchLabel}
-          </label>
-          <div className="relative min-w-0 flex-1">
-            <Icon
-              name="search"
-              size="sm"
-              className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted"
-            />
-            <input
-              id={searchId}
-              type="search"
-              value={filter.query}
-              placeholder={t.searchPlaceholders[kind]}
-              onChange={(e) => patch({ query: e.currentTarget.value })}
-              className={cn(settingsInputClass, "pl-9")}
-            />
-          </div>
-          <button
-            type="button"
-            aria-label={t.refresh}
-            disabled={loading}
-            onClick={() => void load(true)}
-            className={settingsIconButtonClass}
-          >
-            <Icon
-              name={loading ? "loader" : "refresh"}
-              size="sm"
-              className={cn(loading && "animate-spin")}
-            />
-          </button>
+      {!hideToolbar && (
+        <div className="flex items-center justify-end gap-2">
+          <ExpandableSearch
+            value={query}
+            open={searchOpen}
+            onOpenChange={setSearchOpen}
+            onChange={setQuery}
+            label={t.searchLabel}
+            placeholder={t.searchPlaceholders[kind]}
+            clearLabel={t.clearSearch}
+            closeLabel={t.closeSearch}
+          />
+          <Tooltip content={t.refresh}>
+            <button
+              type="button"
+              aria-label={t.refresh}
+              disabled={loading}
+              onClick={() => void load(true)}
+              className={cn(
+                settingsIconButtonClass,
+                "bg-surface shadow-[0_1px_2px_rgb(0_0_0/0.05)] ring-1 ring-inset ring-black/[0.08] dark:bg-white/[0.07] dark:shadow-none dark:ring-white/[0.1]",
+              )}
+            >
+              <Icon
+                name={loading ? "loader" : "refresh"}
+                size="sm"
+                className={cn(loading && "session-spinner")}
+              />
+            </button>
+          </Tooltip>
         </div>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          {index && categories.length > 0 && (
-            <fieldset className="flex flex-wrap items-center gap-1.5">
-              <legend className="sr-only">{t.categoryLabel}</legend>
-              <Chip pressed={filter.category === null} onClick={() => patch({ category: null })}>
-                {t.categoryAll}
-              </Chip>
-              {categories.map((c) => (
-                <Chip
-                  key={c}
-                  pressed={filter.category === c}
-                  onClick={() => patch({ category: c })}
-                >
-                  {categoryTitle(index, c)}
-                </Chip>
-              ))}
-            </fieldset>
-          )}
-          <SettingsSelect
-            aria-label={t.sortLabel}
-            value={filter.sort}
-            onChange={(e) => patch({ sort: e.currentTarget.value as MarketSort })}
-            wrapperClassName="ml-auto"
-          >
-            {SORTS.map((s) => (
-              <option key={s} value={s}>
-                {t.sorts[s]}
-              </option>
-            ))}
-          </SettingsSelect>
-        </div>
-      </div>
+      )}
 
       {loaded?.fetch.error && (
-        <p role="status" className="flex items-center gap-2 text-xs text-warning">
-          <Icon name="wifi-off" size="xs" />
-          {fill(t.offline, { time: formatDate(loaded.fetch.fetchedAt, true) })}
-        </p>
+        <div
+          role="status"
+          className="flex items-center gap-2 rounded-xl bg-warning/[0.08] px-3.5 py-2.5 text-xs text-warning ring-1 ring-inset ring-warning/20"
+        >
+          <Icon name="wifi-off" size="xs" className="shrink-0" />
+          <span>{fill(t.offline, { time: formatDate(loaded.fetch.fetchedAt, true) })}</span>
+        </div>
       )}
       {loaded && loaded.skipped > 0 && (
-        <p className="text-xs text-muted">{fill(t.skipped, { n: loaded.skipped })}</p>
+        <p className="px-1 text-xs text-muted">{fill(t.skipped, { n: loaded.skipped })}</p>
       )}
-      {notice && (
-        <p role="status" className="flex items-center gap-2 text-xs text-success">
-          <Icon name="check-circle" size="xs" />
-          {notice}
-        </p>
-      )}
+      {notice && <SettingsAlert tone="neutral" role="status" message={notice} />}
       {actionError && detailEntry?.kind !== "plugin" && (
         <SettingsAlert title={actionError.title} message={actionError.message} />
       )}
 
-      {!index ? (
-        loadError ? (
-          <div className="flex flex-col items-start gap-3">
-            <SettingsAlert message={loadError} />
-            <button type="button" className={settingsButtonClass} onClick={() => void load(true)}>
-              <Icon name="retry" size="xs" />
-              {t.retry}
-            </button>
-          </div>
-        ) : (
-          <p role="status" className="text-xs text-muted">
-            {t.loading}
-          </p>
-        )
-      ) : (
-        <>
-          {loadError && <SettingsAlert message={loadError} />}
-          {results.length > 0 ? (
-            <>
-              {!browsing && (
-                <p role="status" className="text-xs text-muted">
-                  {fill(t.results, { n: results.length })}
-                </p>
-              )}
-              <ul className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
-                {results.map((e) => (
-                  <EntryCard key={e.name} {...cardProps(e)} />
-                ))}
-              </ul>
-            </>
-          ) : (
-            <p role="status" className="text-xs text-muted">
-              {browsing ? t.emptyMarkets[kind] : t.empty}
-            </p>
-          )}
-        </>
+      {hasQuery && totalMatches > 0 && (
+        <p role="status" className="px-1 text-xs text-muted">
+          {fill(t.results, { n: totalMatches })}
+        </p>
       )}
 
-      {otherPlugins.length > 0 && (
-        <section>
-          <h3 className="mb-2 text-sm font-medium text-fg">{tp.otherInstalled}</h3>
-          <ul className="space-y-2">
-            {otherPlugins.map((inst) => (
-              <li
-                key={inst.name}
-                className="settings-card flex flex-wrap items-center justify-between gap-2 rounded-xl p-3"
+      {showInstalledSection && (
+        <section
+          aria-labelledby={`${kind}-installed-heading`}
+          className="flex min-w-0 flex-col gap-2"
+        >
+          <div className="flex items-center justify-between gap-3 px-1">
+            <div className="flex items-center gap-2">
+              <h3
+                id={`${kind}-installed-heading`}
+                className="text-xs font-medium tracking-wide text-muted"
               >
-                <span className="text-sm text-fg">
-                  {inst.name} · v{inst.version}
-                </span>
-                <div className="flex items-center gap-2">
-                  {inst.connector && (
-                    <button
-                      type="button"
-                      className={settingsButtonClass}
-                      aria-expanded={detail === inst.name}
-                      onClick={() => setDetail(detail === inst.name ? null : inst.name)}
-                    >
-                      {tp.connection}
-                    </button>
-                  )}
-                  <PluginToggle
-                    inst={inst}
-                    name={inst.name}
-                    disabled={busy !== null}
-                    onToggle={() => void togglePlugin(inst, inst.name)}
+                {t.installedTitle}
+              </h3>
+              <CountPill count={hasQuery ? installedItems.length : totalInstalled} />
+            </div>
+            <div className="flex items-center gap-3">
+              {totalInstalled > 0 && (
+                <span className="text-2xs text-muted">{t.sessionHintShort}</span>
+              )}
+              {canCollapseInstalled && (
+                <button
+                  type="button"
+                  aria-expanded={installedExpanded}
+                  onClick={() => setInstalledExpanded((v) => !v)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium text-muted transition-colors duration-150 hover:bg-black/[0.045] hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/45 motion-reduce:transition-none dark:hover:bg-white/[0.07]"
+                >
+                  <span>
+                    {installedExpanded
+                      ? t.collapseInstalled
+                      : fill(t.expandInstalled, { n: installedItems.length })}
+                  </span>
+                  <Icon
+                    name="chevron-down"
+                    size="xs"
+                    className={cn(
+                      "transition-transform duration-200 motion-reduce:transition-none",
+                      installedExpanded && "rotate-180",
+                    )}
                   />
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    onClick={() => void uninstall({ ...inst, title: { zh: inst.name } })}
-                    className={settingsButtonClass}
-                    aria-label={fill(t.action, { action: t.uninstall, name: inst.name })}
-                  >
-                    {t.uninstall}
-                  </button>
-                </div>
-                {active && inst.connector && detail === inst.name && (
-                  <div className="w-full">
-                    <PluginConnectionPanel
-                      key={inst.installId}
-                      inst={inst}
-                      disabled={busy !== null}
-                      run={exclusive}
-                    />
-                  </div>
+                </button>
+              )}
+            </div>
+          </div>
+          {totalInstalled === 0 ? (
+            <div className="settings-card flex items-center gap-3 rounded-2xl px-4 py-3">
+              <span
+                aria-hidden
+                className="grid size-8 shrink-0 place-items-center rounded-lg bg-black/[0.035] text-muted ring-1 ring-inset ring-black/[0.04] dark:bg-white/[0.06] dark:ring-white/[0.07]"
+              >
+                <Icon
+                  name={kind === "skill" ? "bulb" : kind === "mcp" ? "server" : "puzzle"}
+                  size="sm"
+                />
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-medium text-fg">{t.installedEmpty[kind]}</p>
+                <p className="text-xs text-muted">{t.installedEmptyHint}</p>
+              </div>
+            </div>
+          ) : (
+            <ul
+              aria-label={t.installedTitle}
+              className="grid min-w-0 grid-cols-1 gap-2.5 sm:grid-cols-2"
+            >
+              {visibleInstalled.map((item) => (
+                <InstalledRow
+                  key={item.inst.name}
+                  item={item}
+                  active={active}
+                  busy={busy === item.inst.name}
+                  disabled={busy !== null}
+                  detailOpen={detail === item.inst.name}
+                  onOpen={() => setDetail(item.inst.name)}
+                  onToggleConnection={() =>
+                    setDetail(detail === item.inst.name ? null : item.inst.name)
+                  }
+                  onInstall={(v) => item.entry && void install(item.entry, v)}
+                  onTogglePlugin={(displayName) => void togglePlugin(item.inst, displayName)}
+                  onUninstall={() =>
+                    void uninstall({
+                      kind: item.inst.kind,
+                      name: item.inst.name,
+                      title: item.entry?.title ?? { zh: item.inst.name },
+                    })
+                  }
+                  runPluginAction={exclusive}
+                />
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
+      {searchEmpty ? (
+        <div className="settings-card flex flex-col items-center gap-2.5 rounded-2xl px-6 py-10 text-center">
+          <span
+            aria-hidden
+            className="grid size-10 place-items-center rounded-xl bg-black/[0.045] text-muted dark:bg-white/[0.06]"
+          >
+            <Icon name="search" size="md" />
+          </span>
+          <p className="text-sm font-medium text-fg">{t.empty}</p>
+          <button
+            type="button"
+            className={compactButtonClass}
+            onClick={() => {
+              setQuery("");
+              setSearchOpen(false);
+            }}
+          >
+            {t.clearSearch}
+          </button>
+        </div>
+      ) : marketTrulyEmpty ? (
+        <div className="settings-card flex flex-col items-center gap-2 rounded-2xl px-6 py-12 text-center">
+          <span
+            aria-hidden
+            className="grid size-11 place-items-center rounded-2xl bg-black/[0.045] text-muted ring-1 ring-inset ring-black/[0.05] dark:bg-white/[0.06] dark:ring-white/[0.08]"
+          >
+            <Icon
+              name={kind === "skill" ? "bulb" : kind === "mcp" ? "server" : "puzzle"}
+              size="lg"
+            />
+          </span>
+          <p className="mt-1 text-sm font-medium text-fg">{t.emptyMarkets[kind]}</p>
+          <p className="max-w-sm text-xs leading-relaxed text-muted">{t.emptyMarketHints[kind]}</p>
+        </div>
+      ) : (
+        <section aria-labelledby={`${kind}-market-heading`} className="flex min-w-0 flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 px-1">
+            <div className="flex items-center gap-2">
+              <h3
+                id={`${kind}-market-heading`}
+                className="text-xs font-medium tracking-wide text-muted"
+              >
+                {t.marketTitle}
+              </h3>
+              {index && (
+                <CountPill
+                  count={
+                    hasQuery || effectiveCategory ? marketEntries.length : totalMarketAvailable
+                  }
+                />
+              )}
+            </div>
+            {index && totalMarketAvailable > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {availableCategories.length > 0 && (
+                  <fieldset className="flex flex-wrap items-center gap-1">
+                    <legend className="sr-only">{t.categoryLabel}</legend>
+                    <Chip
+                      pressed={effectiveCategory === null}
+                      onClick={() => patch({ category: null })}
+                    >
+                      {t.categoryAll}
+                    </Chip>
+                    {availableCategories.map((c) => (
+                      <Chip
+                        key={c}
+                        pressed={effectiveCategory === c}
+                        onClick={() => patch({ category: c })}
+                      >
+                        {categoryTitle(index, c)}
+                      </Chip>
+                    ))}
+                  </fieldset>
                 )}
-              </li>
-            ))}
-          </ul>
-          <p className="mt-2 text-xs text-muted">{tp.sessionHint}</p>
+                <SettingsSelect
+                  aria-label={t.sortLabel}
+                  size="sm"
+                  align="end"
+                  value={filter.sort}
+                  onValueChange={(value) => patch({ sort: value as MarketSort })}
+                  options={SORTS.map((s) => ({ value: s, label: t.sorts[s] }))}
+                />
+              </div>
+            )}
+          </div>
+
+          {!index ? (
+            loadError ? (
+              <div className="settings-card flex flex-col items-start gap-3 rounded-2xl p-4">
+                <SettingsAlert message={loadError} className="w-full" />
+                <button
+                  type="button"
+                  className={settingsButtonClass}
+                  onClick={() => void load(true)}
+                >
+                  <Icon name="retry" size="xs" />
+                  {t.retry}
+                </button>
+              </div>
+            ) : (
+              <div
+                role="status"
+                className="settings-card flex items-center justify-center gap-2 rounded-2xl px-4 py-10 text-sm text-muted"
+              >
+                <Icon name="loader" size="sm" className="session-spinner shrink-0" />
+                <span>{t.loading}</span>
+              </div>
+            )
+          ) : (
+            <>
+              {loadError && <SettingsAlert message={loadError} />}
+              {totalMarketAvailable === 0 && totalInstalled > 0 && browsing ? (
+                <div className="settings-card flex items-center justify-center gap-2 rounded-2xl px-4 py-6 text-xs text-muted">
+                  <Icon name="check-circle" size="sm" className="text-success" />
+                  <span>{t.allInstalled[kind]}</span>
+                </div>
+              ) : marketEntries.length > 0 ? (
+                <ul
+                  aria-label={t.marketTitle}
+                  className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2"
+                >
+                  {marketEntries.map((entry) => (
+                    <MarketCard
+                      key={entry.name}
+                      index={index}
+                      entry={entry}
+                      state={stateOf(entry)}
+                      busy={busy === entry.name}
+                      disabled={busy !== null}
+                      onOpen={() => setDetail(entry.name)}
+                      onInstall={(v) => void install(entry, v)}
+                    />
+                  ))}
+                </ul>
+              ) : (
+                <div className="settings-card flex items-center justify-center rounded-2xl px-4 py-8 text-xs text-muted">
+                  {t.empty}
+                </div>
+              )}
+            </>
+          )}
         </section>
       )}
 
@@ -687,6 +857,14 @@ export function MarketView({ kind, active = true }: { kind: MarketKind; active?:
   );
 }
 
+function CountPill({ count }: { count: number }) {
+  return (
+    <span className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-black/[0.05] px-1.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.08]">
+      {count}
+    </span>
+  );
+}
+
 function Chip({
   pressed,
   onClick,
@@ -702,10 +880,10 @@ function Chip({
       aria-pressed={pressed}
       onClick={onClick}
       className={cn(
-        "inline-flex h-7 cursor-pointer items-center rounded-full px-3 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/45 motion-reduce:transition-none",
+        "inline-flex h-7 cursor-pointer items-center rounded-full px-3 text-xs font-medium transition-[background-color,color,box-shadow] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/45 motion-reduce:transition-none",
         pressed
-          ? "bg-fg text-surface"
-          : "bg-black/[0.04] text-muted hover:bg-black/[0.07] hover:text-fg dark:bg-white/[0.06] dark:hover:bg-white/[0.1]",
+          ? "bg-surface text-fg shadow-[0_1px_2px_rgb(0_0_0/0.08)] ring-1 ring-inset ring-black/[0.08] dark:bg-white/[0.14] dark:shadow-none dark:ring-white/[0.12]"
+          : "text-muted hover:bg-black/[0.045] hover:text-fg dark:hover:bg-white/[0.07]",
       )}
     >
       {children}
@@ -714,11 +892,20 @@ function Chip({
 }
 
 /** 条目图标：索引给了图标时经薄壳读取（转成 data: URL），没有或读取失败时用通用图标 */
-function EntryIcon({ entry }: { entry: MarketEntry }) {
+function EntryIcon({
+  entry,
+  size = "md",
+}: {
+  entry: Pick<MarketEntry, "kind" | "icon">;
+  size?: "sm" | "md";
+}) {
   const [src, setSrc] = useState<string | null>(null);
   useEffect(() => {
     const icon = entry.icon;
-    if (!icon) return;
+    if (!icon) {
+      setSrc(null);
+      return;
+    }
     let active = true;
     getPlatform()
       .then((p) => p.marketAsset(icon))
@@ -733,15 +920,18 @@ function EntryIcon({ entry }: { entry: MarketEntry }) {
   return (
     <span
       aria-hidden
-      className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-xl bg-black/[0.035] text-muted ring-1 ring-inset ring-black/[0.04] dark:bg-white/[0.06] dark:ring-white/[0.07]"
+      className={cn(
+        "grid shrink-0 place-items-center overflow-hidden rounded-xl bg-black/[0.035] text-muted ring-1 ring-inset ring-black/[0.05] dark:bg-white/[0.06] dark:ring-white/[0.08]",
+        size === "sm" ? "size-9" : "size-10",
+      )}
     >
       {src ? (
         // biome-ignore lint/performance/noImgElement: 静态导出、data: URL，不经过 next/image
-        <img src={src} alt="" className="size-7" />
+        <img src={src} alt="" className={size === "sm" ? "size-6" : "size-7"} />
       ) : (
         <Icon
           name={entry.kind === "skill" ? "bulb" : entry.kind === "mcp" ? "server" : "puzzle"}
-          size="md"
+          size={size === "sm" ? "sm" : "md"}
         />
       )}
     </span>
@@ -754,32 +944,42 @@ function StatusButton({
   busy,
   disabled,
   onInstall,
+  variant = "card",
 }: {
   entry: MarketEntry;
   state: EntryState;
   busy: boolean;
   disabled: boolean;
   onInstall: (v: MarketVersion) => void;
+  variant?: "card" | "detail";
 }) {
   const name = localized(entry.title);
   const { status, target } = state;
   if (busy) {
     return (
-      <span role="status" className="inline-flex h-8 items-center gap-1.5 text-xs text-muted">
-        <Icon name="loader" size="xs" className="animate-spin" />
+      <span role="status" className="inline-flex h-7 items-center gap-1.5 text-xs text-muted">
+        <Icon name="loader" size="xs" className="session-spinner" />
         {entry.kind === "plugin" ? tp.busy : t.installing}
       </span>
     );
   }
   if ((status === "install" || status === "update" || status === "broken") && target) {
     const label = status === "broken" ? t.repair : t.status[status];
+    const cls =
+      variant === "detail"
+        ? status === "install"
+          ? settingsPrimaryButtonClass
+          : settingsButtonClass
+        : status === "install"
+          ? cardInstallPillClass
+          : compactButtonClass;
     return (
       <button
         type="button"
         disabled={disabled}
         aria-label={fill(t.action, { action: label, name })}
         onClick={() => onInstall(target)}
-        className={status === "install" ? settingsPrimaryButtonClass : settingsButtonClass}
+        className={cls}
       >
         {status === "install" && <Icon name="download" size="xs" />}
         {label}
@@ -791,8 +991,8 @@ function StatusButton({
       ? t.statusHint[status]
       : undefined;
   const label = (
-    <span className="inline-flex h-8 items-center gap-1 text-xs text-muted">
-      {status === "installed" && <Icon name="check" size="xs" />}
+    <span className="inline-flex h-7 items-center gap-1 text-xs text-muted">
+      {status === "installed" && <Icon name="check" size="xs" className="text-success" />}
       {status === "installed" && entry.kind === "plugin"
         ? state.installed?.enabled
           ? tp.enabled
@@ -814,7 +1014,7 @@ function PluginToggle({
   disabled: boolean;
   onToggle: () => void;
 }) {
-  if (inst.broken) return <span className="text-xs text-muted">{t.status.broken}</span>;
+  if (inst.broken) return null;
   const action = inst.enabled ? tp.disable : tp.enable;
   return (
     <button
@@ -822,14 +1022,166 @@ function PluginToggle({
       disabled={disabled}
       onClick={onToggle}
       aria-label={fill(t.action, { action, name })}
-      className={settingsButtonClass}
+      className={compactButtonClass}
     >
       {action}
     </button>
   );
 }
 
-function EntryCard({
+/** 上方「已安装」双列紧凑卡片：集中管理版本、状态、更新、修复、启停与卸载 */
+function InstalledRow({
+  item,
+  active,
+  busy,
+  disabled,
+  detailOpen,
+  onOpen,
+  onToggleConnection,
+  onInstall,
+  onTogglePlugin,
+  onUninstall,
+  runPluginAction,
+}: {
+  item: InstalledItem;
+  active: boolean;
+  busy: boolean;
+  disabled: boolean;
+  detailOpen: boolean;
+  onOpen: () => void;
+  onToggleConnection: () => void;
+  onInstall: (v: MarketVersion) => void;
+  onTogglePlugin: (displayName: string) => void;
+  onUninstall: () => void;
+  runPluginAction: PluginAction;
+}) {
+  const { inst, entry, state } = item;
+  const title = entry ? localized(entry.title) : inst.name;
+  const description = entry?.description ? localized(entry.description) : "";
+
+  const isBroken = inst.broken || inst.missing || inst.configPending || state?.status === "broken";
+  const hasUpdate = !isBroken && state?.status === "update" && state.target !== null;
+  const target = state?.target ?? null;
+
+  const statusBadge = isBroken ? (
+    <StatusPill tone="danger">{t.status.broken}</StatusPill>
+  ) : hasUpdate && target ? (
+    <StatusPill tone="warning">{fill(t.updateAvailable, { version: target.version })}</StatusPill>
+  ) : inst.kind === "plugin" ? (
+    <StatusPill tone={inst.enabled ? "success" : "neutral"}>
+      {inst.enabled ? tp.enabled : tp.disabled}
+    </StatusPill>
+  ) : null;
+
+  const isExpandedUnlisted = !entry && inst.kind === "plugin" && inst.connector && detailOpen;
+
+  return (
+    <li
+      className={cn(
+        "settings-card market-card group relative flex min-w-0 flex-col gap-2 rounded-2xl p-3.5",
+        isExpandedUnlisted && "sm:col-span-2",
+      )}
+    >
+      <div className="flex items-start gap-2.5">
+        <EntryIcon entry={{ kind: inst.kind, icon: entry?.icon }} size="sm" />
+        <div className="min-w-0 flex-1">
+          {entry ? (
+            <button
+              type="button"
+              onClick={onOpen}
+              aria-label={fill(t.openDetail, { name: title })}
+              className="block w-full cursor-pointer text-left focus-visible:outline-none after:absolute after:inset-0 after:rounded-2xl focus-visible:after:ring-2 focus-visible:after:ring-accent/45"
+            >
+              <span className="block truncate text-sm font-medium text-fg">{title}</span>
+            </button>
+          ) : (
+            <span className="block truncate text-sm font-medium text-fg">{title}</span>
+          )}
+          <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+            <span className="text-2xs text-muted tabular-nums">v{inst.version}</span>
+            {!entry && <Badge>{tp.otherInstalled}</Badge>}
+            {statusBadge}
+          </div>
+        </div>
+
+        <div className="relative z-10 flex shrink-0 items-center gap-1">
+          {busy ? (
+            <span
+              role="status"
+              className="inline-flex h-7 items-center gap-1.5 px-1.5 text-xs text-muted"
+            >
+              <Icon name="loader" size="xs" className="session-spinner" />
+              {inst.kind === "plugin" ? tp.busy : t.uninstalling}
+            </span>
+          ) : (
+            <>
+              {(isBroken || hasUpdate) && target && entry && (
+                <button
+                  type="button"
+                  disabled={disabled}
+                  aria-label={fill(t.action, {
+                    action: isBroken ? t.repair : t.status.update,
+                    name: title,
+                  })}
+                  onClick={() => onInstall(target)}
+                  className={compactButtonClass}
+                >
+                  {isBroken ? t.repair : t.status.update}
+                </button>
+              )}
+              {!entry && inst.kind === "plugin" && inst.connector && (
+                <button
+                  type="button"
+                  className={compactButtonClass}
+                  aria-expanded={detailOpen}
+                  onClick={onToggleConnection}
+                >
+                  {tp.connection}
+                </button>
+              )}
+              {inst.kind === "plugin" && (
+                <PluginToggle
+                  inst={inst}
+                  name={title}
+                  disabled={disabled}
+                  onToggle={() => onTogglePlugin(title)}
+                />
+              )}
+              <Tooltip content={t.uninstall}>
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={onUninstall}
+                  aria-label={fill(t.action, { action: t.uninstall, name: title })}
+                  className={cn(settingsIconButtonClass, "size-7 enabled:hover:text-danger")}
+                >
+                  <Icon name="trash" size="sm" />
+                </button>
+              </Tooltip>
+            </>
+          )}
+        </div>
+      </div>
+
+      {description && <p className="truncate text-xs text-muted">{description}</p>}
+
+      {active && isExpandedUnlisted && (
+        <div className="relative z-10 mt-1 border-t border-black/[0.055] pt-3 dark:border-white/[0.06]">
+          <PluginConnectionPanel
+            key={inst.installId}
+            inst={inst}
+            disabled={disabled}
+            run={runPluginAction}
+          />
+        </div>
+      )}
+    </li>
+  );
+}
+
+/** 下方「能力市场」双列瓷白卡片：轻量胶囊操作、整卡可点击看详情 */
+function MarketCard({
+  index,
   entry,
   state,
   busy,
@@ -837,6 +1189,7 @@ function EntryCard({
   onOpen,
   onInstall,
 }: {
+  index: MarketIndex;
   entry: MarketEntry;
   state: EntryState;
   busy: boolean;
@@ -845,38 +1198,40 @@ function EntryCard({
   onInstall: (v: MarketVersion) => void;
 }) {
   const name = localized(entry.title);
+  const category = entry.metadata.category ? categoryTitle(index, entry.metadata.category) : null;
   return (
-    <li className="settings-card flex min-w-0 flex-col gap-3 rounded-2xl p-4">
-      <button
-        type="button"
-        onClick={onOpen}
-        aria-label={fill(t.openDetail, { name })}
-        className="flex min-w-0 cursor-pointer items-start gap-3 rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/45"
-      >
+    <li className="settings-card market-card group relative flex min-w-0 flex-col gap-2.5 rounded-2xl p-4">
+      <div className="flex items-start gap-3">
         <EntryIcon entry={entry} />
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-sm font-medium text-fg">{name}</span>
-          <span className="mt-1 line-clamp-2 text-xs text-muted">
-            {localized(entry.description)}
-          </span>
-        </span>
-      </button>
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-2xs text-muted tabular-nums">
-          {state.installed
-            ? fill(t.detail.installedVersion, { version: state.installed.version })
-            : state.target
-              ? `v${state.target.version}`
-              : ""}
-        </span>
-        <StatusButton
-          entry={entry}
-          state={state}
-          busy={busy}
-          disabled={disabled}
-          onInstall={onInstall}
-        />
+        <div className="min-w-0 flex-1">
+          <button
+            type="button"
+            onClick={onOpen}
+            aria-label={fill(t.openDetail, { name })}
+            className="block w-full cursor-pointer text-left focus-visible:outline-none after:absolute after:inset-0 after:rounded-2xl focus-visible:after:ring-2 focus-visible:after:ring-accent/45"
+          >
+            <span className="block truncate text-sm font-medium text-fg">{name}</span>
+          </button>
+          <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-2xs text-muted tabular-nums">
+            {category && <span>{category}</span>}
+            {category && state.target && <span aria-hidden>·</span>}
+            {state.target && <span>v{state.target.version}</span>}
+          </p>
+        </div>
+        <div className="relative z-10 shrink-0">
+          <StatusButton
+            entry={entry}
+            state={state}
+            busy={busy}
+            disabled={disabled}
+            onInstall={onInstall}
+            variant="card"
+          />
+        </div>
       </div>
+      <p className="line-clamp-2 text-xs leading-relaxed text-muted">
+        {localized(entry.description) || entry.name}
+      </p>
     </li>
   );
 }
@@ -931,7 +1286,7 @@ function TestLine({ test }: { test: TestState | undefined }) {
   if (test === "testing")
     return (
       <p role="status" className="flex items-center gap-1.5 text-xs text-muted">
-        <Icon name="loader" size="xs" className="animate-spin" />
+        <Icon name="loader" size="xs" className="session-spinner" />
         {tm.testing}
       </p>
     );
@@ -987,8 +1342,6 @@ function EntryDetail({
   const isMcp = entry?.kind === "mcp";
   const inst = state?.installed ?? null;
   const usable = inst && !inst.missing && !inst.broken && state?.status !== "broken";
-  // 表单只对应一个版本的模板，字段、校验与写入都用它：要安装、更新或修复时是目标版本（填的是它的参数）；
-  // 已是最新时是当前安装的版本（修改的是当前安装的值）
   const pending =
     state?.target &&
     (state.status === "install" || state.status === "update" || state.status === "broken")
@@ -1002,8 +1355,6 @@ function EntryDetail({
   const env = template?.env ?? {};
   const needsEnv = isMcp && Object.keys(env).length > 0;
   const editing = usable && !pending && formVersion === installedVersion && formVersion !== null;
-  // 已保存的值：打开详情时读出（安装、更新、修复时回填）。读取中与读取失败都不能当作“没有保存的值”，
-  // 否则提交会用空值覆盖已保存的值；读取成功前禁用表单与提交，迟到的结果也只替换“读取中”的状态
   const [envState, setEnvState] = useState<
     | { name: string; status: "loading" }
     | { name: string; status: "error"; message: string }
@@ -1040,88 +1391,97 @@ function EntryDetail({
   const formValues = envNow?.status === "ready" ? envNow.values : {};
   const blocked =
     !envReady || (template !== undefined && missingRequiredEnv(template, formValues).length > 0);
+
   return (
     <Dialog.Root open={open} onOpenChange={(o) => !o && onClose()}>
       <Dialog.Portal>
-        <Dialog.Overlay className="glass-fade fixed inset-0 z-50 bg-black/25" />
-        <Dialog.Content className="fixed inset-y-2 right-2 z-50 flex w-[min(calc(100vw-1rem),460px)] flex-col overflow-hidden rounded-2xl bg-surface text-fg shadow-2xl ring-1 ring-black/[0.08] outline-none dark:ring-white/[0.1]">
+        <Dialog.Overlay className="glass-fade fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px]" />
+        <Dialog.Content className="market-drawer-in fixed inset-y-2 right-2 z-50 flex w-[min(calc(100vw-1rem),480px)] flex-col overflow-hidden rounded-2xl bg-[var(--settings-canvas)] text-fg shadow-2xl ring-1 ring-black/[0.08] outline-none dark:ring-white/[0.1]">
           {entry && state && (
             <>
-              <div className="flex items-start gap-3 border-b border-black/[0.06] p-5 dark:border-white/[0.08]">
-                <EntryIcon entry={entry} />
-                <div className="min-w-0 flex-1">
-                  <Dialog.Title className="flex items-center gap-2 text-lg font-semibold">
-                    <span className="truncate">{localized(entry.title)}</span>
-                    <Badge>{t.kinds[entry.kind]}</Badge>
-                  </Dialog.Title>
-                  <Dialog.Description className="mt-1 text-xs text-muted">
-                    {localized(entry.description) || entry.name}
-                  </Dialog.Description>
+              <div className="border-b border-black/[0.06] bg-surface dark:border-white/[0.08]">
+                <div className="flex items-start gap-3 px-5 pt-5 pb-3">
+                  <EntryIcon entry={entry} />
+                  <div className="min-w-0 flex-1">
+                    <Dialog.Title className="flex items-center gap-2 text-lg font-semibold">
+                      <span className="truncate">{localized(entry.title)}</span>
+                      <Badge>{t.kinds[entry.kind]}</Badge>
+                    </Dialog.Title>
+                    <Dialog.Description className="mt-1 text-xs text-muted">
+                      {localized(entry.description) || entry.name}
+                    </Dialog.Description>
+                  </div>
+                  <Dialog.Close aria-label={t.detail.close} className={settingsIconButtonClass}>
+                    <Icon name="x" size="sm" />
+                  </Dialog.Close>
                 </div>
-                <Dialog.Close aria-label={t.detail.close} className={settingsIconButtonClass}>
-                  <Icon name="x" size="sm" />
-                </Dialog.Close>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3">
-                <span className="text-xs text-muted">
-                  {state.installed
-                    ? fill(t.detail.installedVersion, { version: state.installed.version })
-                    : state.target
-                      ? fill(t.detail.recommended, { version: state.target.version })
-                      : t.statusHint.incompatible}
-                </span>
-                <div className="flex items-center gap-2">
-                  {entry.kind === "plugin" && inst && !inst.broken && !busy && (
-                    <PluginToggle
-                      inst={inst}
-                      name={localized(entry.title)}
-                      disabled={disabled}
-                      onToggle={() => onTogglePlugin(inst)}
+                <div className="flex flex-wrap items-center justify-between gap-2 px-5 pb-4">
+                  <span className="text-xs text-muted tabular-nums">
+                    {state.installed
+                      ? fill(t.detail.installedVersion, { version: state.installed.version })
+                      : state.target
+                        ? fill(t.detail.recommended, { version: state.target.version })
+                        : t.statusHint.incompatible}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {entry.kind === "plugin" && inst && !inst.broken && !busy && (
+                      <PluginToggle
+                        inst={inst}
+                        name={localized(entry.title)}
+                        disabled={disabled}
+                        onToggle={() => onTogglePlugin(inst)}
+                      />
+                    )}
+                    {state.installed && !busy && (
+                      <button
+                        type="button"
+                        disabled={disabled}
+                        onClick={onUninstall}
+                        className={settingsDangerButtonClass}
+                      >
+                        {t.uninstall}
+                      </button>
+                    )}
+                    <StatusButton
+                      entry={entry}
+                      state={state}
+                      busy={busy}
+                      disabled={disabled || (isMcp && blocked)}
+                      onInstall={(v) => onInstall(v, isMcp ? formValues : undefined)}
+                      variant="detail"
                     />
-                  )}
-                  {state.installed && !busy && (
-                    <button
-                      type="button"
-                      disabled={disabled}
-                      onClick={onUninstall}
-                      className={settingsButtonClass}
-                    >
-                      {t.uninstall}
-                    </button>
-                  )}
-                  <StatusButton
-                    entry={entry}
-                    state={state}
-                    busy={busy}
-                    disabled={disabled || (isMcp && blocked)}
-                    onInstall={(v) => onInstall(v, isMcp ? formValues : undefined)}
-                  />
+                  </div>
                 </div>
               </div>
-              <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 pb-6">
-                <p className="text-2xs text-muted">{t.detail.source}</p>
-                {entry.kind === "plugin" && <p className="text-xs text-muted">{tp.sessionHint}</p>}
+
+              <div className="scroll-thin min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 pb-6">
+                <p className="px-1 text-2xs text-muted">{t.detail.source}</p>
+                {entry.kind === "plugin" && (
+                  <p className="px-1 text-xs text-muted">{tp.sessionHint}</p>
+                )}
                 {entry.kind === "plugin" && pluginError && (
                   <SettingsAlert title={pluginError.title} message={pluginError.message} />
                 )}
                 {entry.kind === "plugin" &&
                   (inst?.connector ? (
-                    <PluginConnectionPanel
-                      key={inst.installId}
-                      inst={inst}
-                      disabled={disabled}
-                      run={runPluginAction}
-                    />
+                    <div className="settings-card rounded-2xl p-4">
+                      <PluginConnectionPanel
+                        key={inst.installId}
+                        inst={inst}
+                        disabled={disabled}
+                        run={runPluginAction}
+                      />
+                    </div>
                   ) : (
                     !inst &&
                     pending?.mcp?.transport === "http" && (
-                      <p className="text-xs text-muted">
+                      <p className="px-1 text-xs text-muted">
                         {tp.beforeInstall} {pending.mcp.url}
                       </p>
                     )
                   ))}
                 {isMcp && template && needsEnv && (
-                  <div className="flex flex-col gap-3">
+                  <div className="settings-card flex flex-col gap-3 rounded-2xl p-4">
                     <McpEnvForm
                       template={template}
                       values={formValues}
@@ -1132,7 +1492,7 @@ function EntryDetail({
                     />
                     {envNow?.status === "loading" && (
                       <p role="status" className="flex items-center gap-1.5 text-xs text-muted">
-                        <Icon name="loader" size="xs" className="animate-spin" />
+                        <Icon name="loader" size="xs" className="session-spinner" />
                         {tm.envLoading}
                       </p>
                     )}
@@ -1171,7 +1531,7 @@ function EntryDetail({
                   </div>
                 )}
                 {isMcp && usable && (
-                  <section className="flex flex-col items-start gap-2">
+                  <section className="settings-card flex flex-col items-start gap-2 rounded-2xl p-4">
                     <button
                       type="button"
                       disabled={disabled || test === "testing"}
@@ -1184,13 +1544,13 @@ function EntryDetail({
                     <TestLine test={test} />
                   </section>
                 )}
-                <section>
+                <section className="settings-card rounded-2xl p-4">
                   <h4 className="mb-2 text-xs font-medium text-muted">{t.detail.readme}</h4>
                   <Readme path={entry.readme} />
                 </section>
-                <section>
-                  <h4 className="mb-2 text-xs font-medium text-muted">{t.detail.versions}</h4>
-                  <ul className="space-y-2">
+                <section className="settings-card rounded-2xl p-4">
+                  <h4 className="mb-2.5 text-xs font-medium text-muted">{t.detail.versions}</h4>
+                  <ul className="space-y-2.5">
                     {entry.versions.map((v) => (
                       <li key={v.version} className="text-xs">
                         <p className="flex flex-wrap items-center gap-x-2 text-fg">
