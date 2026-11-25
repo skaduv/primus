@@ -201,7 +201,10 @@ export function SubagentCard({ call, info }: { call: SubagentCall; info: Subagen
                 />
               </button>
               {showTranscript && (
-                <TranscriptView path={details.transcript} refreshKey={details.stepCount} />
+                <TranscriptView
+                  path={details.transcript}
+                  refreshKey={`${details.stepCount}:${details.status}:${details.endedAt ?? ""}`}
+                />
               )}
             </div>
           )}
@@ -284,9 +287,7 @@ export function transcriptItems(entries: readonly unknown[]): TranscriptItem[] {
             .filter((b) => b?.type === "toolCall" && typeof b.name === "string")
             .map((b) => ({ name: b.name as string, arg: argLine(b.arguments) }))
         : [];
-    let text = textOf(content);
-    if (role === "toolResult" && text.length > OUTPUT_LIMIT)
-      text = `${text.slice(0, OUTPUT_LIMIT)}…`;
+    const text = textOf(content);
     items.push({
       key: `${i}`,
       role,
@@ -298,13 +299,42 @@ export function transcriptItems(entries: readonly unknown[]): TranscriptItem[] {
   return items;
 }
 
-function TranscriptView({ path, refreshKey }: { path: string; refreshKey: number }) {
+/** 工具结果：过长时先显示开头，可展开查看全部 */
+function ToolResultText({ text, isError }: { text: string; isError?: boolean | undefined }) {
+  const [full, setFull] = useState(false);
+  const long = text.length > OUTPUT_LIMIT;
+  return (
+    <div className="flex flex-col items-start gap-0.5">
+      <pre
+        className={cn(
+          "max-h-40 w-full overflow-auto rounded-md bg-hover/60 px-2 py-1 font-mono text-2xs text-fg/70",
+          full && "max-h-96",
+          isError && "text-danger",
+        )}
+      >
+        {long && !full ? `${text.slice(0, OUTPUT_LIMIT)}…` : text}
+      </pre>
+      {long && (
+        <button
+          type="button"
+          onClick={() => setFull((v) => !v)}
+          aria-expanded={full}
+          className="rounded text-2xs text-muted outline-none hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/40"
+        >
+          {full ? t.hideFullResult : fill(t.showFullResult, { n: text.length.toLocaleString() })}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function TranscriptView({ path, refreshKey }: { path: string; refreshKey: string }) {
   const [state, setState] = useState<
     | { kind: "loading" }
     | { kind: "error"; message: string }
     | { kind: "ok"; data: SubagentTranscript }
   >({ kind: "loading" });
-  // 子 Agent 仍在运行时，工具调用数变化后重新读取（只读，不跟随写入）
+  // 子 Agent 仍在运行时，工具调用数变化后重新读取；结束（状态变为终态）时再读一次，补上最后的结果与回答
   // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey 只用来触发重新读取
   useEffect(() => {
     let cancelled = false;
@@ -361,14 +391,7 @@ function TranscriptView({ path, refreshKey }: { path: string; refreshKey: number
                 </>
               )}
               {item.role === "toolResult" && item.text && (
-                <pre
-                  className={cn(
-                    "max-h-40 overflow-auto rounded-md bg-hover/60 px-2 py-1 font-mono text-2xs text-fg/70",
-                    item.isError && "text-danger",
-                  )}
-                >
-                  {item.text}
-                </pre>
+                <ToolResultText text={item.text} isError={item.isError} />
               )}
             </li>
           ))}

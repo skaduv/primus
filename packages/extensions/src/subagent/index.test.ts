@@ -19,7 +19,7 @@ import { buildLaunch, extensionFromArgv, killTree } from "./launch.ts";
 import { createLimiter } from "./limiter.ts";
 import { relayTitle, relayUiRequest } from "./relay.ts";
 import { assistantText, resultText, truncateHead } from "./result.ts";
-import { attachRpc, createLineSplitter } from "./rpc-client.ts";
+import { attachRpc, createLineSplitter, MAX_LINE_BYTES } from "./rpc-client.ts";
 import { DEFAULT_SETTINGS, parseSettings } from "./settings.ts";
 
 const CORE = "/opt/Primus/data/users/S-1/core";
@@ -49,7 +49,10 @@ class FakeChild extends EventEmitter {
     this.stdout.write(`${JSON.stringify(r)}\n`);
   }
   exit(code = 0) {
-    setImmediate(() => this.emit("exit", code, null));
+    setImmediate(() => {
+      this.emit("exit", code, null);
+      this.emit("close");
+    });
   }
   stdin = {
     write: (chunk: string) => {
@@ -106,7 +109,7 @@ function makeDeps(
   over: Partial<SubagentDeps> = {},
 ) {
   const children: FakeChild[] = [];
-  const spawn = vi.fn((_cmd: string, _args: string[]) => {
+  const spawn = vi.fn((_cmd: string, _args: string[], _opts?: { env?: Record<string, string> }) => {
     const c = new FakeChild(script);
     children.push(c);
     return c;
@@ -363,7 +366,49 @@ describe("rpc-client", () => {
     await vi.waitFor(() => expect(records).toEqual([{ type: "agent_settled", aborted: false }]));
     const q = rpc.request({ type: "get_state" });
     child.emit("exit", 1, null);
+    child.emit("close");
     await expect(q).resolves.toMatchObject({ success: false });
+  });
+  it("按 UTF-8 字节限制行长：超限报错并丢弃该行余下内容，下一行照常", () => {
+    const lines: string[] = [];
+    let overflow = 0;
+    const split = createLineSplitter(
+      (l) => lines.push(l),
+      () => overflow++,
+    );
+    // 中文每字 3 字节：字符数不到上限、字节数超过上限
+    const big = "中".repeat(Math.floor(MAX_LINE_BYTES / 3) + 1);
+    split(Buffer.from(big.slice(0, 10)));
+    split(Buffer.from(big.slice(10)));
+    split(Buffer.from('{"tail":1}\n{"ok":1}\n'));
+    expect(overflow).toBe(1);
+    expect(lines).toEqual(['{"ok":1}']);
+  });
+  it("退出后读完剩余输出才算结束；stdin 出错只让等待中的命令失败", async () => {
+    const child = new FakeChild(() => {});
+    const stdinErrors: ((e: Error) => void)[] = [];
+    Object.assign(child.stdin, {
+      on: (_e: "error", l: (e: Error) => void) => {
+        stdinErrors.push(l);
+        return child.stdin;
+      },
+    });
+    const records: unknown[] = [];
+    const rpc = attachRpc(child, (r) => records.push(r));
+    const q = rpc.request({ type: "get_state" });
+    stdinErrors[0]?.(new Error("EPIPE"));
+    await expect(q).resolves.toMatchObject({ success: false });
+    let done = false;
+    void rpc.exited.then(() => {
+      done = true;
+    });
+    child.emit("exit", 0, null);
+    child.emitRecord({ type: "agent_settled", aborted: false });
+    await new Promise((r) => setImmediate(r));
+    expect(done).toBe(false);
+    child.emit("close");
+    await rpc.exited;
+    expect(records).toEqual([{ type: "agent_settled", aborted: false }]);
   });
 });
 
@@ -498,7 +543,7 @@ describe("subagent 工具", () => {
       if (r.type !== "prompt") return;
       child.emitRecord({ type: "response", id: r.id, command: "prompt", success: true });
       child.stderr.write("boom\n");
-      setTimeout(() => child.emit("exit", 3, null), 10);
+      setTimeout(() => child.exit(3), 10);
     });
     const r = await createSubagent(deps).execute(
       "c",
@@ -676,11 +721,53 @@ describe("subagent 工具", () => {
     gate.readOnly = true;
     const { deps, spawn } = makeDeps(happy, { gate, mode: createModeChannel("full") });
     await createSubagent(deps).execute("c", { task: "t" }, undefined, undefined, ctx(), []);
-    const opts = spawn.mock.calls[0]?.[2] as unknown as { env: Record<string, string> };
+    const opts = spawn.mock.calls[0]?.[2] as { env: Record<string, string> };
     expect(opts.env).toMatchObject({
       PRIMUS_SUBAGENT: "1",
       PRIMUS_SUBAGENT_PLAN: "1",
       PRIMUS_SUBAGENT_MODE: "full",
+    });
+  });
+
+  it("排队中切换权限模式与计划模式：按拿到槽位时的值启动；会话关闭时排队中的不再启动", async () => {
+    const gate = createPlanGate();
+    const mode = createModeChannel("full");
+    let finishFirst!: () => void;
+    const { deps, spawn } = makeDeps(
+      (child, r) => {
+        if (r.type !== "prompt") return;
+        child.emitRecord({ type: "response", id: r.id, command: "prompt", success: true });
+        if (spawn.mock.calls.length === 1)
+          finishFirst = () => {
+            child.emitRecord(assistant("一"));
+            child.emitRecord({ type: "agent_settled", aborted: false });
+          };
+        else {
+          child.emitRecord(assistant("二"));
+          child.emitRecord({ type: "agent_settled", aborted: false });
+        }
+      },
+      { gate, mode, settings: () => ({ ...DEFAULT_SETTINGS, maxConcurrency: 1 }) },
+    );
+    const sub = createSubagent(deps);
+    const a = sub.execute("a", { task: "t" }, undefined, undefined, ctx(), []);
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+    const b = sub.execute("b", { task: "t" }, undefined, undefined, ctx(), []);
+    const c = sub.execute("c", { task: "t" }, undefined, undefined, ctx(), []);
+    await new Promise((r) => setImmediate(r));
+    mode.set("ask");
+    gate.readOnly = true;
+    // c 在排队中被停止（会话关闭时对排队中的同样生效）
+    sub.live.get("c")?.stop();
+    expect((await c).details.status).toBe("cancelled");
+    finishFirst();
+    await a;
+    expect((await b).details.status).toBe("done");
+    expect(spawn).toHaveBeenCalledTimes(2);
+    const second = spawn.mock.calls[1]?.[2] as { env: Record<string, string> } | undefined;
+    expect(second?.env).toMatchObject({
+      PRIMUS_SUBAGENT_PLAN: "1",
+      PRIMUS_SUBAGENT_MODE: "ask",
     });
   });
 });

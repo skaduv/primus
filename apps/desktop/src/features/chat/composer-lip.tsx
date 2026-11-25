@@ -35,18 +35,43 @@ function useGitBranch(path: string | null): Branch | null {
 const fill = (template: string, values: Record<string, string | number>) =>
   template.replace(/\{(\w+)\}/g, (all, k: string) => (k in values ? String(values[k]) : all));
 
-/** 唇条右侧：运行中 / 排队的子 Agent 数，悬停列出每个的名称与当前工具 */
-export function LipSubagents({ active }: { active: SubagentsData["active"] }) {
-  if (active.length === 0) return null;
+/** 运行中 / 排队的子 Agent 数的文字（唇条与读屏播报共用） */
+function subagentsLabel(active: SubagentsData["active"]): string {
   const ts = strings.chat.work.subagent;
   const running = active.filter((a) => a.status === "running").length;
   const queued = active.length - running;
-  const label = [
+  return [
     running > 0 ? fill(ts.lipRunning, { n: running }) : "",
     queued > 0 ? fill(ts.lipQueued, { n: queued }) : "",
   ]
     .filter(Boolean)
     .join(" · ");
+}
+
+/**
+ * 子 Agent 数量的读屏播报（礼貌）：始终挂载，唇条隐藏时也在；数量或排队状态变化时播报，
+ * 全部结束时播报一次“已全部结束”。不放每秒变化的计时。
+ */
+export function SubagentsAnnouncer({ active }: { active: SubagentsData["active"] }) {
+  const [seen, setSeen] = useState(false);
+  useEffect(() => {
+    if (active.length > 0) setSeen(true);
+  }, [active.length]);
+  const text =
+    active.length > 0 ? subagentsLabel(active) : seen ? strings.chat.work.subagent.lipIdle : "";
+  return (
+    <span role="status" aria-live="polite" className="sr-only">
+      {text}
+    </span>
+  );
+}
+
+/** 唇条右侧：运行中 / 排队的子 Agent 数，悬停列出每个的名称与当前工具 */
+export function LipSubagents({ active }: { active: SubagentsData["active"] }) {
+  if (active.length === 0) return null;
+  const ts = strings.chat.work.subagent;
+  const running = active.filter((a) => a.status === "running").length;
+  const label = subagentsLabel(active);
   const detail = active
     .map((a) => `${a.name}：${ts.status[a.status]}${a.currentTool ? `（${a.currentTool}）` : ""}`)
     .join("\n");

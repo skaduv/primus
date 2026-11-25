@@ -349,21 +349,30 @@ export function createSubagent(deps: SubagentDeps = defaultDeps()) {
     if (mp.model) details.model = mp.model;
     if (mp.thinking) details.thinking = mp.thinking;
     const transcript = transcriptPath(deps.env, ctx.sessionManager?.getSessionId?.(), toolCallId);
-    const launch = buildLaunch({
-      execPath: deps.execPath,
-      argv: deps.argv,
-      env: deps.env,
-      trusted: ctx.isProjectTrusted?.() ?? false,
-      tools: tp.tools,
-      ...(mp.model ? { model: mp.model } : {}),
-      ...(mp.thinking ? { thinking: mp.thinking } : {}),
-      ...(transcript ? { transcript } : {}),
-      systemPrompt: CHILD_PROMPT,
-      mode: deps.mode.current(),
-      planReadOnly,
-      web: tp.web,
-    });
-    if ("error" in launch) return fail(launch.error);
+    // 启动配置在拿到并发槽位之后才构建：排队期间父会话可能切换权限模式或进出计划模式，要按启动时的值
+    const makeLaunch = () => {
+      const readOnly = deps.gate.readOnly;
+      const plan = readOnly === planReadOnly ? tp : planTools(params.tools, activeTools, readOnly);
+      if ("error" in plan) return plan;
+      details.tools = plan.tools;
+      return buildLaunch({
+        execPath: deps.execPath,
+        argv: deps.argv,
+        env: deps.env,
+        trusted: ctx.isProjectTrusted?.() ?? false,
+        tools: plan.tools,
+        ...(mp.model ? { model: mp.model } : {}),
+        ...(mp.thinking ? { thinking: mp.thinking } : {}),
+        ...(transcript ? { transcript } : {}),
+        systemPrompt: CHILD_PROMPT,
+        mode: deps.mode.current(),
+        planReadOnly: readOnly,
+        web: plan.web,
+      });
+    };
+    // 先按当前状态试构建一次：参数本身有问题时不必排队
+    const precheck = makeLaunch();
+    if ("error" in precheck) return fail(precheck.error);
 
     widgetUi = ctx.ui;
     let lastPush = 0;
@@ -390,8 +399,16 @@ export function createSubagent(deps: SubagentDeps = defaultDeps()) {
       pushTimer = setTimeout(send, wait);
     };
 
+    // 任务级取消：排队阶段中止排队，运行阶段走 abort 流程（会话关闭时排队中的也不能再启动）
     let stopRequested: (() => void) | undefined;
-    const entry: Live = { details, stop: () => stopRequested?.() };
+    const queueAbort = new AbortController();
+    const entry: Live = {
+      details,
+      stop: () => {
+        queueAbort.abort();
+        stopRequested?.();
+      },
+    };
     live.set(toolCallId, entry);
     publishWidget();
     push(true);
@@ -399,12 +416,19 @@ export function createSubagent(deps: SubagentDeps = defaultDeps()) {
     let release: (() => void) | undefined;
     try {
       try {
-        release = await getLimiter().acquire(signal);
+        release = await getLimiter().acquire(
+          signal ? AbortSignal.any([signal, queueAbort.signal]) : queueAbort.signal,
+        );
       } catch {
+        release = undefined;
+      }
+      if (!release || queueAbort.signal.aborted || signal?.aborted) {
         details.status = "cancelled";
         details.endedAt = deps.now();
         return { content: [{ type: "text", text: TEXT.status.cancelled }], details, isError: true };
       }
+      const launch = makeLaunch();
+      if ("error" in launch) return fail(launch.error);
       if (transcript) {
         try {
           deps.mkdir(dirname(transcript));

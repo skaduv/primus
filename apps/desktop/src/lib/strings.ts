@@ -304,8 +304,11 @@ export const strings = {
         truncated: "过程较长，只显示开头部分",
         empty: "还没有记录",
         toolResult: "工具结果",
+        showFullResult: "展开全部（{n} 字符）",
+        hideFullResult: "收起",
         lipRunning: "{n} 个子 Agent 运行中",
         lipQueued: "{n} 个排队",
+        lipIdle: "子 Agent 已全部结束",
       },
       // 联网搜索与读取网页（ADR 0020）
       web: {

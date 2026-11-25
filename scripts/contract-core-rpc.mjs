@@ -300,15 +300,20 @@ const RESUME_SESSION_ID = "primus-contract-resume";
 const CASE_ARGS = { resume: ["--session-id", RESUME_SESSION_ID] };
 
 /** 第一方扩展 primus-bundle.js：dist 布局在入口旁的 extensions/，否则用 pnpm build:extensions 的产物 */
-function bundlePath() {
+function findBundle() {
   const candidates = [
     join(dirname(target.entry), "extensions", "primus-bundle.js"),
     join(repoRoot, "dist", "agent-core", "extensions", "primus-bundle.js"),
   ];
-  const found = candidates.find((p) => existsSync(p));
+  return candidates.find((p) => existsSync(p));
+}
+function bundlePath() {
+  const found = findBundle();
   if (!found) throw new ContractError("未找到 primus-bundle.js，请先运行 pnpm build:extensions");
   return found;
 }
+/** 依赖第一方扩展产物的用例：默认全量运行时产物缺失则跳过（只跑过 build:core 的流程），用 --case 点名时缺失即失败 */
+const NEEDS_BUNDLE = new Set(["subagent"]);
 
 /** 用例的额外启动参数；subagent 用例加载第一方扩展（子 Agent 由 primus-subagent 拉起） */
 const caseArgs = (name) => (name === "subagent" ? ["-e", bundlePath()] : (CASE_ARGS[name] ?? []));
@@ -885,13 +890,11 @@ const cases = {
     const [parentReq, childReq] = faux.requests;
     check(toolNames(parentReq).includes("subagent"), "主会话应提供 subagent 工具");
     check(lastUserText(childReq.body) === task, "子 Agent 收到的应是任务说明");
+    // --offline 下没有联网工具：子 Agent 只有默认的只读工具
     const childTools = toolNames(childReq);
     check(
-      childTools.includes("read") &&
-        !childTools.includes("subagent") &&
-        !childTools.includes("plan_submit") &&
-        !childTools.some((t) => t.startsWith("mcp__")),
-      `子 Agent 的工具不符：${json(childTools)}`,
+      json([...childTools].sort()) === json(["find", "grep", "ls", "read"]),
+      `子 Agent 的工具应只有 read / grep / find / ls：${json(childTools)}`,
     );
     check(systemText(childReq).includes("# 子 Agent"), "子 Agent 的系统提示词应带子 Agent 说明");
     check(!systemText(childReq).includes("# 进度说明"), "子 Agent 不应加载 narrate 的进度说明");
@@ -997,9 +1000,18 @@ try {
 if (target.note) console.log(`· dist 契约测试：${target.note}`);
 
 let failed = 0;
+let skipped = 0;
 try {
-  for (const name of selected)
+  for (const name of selected) {
+    if (!args.case && NEEDS_BUNDLE.has(name) && !findBundle()) {
+      console.log(
+        `- ${name}：跳过（未找到 primus-bundle.js；pnpm build:extensions 后用 --case ${name} 运行）`,
+      );
+      skipped++;
+      continue;
+    }
     if (!(await runCase(name, { entry: target.entry, nodeExe: target.nodeExe }))) failed++;
+  }
 } finally {
   removeDir(targetSandbox);
 }
@@ -1008,4 +1020,6 @@ if (failed) {
   console.error(`✗ RPC 契约测试：${failed}/${selected.length} 条用例失败`);
   process.exit(1);
 }
-console.log(`✓ RPC 契约测试：${selected.length} 条用例全部通过`);
+console.log(
+  `✓ RPC 契约测试：${selected.length - skipped} 条用例全部通过${skipped ? `（跳过 ${skipped} 条）` : ""}`,
+);

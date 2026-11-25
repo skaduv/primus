@@ -175,7 +175,7 @@ describe("工具函数", () => {
     );
     expect(statusOf({ status: "error", content: [] })).toBe("failed");
   });
-  it("transcriptItems 只取消息条目并截断过长的工具结果", () => {
+  it("transcriptItems 只取消息条目，工具结果保留全文（显示时再折叠）", () => {
     const items = transcriptItems([
       { type: "model_change" },
       {
@@ -189,7 +189,7 @@ describe("工具函数", () => {
       null,
     ]);
     expect(items).toHaveLength(1);
-    expect(items[0]?.text.length).toBe(2001);
+    expect(items[0]?.text.length).toBe(3000);
     expect(items[0]?.isError).toBe(true);
   });
 });

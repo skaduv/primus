@@ -60,12 +60,15 @@ pub(crate) fn read_transcript(path: &Path) -> Result<Transcript, String> {
 
 fn read_limited(path: &Path, max_bytes: u64, max_entries: usize) -> Result<Transcript, String> {
     let file = fs::File::open(path).map_err(|_| GONE.to_string())?;
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    // 多读 1 字节，按实际读到的长度判断是否超限（子 Agent 运行中文件还在增长，不能用读取前的长度）
     let mut buf = Vec::new();
-    file.take(max_bytes)
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| format!("读取子 Agent 的过程记录失败：{e}"))?;
-    let mut truncated = len > max_bytes;
+    let mut truncated = buf.len() as u64 > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes as usize);
+    }
     // 最后一个换行之后的内容是没写完的半行（或读取上限切开的行），不解析
     let complete = match buf.iter().rposition(|&b| b == b'\n') {
         Some(i) => &buf[..=i],
@@ -190,5 +193,9 @@ mod tests {
         let t = read_limited(&file, 12, 100).unwrap();
         assert!(t.truncated);
         assert_eq!(t.entries.len(), 1);
+        // 正好等于字节上限：不算截断
+        let t = read_limited(&file, 24, 100).unwrap();
+        assert!(!t.truncated);
+        assert_eq!(t.entries.len(), 3);
     }
 }

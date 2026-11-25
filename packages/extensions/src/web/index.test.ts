@@ -330,6 +330,14 @@ describe("联网开关", () => {
     api.setActiveTools.mockClear();
     syncActiveTools(api, undefined, reg, true);
     expect(api.setActiveTools).not.toHaveBeenCalled();
+    // 子 Agent 只分配了 web_fetch：打开时不补入 web_search，关闭时仍移除全部
+    active = ["read", WEBFETCH_TOOL];
+    syncActiveTools(api, undefined, reg, true, [WEBFETCH_TOOL]);
+    expect(active).toEqual(["read", WEBFETCH_TOOL]);
+    syncActiveTools(api, undefined, reg, false, [WEBFETCH_TOOL]);
+    expect(active).toEqual(["read"]);
+    syncActiveTools(api, undefined, reg, true, [WEBFETCH_TOOL]);
+    expect(active).toEqual(["read", WEBFETCH_TOOL]);
   });
 
   it("离线模式一律不联网；设置文件读取出错时沿用上次的值，从未读到过则不联网", () => {

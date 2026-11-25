@@ -7,15 +7,24 @@ import { StringDecoder } from "node:string_decoder";
 /** 子进程中这里用到的部分（真实实现为 node:child_process 的 ChildProcess，测试可替换） */
 export interface ChildLike {
   pid?: number | undefined;
-  stdin: { write: (chunk: string) => unknown; end: () => unknown } | null;
+  stdin: {
+    write: (chunk: string) => unknown;
+    end: () => unknown;
+    /** 管道提前关闭（EPIPE、write after end）时经 error 事件报告，必须监听，否则会让父 Core 退出 */
+    on?: (event: "error", listener: (error: Error) => void) => unknown;
+  } | null;
   stdout: { on: (event: "data", listener: (chunk: Buffer | string) => void) => unknown } | null;
   stderr: { on: (event: "data", listener: (chunk: Buffer | string) => void) => unknown } | null;
   on(event: "exit", listener: (code: number | null, signal: string | null) => void): unknown;
+  /** stdio 全部关闭后触发（晚于 exit）；退出后剩余的输出要读完才算结束 */
+  on(event: "close", listener: () => void): unknown;
   on(event: "error", listener: (error: Error) => void): unknown;
 }
 
 /** 单行上限：超过即视为协议错误（与薄壳缓冲上限同一量级） */
 export const MAX_LINE_BYTES = 64 * 1024 * 1024;
+/** 进程退出后最多再等这么久读完 stdout / stderr（孙进程占着管道时不能一直等） */
+export const DRAIN_MS = 1000;
 /** stderr 保留的末尾行数（失败时给用户看） */
 export const STDERR_TAIL_LINES = 20;
 
@@ -44,23 +53,40 @@ export interface RpcChild {
   readonly pid: number | undefined;
 }
 
-/** 把 stdout 数据按 `\n` 切成记录；`onLine` 收到的行已去掉行尾 `\r` */
+/**
+ * 把 stdout 数据按 `\n` 切成记录；`onLine` 收到的行已去掉行尾 `\r`。
+ * 行长按 UTF-8 字节累计，超过 MAX_LINE_BYTES 时报 onOverflow，并丢弃这一行余下的内容直到下一个换行。
+ */
 export function createLineSplitter(onLine: (line: string) => void, onOverflow: () => void) {
   const decoder = new StringDecoder("utf8");
-  let buf = "";
+  let parts: string[] = [];
+  let bytes = 0;
+  let discarding = false;
   return (chunk: Buffer | string) => {
-    buf += typeof chunk === "string" ? chunk : decoder.write(chunk);
-    let nl = buf.indexOf("\n");
-    while (nl !== -1) {
-      let line = buf.slice(0, nl);
-      buf = buf.slice(nl + 1);
-      if (line.endsWith("\r")) line = line.slice(0, -1);
-      if (line) onLine(line);
-      nl = buf.indexOf("\n");
-    }
-    if (buf.length > MAX_LINE_BYTES) {
-      buf = "";
-      onOverflow();
+    const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+    let start = 0;
+    for (;;) {
+      const nl = text.indexOf("\n", start);
+      const seg = text.slice(start, nl === -1 ? text.length : nl);
+      if (seg && !discarding) {
+        bytes += Buffer.byteLength(seg, "utf8");
+        if (bytes > MAX_LINE_BYTES) {
+          parts = [];
+          bytes = 0;
+          discarding = true;
+          onOverflow();
+        } else parts.push(seg);
+      }
+      if (nl === -1) return;
+      if (!discarding) {
+        let line = parts.join("");
+        if (line.endsWith("\r")) line = line.slice(0, -1);
+        if (line) onLine(line);
+      }
+      parts = [];
+      bytes = 0;
+      discarding = false;
+      start = nl + 1;
     }
   };
 }
@@ -76,12 +102,19 @@ export function attachRpc(proc: ChildLike, onRecord: (record: RpcRecord) => void
   const exited = new Promise<{ code: number | null; signal: string | null; error?: Error }>((r) => {
     resolveExit = r;
   });
+  let finished = false;
+  let stdinEnded = false;
+  const failPending = (error: string) => {
+    for (const [id, resolve] of pending)
+      resolve({ type: "response", id, command: "", success: false, error });
+    pending.clear();
+  };
   const finish = (v: { code: number | null; signal: string | null; error?: Error }) => {
+    if (finished) return;
+    finished = true;
     closed = true;
     // 进程没了：所有等待中的命令按失败返回，不能让调用方永远等下去
-    for (const [id, resolve] of pending)
-      resolve({ type: "response", id, command: "", success: false, error: "子 Agent 进程已退出" });
-    pending.clear();
+    failPending("子 Agent 进程已退出");
     resolveExit(v);
   };
 
@@ -121,11 +154,29 @@ export function attachRpc(proc: ChildLike, onRecord: (record: RpcRecord) => void
       if (stderrLines.length > STDERR_TAIL_LINES) stderrLines.shift();
     }
   });
-  proc.on("exit", (code, signal) => finish({ code, signal }));
-  proc.on("error", (error) => finish({ code: null, signal: null, error }));
+  // exit 时 stdout / stderr 可能还没读完：等 close（stdio 全部关闭），最多再等 DRAIN_MS
+  let exitInfo: { code: number | null; signal: string | null } | undefined;
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+  proc.on("exit", (code, signal) => {
+    exitInfo = { code, signal };
+    drainTimer = setTimeout(() => finish({ code, signal }), DRAIN_MS);
+  });
+  proc.on("close", () => {
+    if (drainTimer) clearTimeout(drainTimer);
+    finish(exitInfo ?? { code: null, signal: null });
+  });
+  proc.on("error", (error) => {
+    if (drainTimer) clearTimeout(drainTimer);
+    finish({ code: null, signal: null, error });
+  });
+  // stdin 写失败（子进程已关管道）只结束等待中的命令，进程本身的结束仍以 exit / close 为准
+  proc.stdin?.on?.("error", () => {
+    stdinEnded = true;
+    failPending("子 Agent 进程已关闭输入");
+  });
 
   const send = (record: object) => {
-    if (closed || !proc.stdin) return;
+    if (closed || stdinEnded || !proc.stdin) return;
     try {
       proc.stdin.write(`${JSON.stringify(record)}\n`);
     } catch {}
@@ -134,7 +185,7 @@ export function attachRpc(proc: ChildLike, onRecord: (record: RpcRecord) => void
   return {
     send,
     request: (command) => {
-      if (closed)
+      if (closed || stdinEnded)
         return Promise.resolve({
           type: "response",
           command: command.type,
@@ -149,7 +200,9 @@ export function attachRpc(proc: ChildLike, onRecord: (record: RpcRecord) => void
       });
     },
     close: () => {
-      if (closed || !proc.stdin) return;
+      if (closed || stdinEnded || !proc.stdin) return;
+      // 关闭后再到的界面回复等写入一律忽略（避免 write after end）
+      stdinEnded = true;
       try {
         proc.stdin.end();
       } catch {}

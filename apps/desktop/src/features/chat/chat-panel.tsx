@@ -46,7 +46,7 @@ import {
   withCapabilities,
 } from "./composer-capabilities";
 import { composerGhostClass } from "./composer-ghost";
-import { ComposerLip } from "./composer-lip";
+import { ComposerLip, SubagentsAnnouncer } from "./composer-lip";
 import {
   AddMenu,
   CapabilityChips,
@@ -1141,6 +1141,8 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
             )}
             {/* 唇条：输入框上沿后面的灰色小舌，左侧 Git 分支与工作区（选择工作区也在这里），
                 正中计划进度（悬停弹出全部步骤；有确认 / 提问 / 计划审批时让位） */}
+            {/* 子 Agent 数量的读屏播报：始终挂载，唇条不显示时也能播报“全部结束” */}
+            <SubagentsAnnouncer active={state.subagents} />
             {(canUseWorkspaces || state.todos.length > 0 || state.subagents.length > 0) && (
               <ComposerLip
                 workspace={canUseWorkspaces ? shownWorkspace : null}
