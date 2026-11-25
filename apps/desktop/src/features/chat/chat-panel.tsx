@@ -1141,7 +1141,7 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
             )}
             {/* 唇条：输入框上沿后面的灰色小舌，左侧 Git 分支与工作区（选择工作区也在这里），
                 正中计划进度（悬停弹出全部步骤；有确认 / 提问 / 计划审批时让位） */}
-            {(canUseWorkspaces || state.todos.length > 0) && (
+            {(canUseWorkspaces || state.todos.length > 0 || state.subagents.length > 0) && (
               <ComposerLip
                 workspace={canUseWorkspaces ? shownWorkspace : null}
                 locked={canUseWorkspaces ? workspaceLocked : true}
@@ -1151,6 +1151,7 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
                   setWorkspace(null);
                 }}
                 onError={setPickError}
+                subagents={state.subagents}
                 progress={
                   state.todos.length > 0 ? (
                     <LipProgress

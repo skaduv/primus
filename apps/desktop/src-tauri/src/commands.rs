@@ -309,6 +309,18 @@ pub(crate) fn image_save(
     Ok(Some(dest.to_string_lossy().into_owned()))
 }
 
+/// 查看子 Agent 的完整过程（附录 B `subagent_transcript`，ADR 0025）：只接受 `users/<SID>/artifacts/subagents`
+/// 内（按真实路径比较）的 `.jsonl` 子会话，按行解析成会话条目返回；末尾没写完的半行跳过，超过上限时截断。
+#[tauri::command(async)]
+pub(crate) fn subagent_transcript(
+    paths: State<'_, DataPaths>,
+    path: String,
+) -> Result<crate::subagents::Transcript, String> {
+    let root = crate::subagents::subagents_dir(&paths.artifacts_dir());
+    let real = crate::subagents::check_transcript(&root, &path)?;
+    crate::subagents::read_transcript(&real)
+}
+
 /// 联网设置（ADR 0020）：是否允许 AI 联网搜索与读取网页。文件不存在或无效时为默认（开启），读取失败时报错。
 #[tauri::command]
 pub(crate) fn web_settings_get(

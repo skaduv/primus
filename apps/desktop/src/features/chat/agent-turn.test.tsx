@@ -331,3 +331,53 @@ describe("联网步骤（ADR 0020）", () => {
     expect(screen.queryByText(t.web.failed)).toBeNull();
   });
 });
+
+describe("工作过程里的子 Agent（ADR 0025）", () => {
+  it("同一条助手消息里连续的 subagent 调用归为一组卡片，不进普通工具行", () => {
+    renderTurn(
+      [
+        assistant([
+          {
+            type: "toolCall",
+            id: "s1",
+            name: "subagent",
+            arguments: { task: "查 A", name: "查 A" },
+          },
+          {
+            type: "toolCall",
+            id: "s2",
+            name: "subagent",
+            arguments: { task: "查 B", name: "查 B" },
+          },
+        ]),
+      ],
+      true,
+      false,
+    );
+    expect(screen.getByText(t.subagent.group.replace("{n}", "2"))).toBeTruthy();
+    expect(screen.getByRole("button", { name: /查 A/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /查 B/ })).toBeTruthy();
+    expect(screen.queryByText(new RegExp(t.tools.other.running))).toBeNull();
+  });
+
+  it("不同助手消息里的子 Agent 各成一组", () => {
+    renderTurn(
+      [
+        assistant(
+          [{ type: "toolCall", id: "s1", name: "subagent", arguments: { task: "查 A" } }],
+          "toolUse",
+        ),
+        toolResult("s1"),
+        assistant(
+          [{ type: "toolCall", id: "s2", name: "subagent", arguments: { task: "查 B" } }],
+          "toolUse",
+        ),
+      ],
+      true,
+      false,
+    );
+    expect(screen.queryByText(t.subagent.group.replace("{n}", "2"))).toBeNull();
+    expect(screen.getByRole("button", { name: /查 A/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /查 B/ })).toBeTruthy();
+  });
+});

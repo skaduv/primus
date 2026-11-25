@@ -6,6 +6,7 @@ import {
   type ImageGenDetails,
   PLAN_SUBMIT_TOOL,
   type PlanSubmitDetails,
+  SUBAGENT_TOOL,
   WEB_TOOLS,
   WEBFETCH_TOOL,
   WEBSEARCH_TOOL,
@@ -16,11 +17,13 @@ import { strings } from "@/lib/strings";
 import { cn } from "@/lib/utils";
 import type { SessionState, TimelineContent, ToolRun } from "@/stores/session-store";
 import { CopyButton, revealOnTurnHover } from "./copy-button";
+import { formatElapsed } from "./elapsed";
 import { type ErrorActions, ErrorCard, RetryNotice } from "./error-card";
 import { fileIconForName } from "./file-ref";
 import { ImageGenCard } from "./image-gen-card";
 import { MarkdownText } from "./message-content";
 import { PlanCard } from "./plan-card";
+import { SubagentGroup } from "./subagent-card";
 import { ElapsedTimer, ThinkingWave } from "./thinking-wave";
 import { WebTrail } from "./web-trail";
 import { Collapse, StepButton } from "./work-step";
@@ -101,7 +104,9 @@ type Step =
   | { kind: "thought"; key: string; text: string }
   | { kind: "tools"; key: string; calls: ToolCallBlock[] }
   /** 联网搜索与读取网页（ADR 0020）：连续的联网调用一行一行显示成研究轨迹 */
-  | { kind: "web"; key: string; calls: ToolCallBlock[] };
+  | { kind: "web"; key: string; calls: ToolCallBlock[] }
+  /** 子 Agent（ADR 0025）：同一条助手消息里连续的 subagent 调用归为一组卡片 */
+  | { kind: "subagents"; key: string; calls: ToolCallBlock[]; message: number };
 
 interface TurnLayout {
   steps: Step[];
@@ -170,6 +175,12 @@ function layoutTurn(messages: AgentMessage[], streaming: boolean): TurnLayout {
           return;
         }
         if (block.name === IMAGEGEN_TOOL) images.push(block);
+        if (block.name === SUBAGENT_TOOL) {
+          const prev = steps.at(-1);
+          if (prev?.kind === "subagents" && prev.message === mi) prev.calls.push(block);
+          else steps.push({ kind: "subagents", key, calls: [block], message: mi });
+          return;
+        }
         const kind = WEB_TOOL_NAMES.has(block.name) ? "web" : "tools";
         const prev = steps.at(-1);
         if (prev?.kind === kind) prev.calls.push(block);
@@ -191,14 +202,7 @@ function layoutTurn(messages: AgentMessage[], streaming: boolean): TurnLayout {
   };
 }
 
-/** 8m 28s / 42s / 1h 3m（与 Codex 一致的紧凑写法） */
-export function formatElapsed(ms: number): string {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${s % 60}s`;
-  return `${Math.floor(m / 60)}h ${m % 60}m`;
-}
+export { formatElapsed };
 
 /** 计时：运行中每秒刷新，只重渲染这一小段文字 */
 function Elapsed({ start, end, running }: { start: number; end?: number; running: boolean }) {
@@ -419,6 +423,7 @@ function StepView({
   if (step.kind === "tools")
     return <ToolGroup calls={step.calls} infoOf={infoOf} turnRunning={turnRunning} />;
   if (step.kind === "web") return <WebTrail calls={step.calls} infoOf={infoOf} />;
+  if (step.kind === "subagents") return <SubagentGroup calls={step.calls} infoOf={infoOf} />;
   if (step.kind === "thought") return <ThoughtStep text={step.text} />;
   return (
     <MarkdownText text={step.text} streaming={step.live} className="py-0.5 text-base text-fg/85" />

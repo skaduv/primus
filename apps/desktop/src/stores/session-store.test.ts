@@ -357,6 +357,39 @@ describe("会话 store：流式消息重建（第 7.4 节）", () => {
     expect(s2.uiRequests).toEqual([]);
   });
 
+  it("primus:subagents 整体替换活跃的子 Agent，缺省或不合法时清空", () => {
+    const widget = (lines: string[] | undefined) =>
+      ({
+        type: "extension_ui_request",
+        id: "w",
+        method: "setWidget",
+        widgetKey: "primus:subagents",
+        widgetLines: lines,
+      }) as CoreRecord;
+    const data = (active: unknown) => [
+      JSON.stringify({ v: 1, type: "subagents", data: { active } }),
+    ];
+    const s1 = applyChunks(initialSessionState, [
+      {
+        records: [
+          widget(
+            data([
+              { id: "a", name: "查调用点", status: "running", currentTool: "grep" },
+              { id: "b", name: "坏的", status: "done" },
+              null,
+            ]),
+          ),
+        ],
+        gap: false,
+      },
+    ]);
+    expect(s1.subagents).toEqual([
+      { id: "a", name: "查调用点", status: "running", currentTool: "grep" },
+    ]);
+    const s2 = applyChunks(s1, [{ records: [widget(undefined)], gap: false }]);
+    expect(s2.subagents).toEqual([]);
+  });
+
   it("记录当前模型、思考强度与可选档位", () => {
     const model = { provider: "p", id: "m", name: "M" };
     const s = applyChunks(initialSessionState, [

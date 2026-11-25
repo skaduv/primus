@@ -32,6 +32,7 @@ mod shell_detect;
 mod skill_archive;
 mod skill_discovery;
 mod skills;
+mod subagents;
 mod supervisor;
 mod tray;
 mod updater;
@@ -339,6 +340,7 @@ pub fn run() {
             commands::dialog_pick_folder,
             commands::dialog_pick_files,
             commands::image_save,
+            commands::subagent_transcript,
             commands::web_settings_get,
             commands::web_settings_set,
             commands::notification_settings_get,
