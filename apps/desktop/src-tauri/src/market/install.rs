@@ -371,6 +371,7 @@ fn place(
     fs::create_dir_all(parent)?;
     // 同名上一次中断的替换 / 卸载先收尾；收不了尾就不动（正式目录的归属还说不清）
     recover(dirs, kind, name)?;
+    reject_case_conflict(dirs, kind, name)?;
     let exists = present(&target)?;
     let old_record = owned_record(&target, kind, name);
     if exists && old_record.is_none() {
@@ -491,6 +492,54 @@ pub(super) fn owned_record(dir: &Path, kind: &str, name: &str) -> Option<Install
         return None;
     }
     read_record(dir).filter(|r| r.kind == kind && r.name == name)
+}
+
+/// 把同类别下与 `name` 仅大小写不同的未完成操作记录先收尾，再拒绝与既有市场安装仅大小写不同的安装，
+/// 避免区分大小写文件系统上产生重复目录或跳过插件连接契约保护。
+pub(super) fn reject_case_conflict(
+    dirs: &MarketDirs,
+    kind: &str,
+    name: &str,
+) -> Result<(), MarketError> {
+    let prefix = format!("{kind}-");
+    if let Ok(read) = fs::read_dir(dirs.cache.join(OPS_DIR)) {
+        for item in read.flatten() {
+            let Ok(file) = item.file_name().into_string() else {
+                continue;
+            };
+            let Some(other) = file
+                .strip_prefix(&prefix)
+                .and_then(|s| s.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if other != name && other.eq_ignore_ascii_case(name) && valid_name(other) {
+                recover(dirs, kind, other)?;
+            }
+        }
+    }
+    let parent = kind_dir(dirs, kind);
+    let Ok(read) = fs::read_dir(parent) else {
+        return Ok(());
+    };
+    for item in read.flatten() {
+        let Ok(actual) = item.file_name().into_string() else {
+            continue;
+        };
+        if actual == name || !actual.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        if let Some(conflict) = owned_record(&item.path(), kind, &actual) {
+            if kind == "plugin" {
+                connector::require_disconnected(dirs, &conflict)?;
+            }
+            return Err(invalid(format!(
+                "已安装大小写不同的条目“{}”，请先卸载后再安装“{name}”",
+                conflict.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 // ---------- 操作记录与收尾（ADR 0024 第 14 节状态机） ----------

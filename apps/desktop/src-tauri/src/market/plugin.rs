@@ -197,6 +197,7 @@ pub(crate) fn install_plugin(
         finish_pending_connector_cleanup(dirs)?;
         read(core)?; // 设置不可写时至少不先替换目录
         install::recover(dirs, KIND, name)?;
+        install::reject_case_conflict(dirs, KIND, name)?;
         let target = dirs.plugins.join(name);
         let previous = owned_record(&target, KIND, name);
         let exists = previous.is_some();

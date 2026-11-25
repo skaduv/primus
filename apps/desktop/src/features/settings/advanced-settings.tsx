@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Icon } from "@/components/icons";
 import {
   GlassDialog,
@@ -9,14 +9,12 @@ import {
   GlassDialogDescription,
   GlassDialogTitle,
 } from "@/components/ui/glass-dialog";
-import { type AppInfo, getPlatform } from "@/lib/platform";
 import { strings } from "@/lib/strings";
 import { cn } from "@/lib/utils";
 import { type SshServerConfig, useSettingsStore } from "@/stores/settings-store";
-import { Badge } from "./account-models";
 import {
-  Row,
   Section,
+  SettingsAlert,
   StatusPill,
   settingsButtonClass,
   settingsDangerButtonClass,
@@ -29,79 +27,182 @@ const buttonClass = settingsButtonClass;
 const fieldClass = settingsInputClass;
 const empty = { name: "", address: "", port: "22", username: "" };
 
-const DEFAULT_SERVERS: SshServerConfig[] = [
-  {
-    id: "teaching",
-    name: t.teaching,
-    address: "teaching.example.com",
-    port: "22",
-    username: "teacher",
-    example: true,
-  },
-  {
-    id: "resources",
-    name: t.resources,
-    address: "resources.example.com",
-    port: "22",
-    username: "teacher",
-    example: true,
-  },
-];
+type ServerDraft = Omit<SshServerConfig, "id">;
+
+const SAFE_HOST_PATTERN = /^[A-Za-z0-9._:[\]-]+$/;
+const SAFE_USER_PATTERN = /^[A-Za-z0-9._@+-]+$/;
+
+function validateEndpoint(
+  draft: Pick<ServerDraft, "address" | "port" | "username">,
+): { ok: true; address: string; port: string; username: string } | { ok: false; error: string } {
+  const address = draft.address.trim();
+  if (!address || address.startsWith("-") || !SAFE_HOST_PATTERN.test(address)) {
+    return { ok: false, error: t.invalidAddress };
+  }
+  const portText = draft.port.trim();
+  if (!/^\d+$/.test(portText)) {
+    return { ok: false, error: t.invalidPort };
+  }
+  const portNum = Number(portText);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    return { ok: false, error: t.invalidPort };
+  }
+  const username = draft.username.trim();
+  if (!username || username.startsWith("-") || !SAFE_USER_PATTERN.test(username)) {
+    return { ok: false, error: t.invalidUsername };
+  }
+  return { ok: true, address, port: String(portNum), username };
+}
+
+function validateDraft(
+  draft: ServerDraft,
+): { ok: true; value: ServerDraft } | { ok: false; error: string } {
+  const name = draft.name.trim();
+  if (!name) {
+    return { ok: false, error: t.invalidName };
+  }
+  const endpoint = validateEndpoint(draft);
+  if (!endpoint.ok) return endpoint;
+  return {
+    ok: true,
+    value: {
+      name,
+      address: endpoint.address,
+      port: endpoint.port,
+      username: endpoint.username,
+    },
+  };
+}
+
+function formatEndpoint(address: string, port: string): string {
+  const host = address.includes(":") && !address.startsWith("[") ? `[${address}]` : address;
+  return `${host}:${port}`;
+}
+
+function buildSshCommand(username: string, address: string, port: string): string {
+  return port === "22" ? `ssh ${username}@${address}` : `ssh -p ${port} ${username}@${address}`;
+}
 
 export function AdvancedSettings({ enabled }: { enabled: boolean }) {
   const prefix = useId();
-  const storedServers = useSettingsStore((s) => s.sshServers);
+  const servers = useSettingsStore((s) => s.sshServers);
+  const settingsError = useSettingsStore((s) => s.error);
   const patchSettings = useSettingsStore((s) => s.patch);
-  const servers = storedServers ?? DEFAULT_SERVERS;
   const [selected, setSelected] = useState<SshServerConfig | "new" | null>(null);
-  const [draft, setDraft] = useState(empty);
+  const [draft, setDraft] = useState<ServerDraft>(empty);
   const [password, setPassword] = useState("");
   const [notice, setNotice] = useState("");
-  const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const dialogSessionRef = useRef(0);
   const creating = selected === "new";
-
-  useEffect(() => {
-    let active = true;
-    getPlatform()
-      .then((p) => p.appInfo?.())
-      .then((info) => {
-        if (active && info) setAppInfo(info);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, []);
+  const editingServer = selected && selected !== "new" ? selected : null;
 
   useEffect(() => {
     if (!enabled) {
+      dialogSessionRef.current += 1;
       setSelected(null);
       setPassword("");
       setNotice("");
+      setConfirmingDelete(false);
     }
   }, [enabled]);
 
   function close() {
+    dialogSessionRef.current += 1;
     setSelected(null);
     setPassword("");
     setNotice("");
+    setConfirmingDelete(false);
   }
+
   function open(server: SshServerConfig | "new") {
-    setDraft(server === "new" ? empty : server);
+    dialogSessionRef.current += 1;
+    setDraft(
+      server === "new"
+        ? empty
+        : {
+            name: server.name,
+            address: server.address,
+            port: server.port,
+            username: server.username,
+          },
+    );
     setPassword("");
     setNotice("");
+    setConfirmingDelete(false);
     setSelected(server);
   }
 
-  function saveServers(next: SshServerConfig[]) {
-    void patchSettings({ sshServers: next });
+  async function saveServers(next: SshServerConfig[]): Promise<boolean> {
+    setSubmitting(true);
+    try {
+      return await patchSettings({ sshServers: next });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  const isDirty = editingServer
+    ? draft.name.trim() !== editingServer.name ||
+      draft.address.trim() !== editingServer.address ||
+      draft.port.trim() !== editingServer.port ||
+      draft.username.trim() !== editingServer.username
+    : false;
+
+  async function handleSaveEdits(): Promise<boolean> {
+    if (!enabled || !editingServer || submitting) return false;
+    const validated = validateDraft(draft);
+    if (!validated.ok) {
+      setNotice(validated.error);
+      return false;
+    }
+    const session = dialogSessionRef.current;
+    const updated: SshServerConfig = { id: editingServer.id, ...validated.value };
+    const ok = await saveServers(servers.map((s) => (s.id === editingServer.id ? updated : s)));
+    if (ok && session === dialogSessionRef.current) {
+      setSelected(updated);
+      setDraft(validated.value);
+      setNotice(t.saved);
+    }
+    return ok;
+  }
+
+  async function handleLoginOrCreate() {
+    if (!enabled || submitting) return;
+    const validated = validateDraft(draft);
+    if (!validated.ok) {
+      setNotice(validated.error);
+      return;
+    }
+    const session = dialogSessionRef.current;
+    if (creating) {
+      const ok = await saveServers([...servers, { ...validated.value, id: crypto.randomUUID() }]);
+      if (ok && session === dialogSessionRef.current) close();
+      return;
+    }
+    if (editingServer && isDirty) {
+      const updated: SshServerConfig = { id: editingServer.id, ...validated.value };
+      const ok = await saveServers(servers.map((s) => (s.id === editingServer.id ? updated : s)));
+      if (!ok) {
+        if (session === dialogSessionRef.current) setPassword("");
+        return;
+      }
+      if (session !== dialogSessionRef.current) return;
+      setSelected(updated);
+      setDraft(validated.value);
+    }
+    setPassword("");
+    setNotice(t.unavailable);
   }
 
   function copySshCommand() {
-    const user = draft.username.trim() || "user";
-    const host = draft.address.trim() || "localhost";
-    const port = draft.port.trim() || "22";
-    const cmd = port === "22" ? `ssh ${user}@${host}` : `ssh -p ${port} ${user}@${host}`;
+    const endpoint = validateEndpoint(draft);
+    if (!endpoint.ok) {
+      setNotice(endpoint.error);
+      return;
+    }
+    const cmd = buildSshCommand(endpoint.username, endpoint.address, endpoint.port);
     const clipboard = navigator.clipboard;
     if (!clipboard?.writeText) {
       setNotice(t.copyFailed);
@@ -113,8 +214,12 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
     );
   }
 
+  const dialogOpen = enabled && selected !== null;
+
   return (
     <div className="flex flex-col gap-7">
+      {!dialogOpen && settingsError && <SettingsAlert message={settingsError} />}
+
       <fieldset
         disabled={!enabled}
         aria-label={t.title}
@@ -125,7 +230,7 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
       >
         <Section
           title={t.title}
-          description={t.hint}
+          description={enabled ? t.hint : t.disabledHint}
           action={
             <button type="button" className={buttonClass} onClick={() => open("new")}>
               <Icon name="plus" size="sm" />
@@ -133,111 +238,62 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
             </button>
           }
         >
-          {servers.map((server) => (
-            <button
-              key={server.id}
-              type="button"
-              className="group flex w-full cursor-pointer items-center gap-3.5 px-4 py-3.5 text-left transition-colors duration-150 enabled:hover:bg-black/[0.025] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/45 disabled:cursor-not-allowed dark:enabled:hover:bg-white/[0.03]"
-              onClick={() => open(server)}
-            >
-              <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-black/[0.045] text-muted ring-1 ring-inset ring-black/[0.05] dark:bg-white/[0.06] dark:ring-white/[0.07]">
-                <Icon name="server" size="sm" />
+          {servers.length === 0 ? (
+            <div className="flex flex-col items-center gap-1.5 px-4 py-8 text-center">
+              <span
+                aria-hidden="true"
+                className="grid size-10 place-items-center rounded-xl bg-black/[0.04] text-muted ring-1 ring-inset ring-black/[0.05] dark:bg-white/[0.06] dark:ring-white/[0.07]"
+              >
+                <Icon name="server" size="md" />
               </span>
-              <span className="min-w-0 flex-1">
-                <span className="flex flex-wrap items-center gap-2 text-sm font-medium text-fg">
-                  {server.name}
-                  {server.example && <Badge>{t.example}</Badge>}
+              <p className="mt-1 text-sm font-medium text-fg">{t.emptyTitle}</p>
+              <p className="text-xs text-muted">{enabled ? t.emptyHint : t.disabledHint}</p>
+            </div>
+          ) : (
+            servers.map((server) => (
+              <button
+                key={server.id}
+                type="button"
+                className="group flex w-full cursor-pointer items-center gap-3.5 px-4 py-3.5 text-left transition-colors duration-150 enabled:hover:bg-black/[0.025] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/45 disabled:cursor-not-allowed dark:enabled:hover:bg-white/[0.03]"
+                onClick={() => open(server)}
+              >
+                <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-black/[0.045] text-muted ring-1 ring-inset ring-black/[0.05] dark:bg-white/[0.06] dark:ring-white/[0.07]">
+                  <Icon name="server" size="sm" />
                 </span>
-                <span className="mt-0.5 block font-mono text-xs break-all text-muted">
-                  {server.address}:{server.port}
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-medium text-fg">{server.name}</span>
+                  <span className="mt-0.5 block font-mono text-xs break-all text-muted">
+                    {server.username}@{formatEndpoint(server.address, server.port)}
+                  </span>
                 </span>
-              </span>
-              <StatusPill tone="neutral">{t.disconnected}</StatusPill>
-              <Icon
-                name="chevron-right"
-                size="sm"
-                className="shrink-0 text-muted transition-transform duration-150 group-enabled:group-hover:translate-x-0.5 motion-reduce:transition-none"
-              />
-            </button>
-          ))}
+                <StatusPill tone="neutral">{t.disconnected}</StatusPill>
+                <Icon
+                  name="chevron-right"
+                  size="sm"
+                  className="shrink-0 text-muted transition-transform duration-150 group-enabled:group-hover:translate-x-0.5 motion-reduce:transition-none"
+                />
+              </button>
+            ))
+          )}
         </Section>
       </fieldset>
 
-      {appInfo && (
-        <Section title={t.runtimeTitle}>
-          <Row icon="folder" label={t.dataDir} hint={appInfo.dataDir}>
-            <button
-              type="button"
-              className={buttonClass}
-              onClick={() => {
-                void getPlatform()
-                  .then((p) => p.revealPath?.(appInfo.dataDir))
-                  .catch(() => {});
-              }}
-            >
-              <Icon name="folder-open" size="xs" />
-              {t.openDataDir}
-            </button>
-          </Row>
-          <Row icon="cpu" label={t.coreVersion}>
-            <span className="inline-flex items-center rounded-md bg-black/[0.045] px-2 py-0.5 font-mono text-xs font-medium text-fg tabular-nums dark:bg-white/[0.07]">
-              {appInfo.coreVersion}
-            </span>
-          </Row>
-          <Row icon="monitor" label={t.platform}>
-            <span className="inline-flex items-center rounded-md bg-black/[0.045] px-2 py-0.5 font-mono text-xs text-muted dark:bg-white/[0.07]">
-              {appInfo.platform} · {appInfo.runtime}
-            </span>
-          </Row>
-        </Section>
-      )}
-
       <GlassDialog
-        open={enabled && selected !== null}
-        onOpenChange={(open) => {
-          if (!open) close();
+        open={dialogOpen}
+        onOpenChange={(openState) => {
+          if (!openState && !submitting) close();
         }}
       >
         <GlassDialogContent>
-          <GlassDialogTitle>{creating ? t.create : draft.name}</GlassDialogTitle>
+          <GlassDialogTitle>
+            {creating ? t.create : editingServer?.name || t.editTitle}
+          </GlassDialogTitle>
           <GlassDialogDescription>{t.dialogHint}</GlassDialogDescription>
           <form
             className="mt-4 space-y-3"
             onSubmit={(event) => {
               event.preventDefault();
-              if (!enabled) return;
-              if (creating) {
-                saveServers([
-                  ...servers,
-                  {
-                    ...draft,
-                    name: draft.name.trim(),
-                    address: draft.address.trim(),
-                    username: draft.username.trim(),
-                    id: crypto.randomUUID(),
-                    example: false,
-                  },
-                ]);
-                close();
-              } else {
-                if (selected) {
-                  saveServers(
-                    servers.map((s) =>
-                      s.id === selected.id
-                        ? {
-                            ...s,
-                            name: draft.name.trim() || s.name,
-                            address: draft.address.trim() || s.address,
-                            port: draft.port.trim() || s.port,
-                            username: draft.username.trim() || s.username,
-                          }
-                        : s,
-                    ),
-                  );
-                }
-                setPassword("");
-                setNotice(t.unavailable);
-              }
+              void handleLoginOrCreate();
             }}
           >
             {(["name", "address", "port", "username"] as const).map((field) => (
@@ -252,13 +308,17 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
                   id={prefix + field}
                   className={fieldClass}
                   value={draft[field]}
+                  disabled={submitting}
                   required
                   type={field === "port" ? "number" : "text"}
                   min={field === "port" ? 1 : undefined}
                   max={field === "port" ? 65535 : undefined}
-                  pattern={field === "port" ? undefined : ".*\\S.*"}
                   autoComplete="off"
-                  onChange={(event) => setDraft({ ...draft, [field]: event.target.value })}
+                  onChange={(event) => {
+                    setConfirmingDelete(false);
+                    setNotice("");
+                    setDraft({ ...draft, [field]: event.target.value });
+                  }}
                 />
               </div>
             ))}
@@ -274,35 +334,83 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
                   id={`${prefix}password`}
                   type="password"
                   value={password}
+                  disabled={submitting}
                   autoComplete="off"
                   className={fieldClass}
                   onChange={(event) => setPassword(event.target.value)}
                 />
               </div>
             )}
+            {settingsError && <SettingsAlert message={settingsError} />}
             {notice && (
               <p role="status" className="text-sm text-muted">
                 {notice}
               </p>
             )}
             <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
-              {!creating && selected && (
+              {!creating && editingServer && (
                 <>
+                  <div className="mr-auto flex items-center gap-1.5">
+                    {confirmingDelete ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={submitting}
+                          className={settingsDangerButtonClass}
+                          onClick={() => {
+                            void saveServers(servers.filter((s) => s.id !== editingServer.id)).then(
+                              (ok) => {
+                                if (ok) close();
+                              },
+                            );
+                          }}
+                        >
+                          <Icon name="trash" size="xs" />
+                          {t.confirmDelete}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="取消删除"
+                          disabled={submitting}
+                          className={buttonClass}
+                          onClick={() => setConfirmingDelete(false)}
+                        >
+                          <Icon name="x" size="xs" />
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        className={settingsDangerButtonClass}
+                        onClick={() => setConfirmingDelete(true)}
+                      >
+                        <Icon name="trash" size="xs" />
+                        {t.delete}
+                      </button>
+                    )}
+                  </div>
                   <button
                     type="button"
-                    className={cn(settingsDangerButtonClass, "mr-auto")}
-                    onClick={() => {
-                      saveServers(servers.filter((s) => s.id !== selected.id));
-                      close();
-                    }}
+                    disabled={submitting}
+                    className={buttonClass}
+                    onClick={copySshCommand}
                   >
-                    <Icon name="trash" size="xs" />
-                    {t.delete}
-                  </button>
-                  <button type="button" className={buttonClass} onClick={copySshCommand}>
                     <Icon name="copy" size="xs" />
                     {t.copyCommand}
                   </button>
+                  {isDirty && (
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      className={buttonClass}
+                      onClick={() => {
+                        void handleSaveEdits();
+                      }}
+                    >
+                      {t.save}
+                    </button>
+                  )}
                 </>
               )}
               <GlassDialogClose asChild>
@@ -310,7 +418,7 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
                   {t.cancel}
                 </button>
               </GlassDialogClose>
-              <button type="submit" className={settingsPrimaryButtonClass}>
+              <button type="submit" disabled={submitting} className={settingsPrimaryButtonClass}>
                 {creating ? t.add : t.login}
               </button>
             </div>

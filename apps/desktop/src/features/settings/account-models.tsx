@@ -7,7 +7,7 @@ import { type AuthStatus, getPlatform, type ModelSummary, type ModelsInfo } from
 import { strings } from "@/lib/strings";
 import { useModelsInfo } from "@/lib/use-models";
 import { cn } from "@/lib/utils";
-import { type AgentModelMode, useSettingsStore } from "@/stores/settings-store";
+import { useSettingsStore } from "@/stores/settings-store";
 import {
   Row,
   Section,
@@ -231,16 +231,16 @@ export function ModelSettings() {
           <SettingsSelect
             aria-label={agent.modelMode}
             value={modelMode}
-            onChange={(event) => {
-              const next = event.currentTarget.value as AgentModelMode;
+            onValueChange={(next) => {
               if (next === "automatic" || next === "manual") {
                 void patchSettings({ agentModelMode: next });
               }
             }}
-          >
-            <option value="automatic">{agent.modelAutomatic}</option>
-            <option value="manual">{agent.modelManual}</option>
-          </SettingsSelect>
+            options={[
+              { value: "automatic", label: agent.modelAutomatic },
+              { value: "manual", label: agent.modelManual },
+            ]}
+          />
         </Row>
         <p id={labelId} className="sr-only">
           {tm.defaultModel}

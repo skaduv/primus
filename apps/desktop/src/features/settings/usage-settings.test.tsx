@@ -54,6 +54,15 @@ describe("用量设置", () => {
     for (const label of [t.callCount, t.tokenUsage, t.cacheRate, t.cost]) {
       expect(screen.getByText(label)).toBeTruthy();
     }
+    expect(screen.getByText(t.periodLabels.month)).toBeTruthy();
+    const overview = screen.getByRole("region", { name: t.heatmap }).previousElementSibling;
+    const overviewRegion = overview ?? document.body;
+    const monthHeatmap = buildMockUsageHeatmap(
+      { range: "month", page: 0, tzOffsetMinutes: -new Date().getTimezoneOffset() },
+      NOW,
+    );
+    expect(overviewRegion.textContent).toContain(String(monthHeatmap.overview.calls));
+
     const chart = within(screen.getByRole("region", { name: t.heatmap }));
     expect(chart.getByRole("tablist", { name: t.viewModeLabel })).toBeTruthy();
     expect(chart.getByRole("list", { name: t.legendLabel })).toBeTruthy();
@@ -66,6 +75,25 @@ describe("用量设置", () => {
     fireEvent.mouseDown(grid);
     expect(grid.getAttribute("aria-selected")).toBe("true");
     fireEvent.mouseDown(ranges.getByRole("tab", { name: t.ranges.week }));
+    await screen.findByText(t.periodLabels.week);
+    await screen.findByText("Model 0");
+    const weekHeatmap = buildMockUsageHeatmap(
+      { range: "week", page: 0, tzOffsetMinutes: -new Date().getTimezoneOffset() },
+      NOW,
+    );
+    expect(overviewRegion.textContent).toContain(String(weekHeatmap.overview.calls));
+    expect(weekHeatmap.overview.calls).not.toBe(monthHeatmap.overview.calls);
+
+    fireEvent.mouseDown(ranges.getByRole("tab", { name: t.ranges.all }));
+    await screen.findByText(t.periodLabels.all);
+    const allHeatmap = buildMockUsageHeatmap(
+      { range: "all", page: 0, tzOffsetMinutes: -new Date().getTimezoneOffset() },
+      NOW,
+    );
+    expect(overviewRegion.textContent).toContain(String(allHeatmap.overview.calls));
+
+    fireEvent.mouseDown(ranges.getByRole("tab", { name: t.ranges.week }));
+    await screen.findByText(t.periodLabels.week);
     await screen.findByText("Model 0");
     expect(usageHeatmap).toHaveBeenLastCalledWith(
       expect.objectContaining({ range: "week", page: 0 }),
@@ -74,7 +102,7 @@ describe("用量设置", () => {
       expect.objectContaining({ range: "week", page: 0 }),
     );
     await act(async () => fireEvent.click(screen.getByRole("button", { name: t.refresh })));
-    expect(usageStats).toHaveBeenCalledTimes(3);
+    expect(usageStats).toHaveBeenCalledTimes(5);
   });
 
   it("每页最多 20 条，翻页时保留速度与缓存率，不再显示调用时间表头", async () => {
@@ -120,5 +148,44 @@ describe("用量设置", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: t.clearDate }));
     expect(await screen.findByText("Model 0")).toBeTruthy();
+  });
+
+  it("切换范围失败保留旧快照时继续置灰且不显示新范围环比；非估算实测费用不显示暂无计费记录", async () => {
+    const usageHeatmap = vi.fn(async (query: UsageHeatmapQuery) => {
+      if (query.range === "week") throw new Error("boom");
+      const data = buildMockUsageHeatmap(query, NOW);
+      return {
+        ...data,
+        overview: {
+          ...data.overview,
+          calls: 0,
+          successfulCalls: 0,
+          totalTokens: 1500,
+          cacheRate: 0.6,
+          costs: [{ amount: 1.5, currency: "USD", estimated: false }],
+          previous: {
+            calls: 10,
+            totalTokens: 1000,
+            cacheRate: 0.4,
+          },
+        },
+      };
+    });
+    const usageStats = vi.fn(async ({ page }: UsageCallsQuery) => ({ calls: [], page, total: 0 }));
+    setPlatformForTesting({ usageHeatmap, usageStats } as unknown as Platform);
+    render(<UsageSettings />);
+    expect(await screen.findByText(t.recordedCost)).toBeTruthy();
+    expect(screen.queryByText(t.noCostData)).toBeNull();
+    expect(screen.getByText("↓ 100%").getAttribute("data-tooltip")).toBe(t.vsPrevious.month);
+    expect(screen.getByText("↑ 50%").getAttribute("data-tooltip")).toBe(t.vsPrevious.month);
+    expect(screen.getByText("↑ 20pp").getAttribute("data-tooltip")).toBe(t.vsPrevious.month);
+
+    const ranges = within(screen.getByRole("tablist", { name: t.rangeLabel }));
+    fireEvent.mouseDown(ranges.getByRole("tab", { name: t.ranges.week }));
+    expect(await screen.findByText(t.loadFailed)).toBeTruthy();
+    expect(screen.queryByText("↓ 100%")).toBeNull();
+    expect(screen.queryByText("↑ 50%")).toBeNull();
+    expect(screen.queryByText("↑ 20pp")).toBeNull();
+    expect(screen.getByText("1.50").closest("dd")?.className).toContain("opacity-55");
   });
 });

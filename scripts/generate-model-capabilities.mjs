@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 生成薄壳内置的已知模型能力表 apps/desktop/src-tauri/src/model_capabilities.json（技术方案第 9.2 节）。
+// 生成薄壳内置的已知模型能力与参考价格表 apps/desktop/src-tauri/src/model_capabilities.json（技术方案第 9.2、9.3 节）。
 //
 //   node scripts/generate-model-capabilities.mjs            按锁定的模型目录重新生成
 //   node scripts/generate-model-capabilities.mjs --check    只核对已提交的表与锁定目录一致（不一致退出码 1）
@@ -8,7 +8,7 @@
 // 来源：agent-core/nix/model-catalog.json 锁定的模型目录修订版（与 pnpm build:core 用的是同一份，
 // 缓存在 agent-core/.artifacts/，没有缓存时按 agent-core/nix/package.nix 的地址下载并校验 SHA-256）。
 // 很多网关（如 CLIProxyAPI 一类）的 /models 只返回 id，获取模型时薄壳用这张表补上上下文长度、最大输出、
-// 图片输入与思考；表里只有这四项，键是规范化后的模型 ID（与 providers.rs 的 normalize_model_id 一致）。
+// 图片输入与思考，并在生成 models.json 时附带官方参考价格（美元 / 百万 token，含长上下文阶梯价）。
 
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -42,6 +42,31 @@ export const PROVIDERS = [
   "vercel-ai-gateway",
 ];
 
+/**
+ * 提取官方参考价的供应商优先级：
+ * 先各家官方按量渠道（跳过 qwen-token-plan 这类全 0 价订阅套餐），官方未收录或为 0 时再回退到参考/聚合渠道。
+ */
+export const COST_PROVIDERS = [
+  "anthropic",
+  "openai",
+  "google",
+  "deepseek",
+  "moonshotai",
+  "kimi-coding",
+  "zai",
+  "xai",
+  "mistral",
+  "minimax",
+  "xiaomi",
+  "meta",
+  "opencode",
+  "vercel-ai-gateway",
+  "together",
+  "openrouter",
+  "huggingface",
+  "baseten",
+];
+
 /** 规范化模型 ID：小写，去掉 `~`、`厂商/` 前缀与 `:变体` 后缀，`.` `_` 换成 `-`（与薄壳一致） */
 export function normalizeModelId(id) {
   let s = String(id).trim().toLowerCase().replace(/^~/, "");
@@ -55,6 +80,30 @@ export function normalizeModelId(id) {
 export const NAMED_ID_PROVIDERS = new Set(["kimi-coding"]);
 
 const positive = (n) => (Number.isInteger(n) && n > 0 ? n : null);
+const nonNegFinite = (n) => typeof n === "number" && Number.isFinite(n) && n >= 0;
+
+function extractCost(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const { input, output, cacheRead, cacheWrite } = raw;
+  if (![input, output, cacheRead, cacheWrite].every(nonNegFinite)) return null;
+  if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0) return null;
+  const tiers = Array.isArray(raw.tiers)
+    ? raw.tiers
+        .filter(
+          (t) =>
+            t &&
+            typeof t === "object" &&
+            Number.isInteger(t.inputTokensAbove) &&
+            t.inputTokensAbove > 0 &&
+            [t.input, t.output, t.cacheRead, t.cacheWrite].every(nonNegFinite),
+        )
+        .map((t) => [t.inputTokensAbove, t.input, t.output, t.cacheRead, t.cacheWrite])
+        .sort((a, b) => a[0] - b[0])
+    : [];
+  return tiers.length > 0
+    ? [input, output, cacheRead, cacheWrite, tiers]
+    : [input, output, cacheRead, cacheWrite];
+}
 
 /** 由模型目录生成能力表：规范化 ID → [上下文长度, 最大输出, 图片 0/1, 思考 0/1] */
 export function buildTable(catalog) {
@@ -75,15 +124,47 @@ export function buildTable(catalog) {
   return Object.fromEntries(Object.entries(models).sort(([a], [b]) => (a < b ? -1 : 1)));
 }
 
+/**
+ * 由模型目录生成参考价格表：规范化 ID → [input, output, cacheRead, cacheWrite, tiers?]
+ * 第一遍跳过 `:free` / `:batch` 变体，避免批处理或免费入口覆盖标准价；第二遍仅补齐仍缺价格的条目（仍跳过 `:free`）。
+ */
+export function buildCostTable(catalog, modelKeys) {
+  const keys =
+    modelKeys instanceof Set
+      ? modelKeys
+      : new Set(Symbol.iterator in Object(modelKeys) ? modelKeys : Object.keys(modelKeys));
+  const costs = {};
+  for (const allowBatch of [false, true]) {
+    for (const provider of COST_PROVIDERS) {
+      for (const m of catalog[provider] ?? []) {
+        if ((m.type ?? "chat") !== "chat" || typeof m.id !== "string") continue;
+        if (/:free$/i.test(m.id) || (!allowBatch && /:batch$/i.test(m.id))) continue;
+        const key = normalizeModelId(m.id);
+        if (!keys.has(key) || key in costs) continue;
+        const cost = extractCost(m.cost);
+        if (cost) costs[key] = cost;
+      }
+    }
+  }
+  return Object.fromEntries(Object.entries(costs).sort(([a], [b]) => (a < b ? -1 : 1)));
+}
+
 /** 表文件内容：每个模型一行，便于审查差异 */
-export function render(revision, table) {
+export function render(revision, table, costs = {}) {
   const rows = Object.entries(table).map(([k, v]) => `    ${JSON.stringify(k)}: [${v.join(", ")}]`);
+  const costRows = Object.entries(costs).map(
+    ([k, v]) => `    ${JSON.stringify(k)}: ${JSON.stringify(v)}`,
+  );
   return `{
   "generatedBy": "scripts/generate-model-capabilities.mjs",
   "revision": ${JSON.stringify(revision)},
   "fields": ["contextWindow", "maxTokens", "image", "reasoning"],
+  "costFields": ["input", "output", "cacheRead", "cacheWrite", "tiers?"],
   "models": {
 ${rows.join(",\n")}
+  },
+  "costs": {
+${costRows.join(",\n")}
   }
 }
 `;
@@ -131,7 +212,10 @@ async function main(args) {
   const i = args.indexOf("--catalog");
   const file = i >= 0 ? args[i + 1] : undefined;
   const revision = pinnedRevision();
-  const text = render(revision, buildTable(await loadCatalog(revision, file)));
+  const catalog = await loadCatalog(revision, file);
+  const models = buildTable(catalog);
+  const costs = buildCostTable(catalog, models);
+  const text = render(revision, models, costs);
   if (check) {
     let current = "";
     try {
@@ -147,7 +231,9 @@ async function main(args) {
     return;
   }
   writeFileSync(OUTPUT, text);
-  console.log(`✓ 已写入 ${Object.keys(JSON.parse(text).models).length} 个模型的能力`);
+  console.log(
+    `✓ 已写入 ${Object.keys(models).length} 个模型的能力与 ${Object.keys(costs).length} 个模型的价格`,
+  );
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

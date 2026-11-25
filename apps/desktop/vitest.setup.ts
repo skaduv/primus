@@ -39,3 +39,17 @@ if (!("ResizeObserver" in window)) {
 // jsdom 没有 canvas 实现，调用 getContext 会打印 "Not implemented"；玻璃组件拿到 null 时会自行降级
 HTMLCanvasElement.prototype.getContext = (() =>
   null) as typeof HTMLCanvasElement.prototype.getContext;
+
+// Radix Select 在 jsdom 下需要指针捕获与滚动 API
+if (!Element.prototype.hasPointerCapture) {
+  Element.prototype.hasPointerCapture = () => false;
+}
+if (!Element.prototype.setPointerCapture) {
+  Element.prototype.setPointerCapture = () => {};
+}
+if (!Element.prototype.releasePointerCapture) {
+  Element.prototype.releasePointerCapture = () => {};
+}
+if (!Element.prototype.scrollIntoView) {
+  Element.prototype.scrollIntoView = () => {};
+}

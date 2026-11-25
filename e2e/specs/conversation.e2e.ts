@@ -32,7 +32,7 @@ const buttonByText = (text: string, scope = "") =>
 const DIALOG = '//*[@role="dialog"]';
 /**
  * 对话框中按标签文字找输入控件：按 label 的 for 找同 id 的控件。控件不一定紧跟在 label 后面
- * （协议下拉框外面包了一层带箭头图标的容器），不能用 following-sibling
+ * （协议下拉框是 Radix Select 渲染的 combobox 按钮），不能用 following-sibling
  */
 const dialogField = (label: string, tag = "input") =>
   $(`${DIALOG}//${tag}[@id=${DIALOG}//label[normalize-space(.)=${xq(label)}]/@for]`);
@@ -124,7 +124,19 @@ describe("对话（安装矩阵）", () => {
     const name = dialogField(tp.dialog.name);
     await name.waitForDisplayed({ timeout: 10_000 });
     await name.setValue(PROVIDER_NAME);
-    await dialogField(tp.dialog.api, "select").selectByAttribute("value", "anthropic-messages");
+    const protocolLabel = strings.settings.models.protocols["anthropic-messages"];
+    const apiTrigger = dialogField(tp.dialog.api, "button");
+    await apiTrigger.waitForClickable({ timeout: 10_000 });
+    await apiTrigger.click();
+    const apiOption = $(`//*[@role="option"][normalize-space(.)=${xq(protocolLabel)}]`);
+    await apiOption.waitForClickable({ timeout: 10_000 });
+    await apiOption.click();
+    await browser.waitUntil(
+      async () =>
+        (await apiTrigger.getAttribute("aria-expanded")) === "false" &&
+        (await apiTrigger.getText()).trim() === protocolLabel,
+      { timeout: 10_000, timeoutMsg: `协议下拉框未切换到 ${protocolLabel}` },
+    );
     await dialogField(tp.dialog.baseUrl).setValue(fauxUrl ?? "");
     await dialogField(tp.dialog.apiKey).setValue(PROVIDER_KEY);
 

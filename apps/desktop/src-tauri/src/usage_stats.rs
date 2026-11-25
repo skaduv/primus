@@ -127,6 +127,14 @@ pub(crate) struct UsageHeatmapColumnLabel {
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct UsageOverviewPrevious {
+    calls: i64,
+    total_tokens: Option<i64>,
+    cache_rate: Option<f64>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct UsageOverview {
     calls: i64,
     successful_calls: i64,
@@ -134,7 +142,11 @@ pub(crate) struct UsageOverview {
     output_tokens: Option<i64>,
     total_tokens: Option<i64>,
     cache_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_read_tokens: Option<i64>,
     costs: Vec<UsageCost>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous: Option<UsageOverviewPrevious>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -235,7 +247,20 @@ fn query_heatmap_at(
     index
         .with_connection(|conn| {
             let period = Period::for_range(conn, query.range, query.tz_offset_minutes, now_ms)?;
-            let summary = overview(conn, period.midnight(period.start_day), period.end_ms)?;
+            let mut summary = overview(conn, period.midnight(period.start_day), period.end_ms)?;
+            summary.previous = match query.range {
+                UsageRange::Week => previous_overview(
+                    conn,
+                    period.midnight(period.start_day - 7),
+                    period.midnight(period.start_day),
+                )?,
+                UsageRange::Month => previous_overview(
+                    conn,
+                    period.midnight(period.start_day - 30),
+                    period.midnight(period.start_day),
+                )?,
+                UsageRange::All => None,
+            };
             match query.range {
                 UsageRange::Week => build_week_hourly_heatmap(conn, &period, summary),
                 UsageRange::Month => build_month_slot4h_heatmap(conn, &period, summary),
@@ -561,14 +586,18 @@ fn overview(conn: &Connection, start: i64, end: i64) -> rusqlite::Result<UsageOv
          FROM usage_events WHERE timestamp >= ?1 AND timestamp < ?2",
         params![start, end],
         |row| {
+            let cache_read: Option<i64> = row.get(5)?;
+            let cache_input: Option<i64> = row.get(6)?;
             Ok(UsageOverview {
                 calls: row.get(0)?,
                 successful_calls: row.get(1)?,
                 input_tokens: row.get(2)?,
                 output_tokens: row.get(3)?,
                 total_tokens: row.get(4)?,
-                cache_rate: cache_rate(row.get(6)?, row.get(5)?),
+                cache_rate: cache_rate(cache_input, cache_read),
+                cache_read_tokens: cache_read,
                 costs: Vec::new(),
+                previous: None,
             })
         },
     )?;
@@ -589,6 +618,37 @@ fn overview(conn: &Connection, start: i64, end: i64) -> rusqlite::Result<UsageOv
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(summary)
+}
+
+fn previous_overview(
+    conn: &Connection,
+    start: i64,
+    end: i64,
+) -> rusqlite::Result<Option<UsageOverviewPrevious>> {
+    let (calls, total_tokens, cache_read, cache_input): (
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    ) = conn.query_row(
+        "SELECT COUNT(CASE WHEN turns > 0 THEN 1 END),
+                SUM(total_tokens),
+                SUM(CASE WHEN cache_read_tokens IS NOT NULL AND input_tokens > 0
+                         THEN cache_read_tokens END),
+                SUM(CASE WHEN cache_read_tokens IS NOT NULL AND input_tokens > 0
+                         THEN input_tokens END)
+         FROM usage_events WHERE timestamp >= ?1 AND timestamp < ?2",
+        params![start, end],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    if calls == 0 && total_tokens.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(UsageOverviewPrevious {
+        calls,
+        total_tokens,
+        cache_rate: cache_rate(cache_input, cache_read),
+    }))
 }
 
 pub(crate) fn query_calls(
@@ -898,6 +958,10 @@ mod tests {
         );
         assert_eq!(week.total, 2);
         assert_eq!(week.overview.calls, 2);
+        assert_eq!(
+            week.overview.previous.as_ref().map(|prev| prev.calls),
+            Some(1)
+        );
         assert_eq!(week.cells[0].date, "2026-11-18");
         assert_eq!(week.cells[0].slot_label.as_deref(), Some("00:00–01:00"));
         assert_eq!(week.cells[0].total, 1);
@@ -1044,10 +1108,61 @@ mod tests {
         assert_eq!(data.overview.successful_calls, 1);
         assert_eq!(data.overview.total_tokens, Some(1790));
         assert_eq!(data.overview.cache_rate, Some(320.0 / 630.0));
+        assert_eq!(data.overview.cache_read_tokens, Some(320));
+        assert!(data.overview.previous.is_none());
         assert_eq!(data.overview.costs.len(), 2);
         assert_eq!(data.overview.costs[0].currency, "EUR");
         assert!(!data.overview.costs[0].estimated);
         assert_eq!(data.overview.costs[1].amount, 0.02);
         assert!(data.overview.costs[1].estimated);
+    }
+
+    #[test]
+    fn previous_period_overview_tracks_prior_week_and_month() {
+        let dir = TempDir::new();
+        let now_ms = time(NOW);
+        let index = index(
+            &dir,
+            [
+                // 35 天前：落入近 30 天的上一周期（today-59 .. today-30）
+                ("prior_month", now_ms - 35 * DAY_MS, 200, 50, 100),
+                // 9 天前：落入近 7 天的上一周期（today-13 .. today-7）以及近 30 天当前周期
+                ("prior_week", now_ms - 9 * DAY_MS, 300, 60, 150),
+                // 今天：落入近 7 天与近 30 天当前周期
+                ("current", now_ms - 60_000, 400, 80, 200),
+            ]
+            .into_iter()
+            .map(|(id, ts, input, output, cache_read)| {
+                message(
+                    id,
+                    id,
+                    ts,
+                    "stop",
+                    json!({
+                        "input": input,
+                        "output": output,
+                        "cacheRead": cache_read,
+                    }),
+                )
+            }),
+        );
+
+        let week = heatmap(&index, UsageRange::Week, 0);
+        assert_eq!(week.overview.calls, 1);
+        let week_prev = week.overview.previous.expect("week previous overview");
+        assert_eq!(week_prev.calls, 1);
+        assert_eq!(week_prev.total_tokens, Some(510));
+        assert_eq!(week_prev.cache_rate, Some(150.0 / 450.0));
+
+        let month = heatmap(&index, UsageRange::Month, 0);
+        assert_eq!(month.overview.calls, 2);
+        let month_prev = month.overview.previous.expect("month previous overview");
+        assert_eq!(month_prev.calls, 1);
+        assert_eq!(month_prev.total_tokens, Some(350));
+        assert_eq!(month_prev.cache_rate, Some(100.0 / 300.0));
+
+        let all = heatmap(&index, UsageRange::All, 0);
+        assert_eq!(all.overview.calls, 3);
+        assert!(all.overview.previous.is_none());
     }
 }

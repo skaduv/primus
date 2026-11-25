@@ -6,6 +6,7 @@ import {
   filterEntries,
   type MarketFilter,
   matchScore,
+  partitionKindEntries,
   tokenize,
   usedCategories,
 } from "./market-logic";
@@ -181,5 +182,118 @@ describe("条目状态与兼容性", () => {
         arch: "x64",
       }),
     ).toMatchObject({ status: "broken", target: { version: "2.0.0" } });
+  });
+});
+
+describe("已安装与市场互斥分区（partitionKindEntries）", () => {
+  const skillInst = (name: string, version: string, extra: Partial<MarketInstalled> = {}) =>
+    ({
+      kind: "skill",
+      name,
+      version,
+      sha256: "0".repeat(64),
+      installedAt: 1,
+      source: "official",
+      dir: `C:\\x\\${name}`,
+      broken: false,
+      ...extra,
+    }) satisfies MarketInstalled;
+
+  it("已安装条目只出现在上方列表并按优先级排序，市场中不再重复出现", () => {
+    const idx = index();
+    const installed = new Map<string, MarketInstalled>([
+      ["commit-message", skillInst("commit-message", "1.0.0")],
+      ["weekly-report", skillInst("weekly-report", "1.0.0")], // 有 1.1.0 更新
+      ["zh-proofread", skillInst("zh-proofread", "1.0.0", { broken: true })], // 已损坏
+      ["offline-only", skillInst("offline-only", "0.5.0")], // 不在索引中的下架/离线条目
+      ["datetime", { ...skillInst("datetime", "1.0.0"), kind: "mcp" }], // 不同类别不混入
+    ]);
+    const part = partitionKindEntries(
+      "skill",
+      idx,
+      installed,
+      { query: "", category: null, sort: "recommended" },
+      "0.1.6",
+    );
+    expect(part.totalInstalled).toBe(4);
+    expect(part.installedItems.map((i) => i.inst.name)).toEqual([
+      "zh-proofread",
+      "weekly-report",
+      "commit-message",
+      "offline-only",
+    ]);
+    // 市场仅剩未安装的 meeting-minutes、future-skill、tampered-demo
+    expect(part.marketEntries.map((e) => e.name)).toEqual([
+      "meeting-minutes",
+      "future-skill",
+      "tampered-demo",
+    ]);
+    expect(part.totalMarketAvailable).toBe(3);
+    // writing 分类下的 zh-proofread 已安装，因此未安装市场可用的分类只剩 office 和 dev
+    expect(part.availableCategories).toEqual(["office", "dev"]);
+  });
+
+  it("搜索同时过滤上方已安装（含下架条目）与下方市场，离线时索引为 null 也能管理已安装", () => {
+    const idx = index();
+    const installed = new Map<string, MarketInstalled>([
+      ["weekly-report", skillInst("weekly-report", "1.1.0")],
+      ["custom-tool", skillInst("custom-tool", "1.0.0")],
+    ]);
+    const hitMarketAndInstalled = partitionKindEntries(
+      "skill",
+      idx,
+      installed,
+      { query: "周报", category: null, sort: "recommended" },
+      "0.1.6",
+    );
+    expect(hitMarketAndInstalled.installedItems.map((i) => i.inst.name)).toEqual(["weekly-report"]);
+    expect(hitMarketAndInstalled.marketEntries).toEqual([]);
+
+    const hitOffline = partitionKindEntries(
+      "skill",
+      null,
+      installed,
+      { query: "custom", category: null, sort: "recommended" },
+      null,
+    );
+    expect(hitOffline.totalInstalled).toBe(2);
+    expect(hitOffline.installedItems.map((i) => i.inst.name)).toEqual(["custom-tool"]);
+    expect(hitOffline.marketEntries).toEqual([]);
+  });
+
+  it("忽略大小写关联已安装条目与索引条目，且离线时仍识别 MCP 配置损坏", () => {
+    const idx = index();
+    const mixedCaseInstalled = new Map<string, MarketInstalled>([
+      ["Weekly-Report", skillInst("Weekly-Report", "1.0.0")],
+    ]);
+    const part = partitionKindEntries(
+      "skill",
+      idx,
+      mixedCaseInstalled,
+      { query: "", category: null, sort: "recommended" },
+      "0.1.6",
+    );
+    expect(part.installedItems[0]?.entry?.name).toBe("weekly-report");
+    expect(part.installedItems[0]?.state?.status).toBe("update");
+    expect(part.marketEntries.some((e) => e.name === "weekly-report")).toBe(false);
+    expect(part.totalMarketCatalog).toBe(6);
+
+    const offlineMcp = new Map<string, MarketInstalled>([
+      ["amap-weather", { ...skillInst("amap-weather", "1.0.0"), kind: "mcp" }],
+      ["ok-mcp", { ...skillInst("ok-mcp", "1.0.0"), kind: "mcp" }],
+    ]);
+    const offlinePart = partitionKindEntries(
+      "mcp",
+      null,
+      offlineMcp,
+      { query: "", category: null, sort: "recommended" },
+      null,
+      { missingServers: new Set(["amap-weather"]) },
+    );
+    expect(offlinePart.installedItems[0]?.inst.name).toBe("amap-weather");
+    expect(offlinePart.installedItems[0]?.state).toMatchObject({
+      status: "broken",
+      target: null,
+    });
   });
 });

@@ -13,7 +13,6 @@ export interface SshServerConfig {
   address: string;
   port: string;
   username: string;
-  example?: boolean;
 }
 
 export interface PersistedSettings {
@@ -23,7 +22,7 @@ export interface PersistedSettings {
   agentReplyLanguage: AgentReplyLanguage;
   agentPlanMode: AgentPlanMode;
   advancedEnabled: boolean;
-  sshServers: SshServerConfig[] | null;
+  sshServers: SshServerConfig[];
 }
 
 export const DEFAULT_PERSISTED_SETTINGS: PersistedSettings = {
@@ -33,7 +32,7 @@ export const DEFAULT_PERSISTED_SETTINGS: PersistedSettings = {
   agentReplyLanguage: "跟随提问语言",
   agentPlanMode: "自动",
   advancedEnabled: false,
-  sshServers: null,
+  sshServers: [],
 };
 
 interface SettingsStoreState extends PersistedSettings {
@@ -46,7 +45,7 @@ interface SettingsStoreState extends PersistedSettings {
       permissionMode?: PermissionMode;
       autoCompaction?: boolean;
     },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
 }
 
 const VALID_MODEL_MODES = new Set<string>(["automatic", "manual"]);
@@ -55,12 +54,13 @@ const VALID_LANGS = new Set<string>(["跟随提问语言", "简体中文", "Engl
 const VALID_PLANS = new Set<string>(["自动", "开启", "关闭"]);
 const VALID_PERMS = new Set<string>(["ask", "edit", "full"]);
 
-function parseSshServers(raw: unknown): SshServerConfig[] | null {
-  if (!Array.isArray(raw)) return null;
+function parseSshServers(raw: unknown): SshServerConfig[] {
+  if (!Array.isArray(raw)) return [];
   const list: SshServerConfig[] = [];
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const r = item as Record<string, unknown>;
+    if (r.example === true) continue;
     if (
       typeof r.id === "string" &&
       typeof r.name === "string" &&
@@ -68,14 +68,13 @@ function parseSshServers(raw: unknown): SshServerConfig[] | null {
       typeof r.port === "string" &&
       typeof r.username === "string"
     ) {
-      list.push({
-        id: r.id,
-        name: r.name,
-        address: r.address,
-        port: r.port,
-        username: r.username,
-        example: r.example === true,
-      });
+      const id = r.id.trim();
+      const name = r.name.trim();
+      const address = r.address.trim();
+      const port = r.port.trim();
+      const username = r.username.trim();
+      if (!id || !name || !address || !port || !username) continue;
+      list.push({ id, name, address, port, username });
     }
   }
   return list;
@@ -171,6 +170,7 @@ export const useSettingsStore = create<SettingsStoreState>()((set, get) => ({
       await platform.settingsSet(partial as Record<string, unknown>);
       pendingSaves--;
       set({ saving: pendingSaves > 0 });
+      return true;
     } catch (e) {
       pendingSaves--;
       const rollback: Partial<PersistedSettings> = {};
@@ -186,6 +186,7 @@ export const useSettingsStore = create<SettingsStoreState>()((set, get) => ({
       });
       if (stillOwns("permissionMode")) useAppStore.getState().setPermissionMode(prevPerm);
       if (stillOwns("autoCompaction")) useAppStore.getState().setAutoCompaction(prevCompact);
+      return false;
     }
   },
 }));

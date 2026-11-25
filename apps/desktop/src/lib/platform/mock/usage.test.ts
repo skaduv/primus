@@ -24,10 +24,17 @@ describe("Mock 用量统计", () => {
     expect(month.endDate).toBe("2026-11-24");
     expect(month.total).toBe(month.overview.calls);
     expect(week.total).toBeLessThan(month.total);
+    expect(week.overview.calls).toBeLessThan(month.overview.calls);
+    expect(week.overview.cacheReadTokens).not.toBeNull();
+    expect(week.overview.previous).toBeDefined();
+    expect(month.overview.previous).toBeDefined();
   });
 
   it("历史分段不改变总览；分页与热力单元口径一致", () => {
     const all = buildMockUsageHeatmap({ ...query, range: "all" }, NOW);
+    const month = buildMockUsageHeatmap({ ...query, range: "month" }, NOW);
+    expect(month.overview.calls).toBeLessThan(all.overview.calls);
+    expect(all.overview.previous).toBeUndefined();
     const previous = buildMockUsageHeatmap({ ...query, range: "all", page: 1 }, NOW);
     const first = buildMockUsageStats({ ...query, range: "all" }, NOW);
     const second = buildMockUsageStats({ ...query, range: "all", page: 1 }, NOW);

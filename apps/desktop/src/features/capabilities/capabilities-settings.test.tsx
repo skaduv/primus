@@ -517,9 +517,8 @@ describe("设置·能力中心·MCP", () => {
     fireEvent.click(within(docs).getByRole("button", { name: "编辑 docs-auth" }));
     const dialog = await screen.findByRole("dialog", { name: tm.dialog.editTitle });
     fireEvent.change(within(dialog).getByLabelText(tm.dialog.name), { target: { value: "docs" } });
-    fireEvent.change(within(dialog).getByLabelText(tm.dialog.exposure), {
-      target: { value: "direct" },
-    });
+    fireEvent.click(within(dialog).getByRole("combobox", { name: tm.dialog.exposure }));
+    fireEvent.click(screen.getByRole("option", { name: tm.exposures.direct }));
     fireEvent.click(within(dialog).getByRole("button", { name: tm.dialog.save }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     const servers = JSON.parse((await platform.mcpConfigRead()).text ?? "").mcpServers;

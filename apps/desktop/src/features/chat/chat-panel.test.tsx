@@ -111,21 +111,21 @@ describe("对话区（mock 事件流）", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: t.send })).toBeTruthy());
   });
 
-  it("未选工作区时，一轮结束按默认会话目录解析相对写入路径并打开预览", async () => {
+  it("一轮结束后即使写入了文件，也不会自动打开右栏预览", async () => {
     usePreviewStore.setState({ path: null, seq: 0 });
+    useAppStore.getState().setInspectorPanelOpen(false);
     // 记录分多帧到达：界面能看到“运行中 → 空闲”的变化
     setPlatformForTesting(createMockPlatform({ intervalMs: 16, batchSize: 4 }));
     render(<ChatPanel />);
     const input = screen.getByRole("textbox", { name: t.inputLabel });
     fireEvent.change(input, { target: { value: `${WRITE_TAG} 记一下` } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(
-      () =>
-        expect(usePreviewStore.getState().path).toBe(
-          "C:\\Users\\mock\\AppData\\Roaming\\Primus\\users\\mock\\chat\\notes.md",
-        ),
-      { timeout: 8000 },
-    );
+    await waitFor(() => expect(screen.getByText(/已在工作区写入 notes\.md/)).toBeTruthy(), {
+      timeout: 8000,
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: t.send })).toBeTruthy());
+    expect(usePreviewStore.getState().path).toBeNull();
+    expect(useAppStore.getState().inspectorPanelOpen).toBe(false);
   }, 10_000);
 
   it("没有可用的模型时禁止发送，可去设置添加渠道，推送新配置后恢复", async () => {

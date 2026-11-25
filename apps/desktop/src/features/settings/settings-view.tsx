@@ -1,16 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import {
-  type CSSProperties,
-  type KeyboardEvent,
-  useCallback,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from "react";
+import { type CSSProperties, useCallback, useEffect, useId, useRef, useState } from "react";
 import { Icon, type IconName } from "@/components/icons";
 import { GlassPanel } from "@/components/layout/glass-panel";
 import {
@@ -35,24 +26,13 @@ import { AdvancedSettings } from "./advanced-settings";
 import { AgentSettings } from "./agent-settings";
 import { ArchivedSettings } from "./archived-settings";
 import { CapabilitySettings } from "./capability-settings";
+import { GROUPS, type SettingsGroup, SettingsNavList } from "./settings-nav";
 import { Row, Section, SettingsAlert } from "./settings-section";
 import { UsageSettings } from "./usage-settings";
 
 const t = strings.settings;
-export type SettingsGroup = keyof typeof t.groups;
-const GROUPS = Object.keys(t.groups) as SettingsGroup[];
-/** 左侧导航的自然视觉分组边界：在这些项上方留出极柔和的呼吸间隔 */
-const NAV_SECTION_BREAKS = new Set<SettingsGroup>(["agent", "advanced"]);
-const GROUP_ICONS = {
-  general: "settings",
-  account: "user",
-  usage: "chart",
-  agent: "thinking",
-  archived: "archive",
-  capabilities: "puzzle",
-  advanced: "tuning",
-  about: "info",
-} satisfies Record<SettingsGroup, IconName>;
+
+export type { SettingsGroup };
 
 const THEME_ICONS: Record<ThemeMode, IconName> = {
   system: "monitor",
@@ -131,148 +111,6 @@ function GeneralSettings() {
   );
 }
 
-interface PillRect {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  animate: boolean;
-}
-
-/** 带丝滑滑动高亮胶囊的设置侧栏分组列表（支持键盘上下/左右快速切换） */
-function SettingsNavList({
-  group,
-  onSelect,
-}: {
-  group: SettingsGroup;
-  onSelect: (g: SettingsGroup) => void;
-}) {
-  const listRef = useRef<HTMLUListElement>(null);
-  const itemRefs = useRef<Partial<Record<SettingsGroup, HTMLButtonElement | null>>>({});
-  const groupRef = useRef(group);
-  const mounted = useRef(false);
-  const [pill, setPill] = useState<PillRect | null>(null);
-
-  groupRef.current = group;
-
-  const measure = useCallback((target: SettingsGroup, animate: boolean) => {
-    const active = itemRefs.current[target];
-    const list = listRef.current;
-    if (!active || !list) return;
-    const w = active.offsetWidth;
-    const h = active.offsetHeight;
-    // jsdom 中布局尺寸恒为 0，仅在真实浏览器布局存在时渲染滑块
-    if (w === 0 && h === 0) return;
-    setPill({
-      x: active.offsetLeft,
-      y: active.offsetTop,
-      w,
-      h,
-      animate,
-    });
-  }, []);
-
-  useLayoutEffect(() => {
-    measure(group, mounted.current);
-    mounted.current = true;
-  }, [group, measure]);
-
-  // 只在容器自身尺寸变化时无动画对齐，绝不在切换 group 时重建 observer 覆盖滑动过渡
-  useEffect(() => {
-    const list = listRef.current;
-    if (!list || typeof ResizeObserver === "undefined") return;
-    let first = true;
-    const ro = new ResizeObserver(() => {
-      if (first) {
-        first = false;
-        return;
-      }
-      measure(groupRef.current, false);
-    });
-    ro.observe(list);
-    return () => ro.disconnect();
-  }, [measure]);
-
-  const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, current: SettingsGroup) => {
-    const idx = GROUPS.indexOf(current);
-    let nextIdx = -1;
-    if (event.key === "ArrowDown" || event.key === "ArrowRight") {
-      nextIdx = (idx + 1) % GROUPS.length;
-    } else if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
-      nextIdx = (idx - 1 + GROUPS.length) % GROUPS.length;
-    } else if (event.key === "Home") {
-      nextIdx = 0;
-    } else if (event.key === "End") {
-      nextIdx = GROUPS.length - 1;
-    }
-    if (nextIdx < 0) return;
-    const next = GROUPS[nextIdx];
-    if (!next) return;
-    event.preventDefault();
-    onSelect(next);
-    itemRefs.current[next]?.focus();
-  };
-
-  return (
-    <ul
-      ref={listRef}
-      className="scroll-thin relative isolate flex min-h-0 gap-1 overflow-x-auto pb-1 sm:flex-1 sm:flex-col sm:gap-0.5 sm:overflow-x-hidden sm:overflow-y-auto sm:pb-0"
-    >
-      {pill && (
-        <div
-          aria-hidden
-          className="settings-nav-pill pointer-events-none absolute z-0 rounded-[10px]"
-          style={{
-            left: pill.x,
-            top: pill.y,
-            width: pill.w,
-            height: pill.h,
-            transition: pill.animate ? undefined : "none",
-          }}
-        />
-      )}
-      {GROUPS.map((g) => {
-        const active = g === group;
-        return (
-          <li key={g} className="shrink-0">
-            {NAV_SECTION_BREAKS.has(g) && (
-              <div
-                aria-hidden
-                className="mx-2.5 my-2 hidden h-px bg-black/[0.06] sm:block dark:bg-white/[0.07]"
-              />
-            )}
-            <button
-              ref={(node) => {
-                itemRefs.current[g] = node;
-              }}
-              type="button"
-              aria-current={active ? "page" : undefined}
-              onClick={() => onSelect(g)}
-              onKeyDown={(e) => onKeyDown(e, g)}
-              className={cn(
-                "relative z-10 flex h-9 w-full cursor-pointer items-center gap-2.5 whitespace-nowrap rounded-[10px] px-2.5 text-left text-sm transition-[color,background-color,transform] duration-150 active:scale-[0.985] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent/50 motion-reduce:transition-none",
-                active
-                  ? cn("font-medium text-fg", !pill && "bg-surface shadow-xs")
-                  : "text-muted hover:bg-black/[0.035] hover:text-fg dark:hover:bg-white/[0.05]",
-              )}
-            >
-              <Icon
-                name={GROUP_ICONS[g]}
-                size="sm"
-                className={cn(
-                  "shrink-0 transition-colors duration-150",
-                  active ? "text-fg" : "text-muted",
-                )}
-              />
-              <span className="truncate">{t.groups[g]}</span>
-            </button>
-          </li>
-        );
-      })}
-    </ul>
-  );
-}
-
 // 设置（第 18 章）：与主界面同样的吸附样式——左侧导航与右侧内容是贴合的两块液态玻璃，接缝处直角 + 平滑凹口、无缝隙。
 // 通用（外观、启动与窗口、通知与提示音，通知见 ADR 0023）、账号、用量、智能体、归档、能力中心（ADR 0017）、高级、关于共八个分组。
 
@@ -308,7 +146,8 @@ export function SettingsView() {
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, []);
 
-  const contentWidthClass = group === "usage" ? "max-w-[840px]" : "max-w-[740px]";
+  const contentWidthClass =
+    group === "usage" || group === "capabilities" ? "max-w-[840px]" : "max-w-[740px]";
 
   return (
     <div className="flex h-screen w-screen flex-col gap-2 overflow-hidden px-2 pb-2 text-fg">
@@ -316,32 +155,32 @@ export function SettingsView() {
       <WindowTitleBar className="-mx-2 h-9" />
       <div className="flex min-h-0 flex-1 flex-col gap-2 sm:flex-row sm:gap-0">
         <div
-          className={cn(sideShellClass, "min-w-0 max-sm:[--nr:0px]! max-sm:rounded-2xl! sm:w-56")}
+          className={cn(sideShellClass, "min-w-0 max-sm:[--nr:0px]! max-sm:rounded-2xl! sm:w-60")}
           style={sidePanelSeamStyle("left")}
         >
           <GlassPanel
-            className="w-full shrink-0 shadow-none sm:w-[calc(14rem+var(--settings-seam-bleed))] sm:rounded-r-none! sm:pr-(--settings-seam-bleed)"
+            className="w-full shrink-0 shadow-none sm:w-[calc(15rem+var(--settings-seam-bleed))] sm:rounded-r-none! sm:pr-(--settings-seam-bleed)"
             style={{ "--settings-seam-bleed": `${SEAM_BLEED}px` } as CSSProperties}
           >
             <nav
               aria-label={t.title}
-              className="flex h-full min-h-0 flex-col gap-3 p-3 sm:gap-4 sm:pt-3.5"
+              className="settings-sidebar-surface flex h-full min-h-0 flex-col gap-3 p-3 sm:gap-4 sm:p-3.5"
             >
-              <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-stretch sm:gap-3">
+              <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-stretch sm:gap-3.5 sm:border-b sm:border-black/[0.055] sm:pb-3.5 dark:sm:border-white/[0.06]">
                 <button
                   type="button"
                   aria-label={t.back}
                   onClick={() => router.push("/")}
-                  className="group inline-flex h-8 w-fit cursor-pointer items-center gap-1.5 rounded-lg px-2 text-sm font-medium text-muted transition-[background-color,color,transform] duration-150 hover:bg-black/[0.045] hover:text-fg active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-accent/50 motion-reduce:transition-none dark:hover:bg-white/[0.06]"
+                  className="group inline-flex h-7 w-fit cursor-pointer items-center gap-1 rounded-full bg-surface/85 pr-3 pl-2 text-xs font-medium text-control-fg shadow-[0_1px_2px_rgb(0_0_0/0.04)] ring-1 ring-inset ring-black/[0.07] transition-[background-color,color,box-shadow,transform] duration-150 hover:bg-surface hover:text-fg hover:shadow-[0_2px_6px_-2px_rgb(0_0_0/0.1)] active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-accent/50 motion-reduce:transition-none dark:bg-white/[0.07] dark:shadow-none dark:ring-white/[0.09] dark:hover:bg-white/[0.12]"
                 >
                   <Icon
                     name="chevron-left"
-                    size="sm"
-                    className="transition-transform duration-200 ease-out group-hover:-translate-x-0.5 motion-reduce:transition-none"
+                    size="xs"
+                    className="shrink-0 transition-transform duration-200 ease-out group-hover:-translate-x-0.5 motion-reduce:transition-none"
                   />
                   <span>{t.back}</span>
                 </button>
-                <h1 className="px-2.5 text-lg font-semibold tracking-tight text-fg">{t.title}</h1>
+                <h1 className="px-1.5 text-xl font-semibold tracking-tight text-fg">{t.title}</h1>
               </div>
               <SettingsNavList group={group} onSelect={selectGroup} />
             </nav>

@@ -39,6 +39,17 @@ const card = async (name: string) => {
   return within(li);
 };
 
+const installedList = () => screen.findByRole("list", { name: t.installedTitle });
+const marketList = () => screen.findByRole("list", { name: t.marketTitle });
+
+/** 点击右上角搜索图标按钮展开搜索框 */
+const openSearchBox = () => {
+  const existing = screen.queryByRole("searchbox", { name: t.searchLabel });
+  if (existing) return existing as HTMLInputElement;
+  fireEvent.click(screen.getByRole("button", { name: t.searchLabel }));
+  return screen.getByRole("searchbox", { name: t.searchLabel }) as HTMLInputElement;
+};
+
 describe("设置·能力中心·Skills 市场（ADR 0024）", () => {
   const setup = (patch?: Partial<Platform>, offline = false) =>
     setupMarket("skill", { ...createTestMarket({ offline }), ...patch });
@@ -48,10 +59,11 @@ describe("设置·能力中心·Skills 市场（ADR 0024）", () => {
     window.history.replaceState(null, "", "/");
   });
 
-  it("每个技能只展示一次，不再分精选与全部，也不显示其他类别", async () => {
+  it("每个技能只展示一次，不分精选与全部，也不显示其他类别；未安装时上方提示空", async () => {
     setup();
     const weekly = await card("周报撰写");
     expect(weekly.getByRole("button", { name: "安装 周报撰写" })).toBeTruthy();
+    expect(screen.getByText(t.installedEmpty.skill)).toBeTruthy();
     expect(screen.queryByText("精选")).toBeNull();
     expect(screen.queryByText("全部能力")).toBeNull();
     expect(screen.queryByRole("button", { name: "查看 日期时间 的详情" })).toBeNull();
@@ -61,40 +73,64 @@ describe("设置·能力中心·Skills 市场（ADR 0024）", () => {
     ).toBeTruthy();
   });
 
-  it("搜索和分类筛选都限定在当前市场", async () => {
+  it("搜索按钮默认收起在右上角，点击展开后同时筛选已安装与市场，支持 Escape 收起", async () => {
     setup();
     await card("周报撰写");
-    const search = screen.getByLabelText(t.searchLabel);
+    // 默认收起：找不到 searchbox，只有搜索图标按钮
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    const trigger = screen.getByRole("button", { name: t.searchLabel });
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+    const search = openSearchBox();
+    expect(document.activeElement).toBe(search);
+
     fireEvent.change(search, { target: { value: "会议记要" } });
     expect(screen.getByText(/找到 \d+ 个/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "查看 会议纪要 的详情" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "查看 提交信息 的详情" })).toBeNull();
     fireEvent.change(search, { target: { value: "datetime" } });
     expect(screen.getByText(t.empty)).toBeTruthy();
-    fireEvent.change(search, { target: { value: "" } });
+
+    // 按 Escape 清空并收起为搜索按钮
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    expect(screen.getByRole("button", { name: t.searchLabel })).toBeTruthy();
+
     fireEvent.click(screen.getByRole("button", { name: "写作" }));
     expect(screen.getByRole("button", { name: "查看 中文校对与润色 的详情" })).toBeTruthy();
     expect(screen.getAllByRole("button", { name: /的详情/ })).toHaveLength(1);
   });
 
-  it("安装后显示已安装并可在详情里卸载；README 不渲染原始 HTML", async () => {
+  it("安装后移入上方已安装列表且市场中不再重复出现，卸载后回到下方市场；README 不渲染原始 HTML", async () => {
     const platform = setup();
     const install = vi.spyOn(platform, "marketInstall");
     const weekly = await card("周报撰写");
     fireEvent.click(weekly.getByRole("button", { name: "安装 周报撰写" }));
     await waitFor(() => expect(install).toHaveBeenCalledWith("skill", "weekly-report", "1.1.0"));
     expect(await screen.findByText(/已安装“周报撰写” v1\.1\.0/)).toBeTruthy();
-    expect((await card("周报撰写")).getAllByText(/已安装/).length).toBeGreaterThan(0);
 
-    const [openDetail] = await screen.findAllByRole("button", { name: "查看 周报撰写 的详情" });
-    if (!openDetail) throw new Error("没有详情按钮");
+    // 已安装列表中有周报撰写，市场网格中不再重复展示
+    const instUl = await installedList();
+    const mktUl = await marketList();
+    expect(within(instUl).getByRole("button", { name: "查看 周报撰写 的详情" })).toBeTruthy();
+    expect(within(mktUl).queryByRole("button", { name: "查看 周报撰写 的详情" })).toBeNull();
+
+    const openDetail = within(instUl).getByRole("button", { name: "查看 周报撰写 的详情" });
     fireEvent.click(openDetail);
     const dialog = within(await screen.findByRole("dialog"));
     await dialog.findByRole("heading", { name: "周报撰写", level: 1 });
     expect(document.querySelector("[role=dialog] script")).toBeNull();
     expect(dialog.getByText(/<script>alert\(1\)<\/script>/)).toBeTruthy();
     fireEvent.click(dialog.getByRole("button", { name: t.uninstall }));
+    const confirm = within(await screen.findByRole("dialog"));
+    fireEvent.click(confirm.getByRole("button", { name: t.uninstallConfirmAction }));
     expect(await screen.findByText(/已卸载“周报撰写”/)).toBeTruthy();
+
+    // 卸载后回到下方市场
+    expect(
+      within(await marketList()).getByRole("button", { name: "查看 周报撰写 的详情" }),
+    ).toBeTruthy();
+    expect(screen.queryByRole("list", { name: t.installedTitle })).toBeNull();
   });
 
   it("安装包校验失败时提示并且不显示为已安装", async () => {
@@ -107,12 +143,34 @@ describe("设置·能力中心·Skills 市场（ADR 0024）", () => {
     ).toBeTruthy();
   });
 
-  it("断网：没有缓存时报错可重试，重试后显示缓存与提示", async () => {
-    setup(undefined, true);
+  it("断网：没有缓存时报错可重试，但已安装技能仍显示在上方；重试后显示缓存与提示", async () => {
+    setup(
+      {
+        ...createTestMarket({
+          offline: true,
+          installed: [
+            {
+              kind: "skill",
+              name: "weekly-report",
+              version: "1.1.0",
+              sha256: "a".repeat(64),
+              installedAt: 1,
+              source: "official",
+              dir: "skills/weekly-report",
+              broken: false,
+            },
+          ],
+        }),
+      },
+      true,
+    );
     expect(await screen.findByRole("alert")).toBeTruthy();
+    // 离线时上方已安装列表依然可用
+    expect(within(await installedList()).getByText("weekly-report")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: t.retry }));
     expect(await screen.findByText(/无法连接市场，正在显示 .* 的缓存/)).toBeTruthy();
-    expect(await card("周报撰写")).toBeTruthy();
+    expect(within(await installedList()).getByText("周报撰写")).toBeTruthy();
+    expect(within(await marketList()).getByText("会议纪要")).toBeTruthy();
   });
 
   it("索引格式不对时报错", async () => {
@@ -125,6 +183,60 @@ describe("设置·能力中心·Skills 市场（ADR 0024）", () => {
       }),
     });
     expect((await screen.findByRole("alert")).textContent).toContain("市场索引无法读取");
+  });
+
+  it("市场条目全部安装后，下方提示均已安装而非暂无上架", async () => {
+    const singleIndex = {
+      ...MOCK_MARKET_INDEX,
+      entries: MOCK_MARKET_INDEX.entries.slice(0, 1),
+    };
+    setup(createMockMarket({ index: singleIndex }));
+    const docx = await card("Word 文档");
+    fireEvent.click(docx.getByRole("button", { name: "安装 Word 文档" }));
+    expect(await screen.findByText(t.allInstalled.skill)).toBeTruthy();
+    expect(screen.queryByText(t.emptyMarkets.skill)).toBeNull();
+  });
+
+  it("已安装超过 4 项时默认折叠并在搜索时展开命中项；市场排序使用液态玻璃下拉框", async () => {
+    const installed = [
+      "weekly-report",
+      "meeting-minutes",
+      "zh-proofread",
+      "commit-message",
+      "future-skill",
+    ].map((name) => ({
+      kind: "skill" as const,
+      name,
+      version: "1.0.0",
+      sha256: "a".repeat(64),
+      installedAt: 1,
+      source: "official",
+      dir: `skills/${name}`,
+      broken: false,
+    }));
+    setup(createTestMarket({ installed }));
+    const instUl = await installedList();
+    expect(within(instUl).getAllByRole("listitem")).toHaveLength(4);
+
+    // 点击“展开全部（共 5 项）”展示全部 5 项，再点击“收起”回到 4 项
+    const expandBtn = screen.getByRole("button", { name: "展开全部（共 5 项）" });
+    fireEvent.click(expandBtn);
+    expect(within(await installedList()).getAllByRole("listitem")).toHaveLength(5);
+    fireEvent.click(screen.getByRole("button", { name: t.collapseInstalled }));
+    expect(within(await installedList()).getAllByRole("listitem")).toHaveLength(4);
+
+    // 搜索时可命中原本折叠的第 5 项
+    const search = openSearchBox();
+    fireEvent.change(search, { target: { value: "未来的技能" } });
+    expect(within(await installedList()).getByText("未来的技能")).toBeTruthy();
+    fireEvent.keyDown(search, { key: "Escape" });
+
+    // 市场排序使用液态玻璃 combobox + option
+    const sortTrigger = screen.getByRole("combobox", { name: t.sortLabel });
+    expect(sortTrigger.textContent).toContain(t.sorts.recommended);
+    fireEvent.click(sortTrigger);
+    fireEvent.click(screen.getByRole("option", { name: t.sorts.newest }));
+    expect(sortTrigger.textContent).toContain(t.sorts.newest);
   });
 });
 
@@ -255,7 +367,7 @@ describe("设置·能力中心·独立插件（ADR 0024 M3）", () => {
     expect(list).toHaveBeenCalledTimes(2);
   });
 
-  it("安装默认启用，在详情启停；下架后仍可卸载", async () => {
+  it("安装默认启用并移入上方已安装，在详情启停；下架后仍可卸载", async () => {
     const index = { ...MOCK_MARKET_INDEX, entries: [plugin] };
     const mock = createMockMarket({ index });
     let listed = true;
@@ -271,8 +383,10 @@ describe("设置·能力中心·独立插件（ADR 0024 M3）", () => {
     });
     const item = await card("示例插件");
     fireEvent.click(item.getByRole("button", { name: "安装 示例插件" }));
-    expect(await item.findByText(t.plugin.enabled)).toBeTruthy();
-    fireEvent.click(item.getByRole("button", { name: "查看 示例插件 的详情" }));
+    // 安装完成并移入上方已安装列表，且状态为已启用
+    const instUl = await installedList();
+    expect(await within(instUl).findByText(t.plugin.enabled)).toBeTruthy();
+    fireEvent.click(within(instUl).getByRole("button", { name: "查看 示例插件 的详情" }));
     const dialog = within(await screen.findByRole("dialog"));
     expect(dialog.getByText(t.plugin.sessionHint)).toBeTruthy();
     fireEvent.click(dialog.getByRole("button", { name: "停用 示例插件" }));
@@ -287,6 +401,12 @@ describe("设置·能力中心·独立插件（ADR 0024 M3）", () => {
     fireEvent.click(screen.getByRole("button", { name: t.refresh }));
     expect(await screen.findByText(t.plugin.otherInstalled)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "卸载 sample-plugin" }));
+    const cancelDialog = within(await screen.findByRole("dialog"));
+    fireEvent.click(cancelDialog.getByRole("button", { name: t.cancel }));
+    expect(await platform.marketInstalledList()).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "卸载 sample-plugin" }));
+    const confirmDialog = within(await screen.findByRole("dialog"));
+    fireEvent.click(confirmDialog.getByRole("button", { name: t.uninstallConfirmAction }));
     expect(await screen.findByText(/已卸载“sample-plugin”/)).toBeTruthy();
     expect(await platform.marketInstalledList()).toEqual([]);
   });
@@ -310,7 +430,6 @@ describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {
     const install = vi.spyOn(platform, "marketInstall");
     const amap = await card("高德天气");
     fireEvent.click(amap.getByRole("button", { name: "安装 高德天气" }));
-    // 必填项没填：不安装，打开详情
     const dialog = within(await screen.findByRole("dialog"));
     expect(await screen.findByText(/请先在详情里填写“高德天气”/)).toBeTruthy();
     expect(install).not.toHaveBeenCalled();
@@ -335,15 +454,16 @@ describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {
     expect(await dialog.findByText(/已连接 · 2 个工具/)).toBeTruthy();
 
     fireEvent.click(dialog.getByRole("button", { name: t.uninstall }));
+    const confirm = within(await screen.findByRole("dialog"));
+    fireEvent.click(confirm.getByRole("button", { name: t.uninstallConfirmAction }));
     expect(await screen.findByText(/已卸载“高德天气”：mcp\.json 条目/)).toBeTruthy();
-    // 详情关闭：表单里刚删除的值不会被再次安装写回
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect((await mcpJson(platform))["amap-weather"]).toBeUndefined();
     expect(await platform.marketEnvGet("amap-weather")).toEqual({});
     expect(await platform.marketInstalledList()).toEqual([]);
   });
 
-  it("没有必填项的 MCP 从卡片直接安装；mcp.json 条目被删掉后显示已损坏并可修复", async () => {
+  it("没有必填项的 MCP 从卡片直接安装；mcp.json 条目被删掉后在上方已安装显示已损坏并可修复", async () => {
     const platform = setup();
     fireEvent.click((await card("日期时间")).getByRole("button", { name: "安装 日期时间" }));
     expect(await screen.findByText(/已安装“日期时间” v1\.0\.0/)).toBeTruthy();
@@ -392,7 +512,6 @@ describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {
     expect(button().disabled).toBe(false);
     expect(install).not.toHaveBeenCalled();
 
-    // 重新打开：读取失败时禁止提交，并提供重新读取
     fireEvent.click(dialog.getByRole("button", { name: t.detail.close }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     fireEvent.click(open);
@@ -561,10 +680,8 @@ describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {
     const beforeCalls = listSpy.mock.calls.length;
     fireEvent.change(input, { target: { value: "new-key" } });
     fireEvent.click(dialog.getByRole("button", { name: strings.settings.market.mcp.save }));
-    // 保存成功后调用了刷新安装列表，且出现保存成功提示
     await waitFor(() => expect(listSpy.mock.calls.length).toBeGreaterThan(beforeCalls + 1));
     await screen.findByText(/已保存.*高德天气/);
-    // 再保存一次，且模拟保存后的状态刷新失败：保留成功提示，提示刷新失败而不是保存失败
     const origMark = platform.marketConfigMark.bind(platform);
     vi.spyOn(platform, "marketConfigMark").mockImplementation(async (n, id, pending) => {
       const res = await origMark(n, id, pending);
@@ -612,11 +729,9 @@ describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {
           return { ...file, text: "test-private-marker, not JSON" };
         },
       });
-      // 初始加载：mcp.json 里没有 datetime，卡片标为已损坏（重新安装）
       expect(
         await (await card("日期时间")).findByRole("button", { name: `${t.repair} 日期时间` }),
       ).toBeTruthy();
-      // 后续刷新遇到 mcpConfigRead 失败：保留已损坏状态并弹出错误提示，不误恢复为已安装
       failConfigRead = true;
       fireEvent.click(screen.getByRole("button", { name: t.refresh }));
       const alert = await screen.findByRole("alert");
@@ -638,7 +753,7 @@ describe("设置·能力中心页签", () => {
     window.history.replaceState(null, "", "/");
   });
 
-  it("默认市场只上架五项新技能，MCP 和插件暂空", async () => {
+  it("默认市场只上架五项新技能，MCP 和插件暂空；右上角搜索按钮默认收起，点击展开", async () => {
     setPlatformForTesting(createMockPlatform());
     render(<CapabilitySettings />);
     expect(screen.getAllByRole("tab").map((x) => x.textContent)).toEqual([
@@ -662,23 +777,37 @@ describe("设置·能力中心页签", () => {
     expect(screen.queryByText(/工作区|信任/)).toBeNull();
     expect(screen.queryByRole("switch")).toBeNull();
 
+    // 右上角搜索按钮默认收起，点击后展开输入框
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    const search = openSearchBox();
+    expect(search.getAttribute("placeholder")).toBe(t.searchPlaceholders.skill);
+
     fireEvent.mouseDown(screen.getByRole("tab", { name: tabs.mcp }));
     expect(await screen.findByText(t.emptyMarkets.mcp)).toBeTruthy();
     expect(screen.queryByRole("button", { name: /的详情/ })).toBeNull();
-    expect(screen.getByPlaceholderText(t.searchPlaceholders.mcp)).toBeTruthy();
+    // 切到 MCP 且该页无搜索词时搜索框自动收起，点击后展开对应占位词
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    expect(openSearchBox().getAttribute("placeholder")).toBe(t.searchPlaceholders.mcp);
 
     fireEvent.mouseDown(screen.getByRole("tab", { name: tabs.plugins }));
     expect(await screen.findByText(t.emptyMarkets.plugin)).toBeTruthy();
     expect(screen.queryByRole("button", { name: /的详情/ })).toBeNull();
   });
 
-  it("在 MCP 市场安装后能在本机配置卸载，返回市场时刷新状态", async () => {
+  it("在 MCP 市场安装后移入上方已安装且可在本机配置卸载，返回市场时刷新状态", async () => {
     window.history.replaceState(null, "", "/settings/?group=capabilities&tab=mcp");
     setPlatformForTesting({ ...createMockPlatform(), ...createTestMarket() });
     render(<CapabilitySettings />);
     const datetime = await card("日期时间");
     fireEvent.click(datetime.getByRole("button", { name: "安装 日期时间" }));
     expect(await screen.findByText(/已安装“日期时间” v1\.0\.0/)).toBeTruthy();
+    expect(
+      within(await installedList()).getByRole("button", { name: "查看 日期时间 的详情" }),
+    ).toBeTruthy();
+    expect(
+      within(await marketList()).queryByRole("button", { name: "查看 日期时间 的详情" }),
+    ).toBeNull();
+
     fireEvent.click(
       screen.getByRole("button", { name: strings.settings.capabilityExtras.localMcpConfig }),
     );
@@ -695,7 +824,9 @@ describe("设置·能力中心页签", () => {
     fireEvent.click(
       screen.getByRole("button", { name: strings.settings.capabilityExtras.backToMcpMarket }),
     );
-    expect(await datetime.findByRole("button", { name: "安装 日期时间" })).toBeTruthy();
+    expect(
+      await within(await marketList()).findByRole("button", { name: "安装 日期时间" }),
+    ).toBeTruthy();
   });
 
   it("?tab= 直接打开页签，兼容旧市场和连接器入口；插件条目只在插件页展示", async () => {
@@ -723,5 +854,108 @@ describe("设置·能力中心页签", () => {
     fireEvent.mouseDown(screen.getByRole("tab", { name: tabs.skills }));
     await card("Word 文档");
     expect(screen.queryByRole("button", { name: "查看 示例插件 的详情" })).toBeNull();
+  });
+
+  it("断网搜索无命中时仍保留加载失败提示与重试按钮；目录空上架时即使有本地已安装也不提示均已安装", async () => {
+    setupMarket("skill", {
+      ...createTestMarket({
+        offline: true,
+        installed: [
+          {
+            kind: "skill",
+            name: "offline-only",
+            version: "1.0.0",
+            sha256: "a".repeat(64),
+            installedAt: 1,
+            source: "official",
+            dir: "C:\\x\\offline-only",
+            broken: false,
+          },
+        ],
+      }),
+    });
+    expect(await screen.findByRole("button", { name: t.retry })).toBeTruthy();
+    const search = openSearchBox();
+    fireEvent.change(search, { target: { value: "不存在的技能" } });
+    expect(await screen.findByText(t.empty)).toBeTruthy();
+    expect(screen.getByRole("button", { name: t.retry })).toBeTruthy();
+
+    setPlatformForTesting({
+      ...createMockPlatform(),
+      ...createTestMarket({
+        index: { ...MOCK_MARKET_INDEX, entries: [] },
+        installed: [
+          {
+            kind: "skill",
+            name: "offline-only",
+            version: "1.0.0",
+            sha256: "a".repeat(64),
+            installedAt: 1,
+            source: "official",
+            dir: "C:\\x\\offline-only",
+            broken: false,
+          },
+        ],
+      }),
+    });
+    render(<CapabilitySettings />);
+    expect(await screen.findByText(t.emptyMarkets.skill)).toBeTruthy();
+    expect(screen.queryByText(t.allInstalled.skill)).toBeNull();
+  });
+
+  it("切换页签恢复已保存搜索词时，焦点保持在页签上而不被搜索框抢走", async () => {
+    window.history.replaceState(null, "", "/settings/?group=capabilities");
+    try {
+      setPlatformForTesting({ ...createMockPlatform(), ...createTestMarket() });
+      render(<CapabilitySettings />);
+      await card("周报撰写");
+
+      const search = openSearchBox();
+      fireEvent.change(search, { target: { value: "周报" } });
+      const mcpTab = screen.getByRole("tab", { name: tabs.mcp });
+      fireEvent.mouseDown(mcpTab);
+      expect(screen.queryByRole("searchbox")).toBeNull();
+
+      const skillsTab = screen.getByRole("tab", { name: tabs.skills });
+      skillsTab.focus();
+      fireEvent.mouseDown(skillsTab);
+      expect((await screen.findByRole("searchbox")).getAttribute("value")).toBe("周报");
+      expect(document.activeElement).toBe(skillsTab);
+    } finally {
+      window.history.replaceState(null, "", "/");
+    }
+  });
+
+  it("插件实际安装名与索引名大小写不同时，从详情抽屉卸载使用实际安装名并显示索引标题", async () => {
+    const market = createTestMarket({
+      index: { ...MOCK_MARKET_INDEX, entries: [plugin] },
+      installed: [
+        {
+          kind: "plugin",
+          name: "Sample-Plugin",
+          version: "1.0.0",
+          sha256: "a".repeat(64),
+          installedAt: 1,
+          source: "official",
+          dir: "C:\\Program Files\\Primus\\data\\users\\S-1-5-21-mock\\plugins\\Sample-Plugin",
+          broken: false,
+          enabled: true,
+          installId: "inst-plugin-1",
+        },
+      ],
+    });
+    const uninstallSpy = vi.spyOn(market, "marketUninstall");
+    setupMarket("plugin", market);
+
+    const openBtn = await screen.findByRole("button", { name: "查看 示例插件 的详情" });
+    fireEvent.click(openBtn);
+    const drawer = within(await screen.findByRole("dialog"));
+    fireEvent.click(drawer.getByRole("button", { name: t.uninstall }));
+
+    const confirmDialog = within(await screen.findByRole("dialog", { name: /示例插件/ }));
+    fireEvent.click(confirmDialog.getByRole("button", { name: t.uninstallConfirmAction }));
+
+    await waitFor(() => expect(uninstallSpy).toHaveBeenCalledWith("plugin", "Sample-Plugin"));
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

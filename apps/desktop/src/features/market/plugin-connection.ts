@@ -92,10 +92,14 @@ export async function readPluginConnection(
 }
 
 async function current(p: P, name: string, shown: MarketInstalled | null) {
-  const found = (await p.marketInstalledList()).find((i) => i.kind === "plugin" && i.name === name);
+  const plugins = (await p.marketInstalledList()).filter((i) => i.kind === "plugin");
+  const key = name.toLowerCase();
+  const found =
+    plugins.find((i) => i.name === name) ?? plugins.find((i) => i.name.toLowerCase() === key);
   if (
     shown
       ? !found ||
+        found.name !== shown.name ||
         found.installId !== shown.installId ||
         found.version !== shown.version ||
         found.dir !== shown.dir ||
@@ -195,8 +199,9 @@ export function installPlugin(
     const old = await current(p, name, shown);
     if (
       old?.connector &&
-      pluginConnectionContract(old.connector) !==
-        pluginConnectionContract(pluginConnector(version.mcp)) &&
+      (old.name !== name ||
+        pluginConnectionContract(old.connector) !==
+          pluginConnectionContract(pluginConnector(version.mcp))) &&
       inspect(await p.mcpConfigRead(), old).entry
     )
       throw new Error(t.disconnectFirst);

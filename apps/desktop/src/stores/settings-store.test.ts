@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+const settingsGet = vi.fn<() => Promise<Record<string, unknown>>>();
 const settingsSet = vi.fn<(patch: Record<string, unknown>) => Promise<void>>();
 vi.mock("@/lib/platform", () => ({
-  getPlatform: async () => ({ settingsSet }),
+  getPlatform: async () => ({ settingsGet, settingsSet }),
 }));
 
 import { useAppStore } from "./app-store";
@@ -54,8 +55,42 @@ describe("设置保存", () => {
   });
 
   it("单个请求失败时回滚本次修改", async () => {
+    settingsSet.mockResolvedValueOnce(undefined);
+    expect(await useSettingsStore.getState().patch({ minimizeToTray: true })).toBe(true);
     settingsSet.mockRejectedValueOnce(new Error("x"));
-    await useSettingsStore.getState().patch({ minimizeToTray: true });
-    expect(useSettingsStore.getState().minimizeToTray).toBe(false);
+    expect(await useSettingsStore.getState().patch({ minimizeToTray: false })).toBe(false);
+    expect(useSettingsStore.getState().minimizeToTray).toBe(true);
+  });
+
+  it("读取设置时过滤历史内置示例服务器，只保留用户保存的配置", async () => {
+    settingsGet.mockResolvedValueOnce({
+      sshServers: [
+        {
+          id: "teaching",
+          name: "教学服务器",
+          address: "teaching.example.com",
+          port: "22",
+          username: "teacher",
+          example: true,
+        },
+        {
+          id: "user-1",
+          name: " 我的节点 ",
+          address: " 10.0.0.8 ",
+          port: "2222",
+          username: "dev",
+        },
+      ],
+    });
+    await useSettingsStore.getState().load();
+    expect(useSettingsStore.getState().sshServers).toEqual([
+      {
+        id: "user-1",
+        name: "我的节点",
+        address: "10.0.0.8",
+        port: "2222",
+        username: "dev",
+      },
+    ]);
   });
 });

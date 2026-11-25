@@ -11,7 +11,23 @@ import { groupFromSearch, SettingsView } from "./settings-view";
 const t = strings.settings;
 
 describe("设置页", () => {
-  it("关于页展示产品名、介绍及主界面的动画标志", () => {
+  it("关于页展示产品名、介绍与仅浮动标志，不显示内核版本、tauri 或数据目录", async () => {
+    setPlatformForTesting({
+      settingsGet: async () => ({}),
+      notificationSettingsGet: async () => ({
+        turnComplete: "background",
+        needsInput: true,
+        sound: true,
+      }),
+      updateWatch: async () => {},
+      appInfo: async () => ({
+        appVersion: "0.1.8",
+        coreVersion: "1.5.2",
+        platform: "windows",
+        runtime: "tauri",
+        dataDir: "D:\\Primus\\data",
+      }),
+    } as unknown as Platform);
     const { container } = render(<SettingsView />);
     fireEvent.click(screen.getByRole("button", { name: t.groups.about }));
     expect(screen.getByRole("heading", { name: t.about.productName })).toBeTruthy();
@@ -23,11 +39,25 @@ describe("设置页", () => {
       ),
     ).toBeTruthy();
     expect(container.querySelector(".logo-assemble")).toBeTruthy();
+    expect(container.querySelector(".logo-assemble-float-only")).toBeTruthy();
+    expect(await screen.findByText("v0.1.8")).toBeTruthy();
+    expect(screen.getByText("Windows")).toBeTruthy();
+    expect(screen.queryByText("1.5.2")).toBeNull();
+    expect(screen.queryByText("Core 版本")).toBeNull();
+    expect(screen.queryByText(/tauri/i)).toBeNull();
+    expect(screen.queryByText("数据目录")).toBeNull();
+    expect(screen.queryByText("D:\\Primus\\data")).toBeNull();
+    expect(screen.queryByText("打开目录")).toBeNull();
   });
-  it("高级功能开关控制 SSH 表单，服务器可添加且登录不会伪造连接成功", async () => {
+  it("高级功能开关控制 SSH 表单，无示例或运行环境卡片，且校验、保存、删除与登录逻辑正确", async () => {
     render(<SettingsView />);
     fireEvent.click(screen.getByRole("button", { name: t.groups.advanced }));
     const ssh = t.ssh;
+    expect(screen.queryByText("教学服务器")).toBeNull();
+    expect(screen.queryByText("资源服务器")).toBeNull();
+    expect(screen.queryByText("数据与运行环境")).toBeNull();
+    expect(screen.getByText(ssh.emptyTitle)).toBeTruthy();
+
     const create = screen.getByRole("button", { name: ssh.create });
     expect(create.matches(":disabled")).toBe(true);
     fireEvent.click(screen.getByRole("switch", { name: ssh.enable }));
@@ -36,22 +66,76 @@ describe("设置页", () => {
     const form = within(screen.getByRole("dialog"));
     for (const [label, value] of [
       [ssh.name, "测试服务器"],
-      [ssh.address, "test.example.com"],
+      [ssh.address, "-oProxyCommand=evil"],
       [ssh.username, "teacher"],
     ] as const) {
       fireEvent.change(form.getByLabelText(label), { target: { value } });
     }
     fireEvent.click(form.getByRole("button", { name: ssh.add }));
-    fireEvent.click(screen.getByRole("button", { name: /测试服务器/ }));
+    expect(screen.getByRole("status").textContent).toBe(ssh.invalidAddress);
+
+    fireEvent.change(form.getByLabelText(ssh.address), { target: { value: "host;id" } });
+    fireEvent.click(form.getByRole("button", { name: ssh.add }));
+    expect(screen.getByRole("status").textContent).toBe(ssh.invalidAddress);
+
+    fireEvent.change(form.getByLabelText(ssh.address), { target: { value: "test.example.com" } });
+    fireEvent.click(form.getByRole("button", { name: ssh.add }));
+    const serverRow = await screen.findByRole("button", { name: /测试服务器/ });
+    fireEvent.click(serverRow);
+
+    fireEvent.change(screen.getByLabelText(ssh.name), { target: { value: "生产服务器" } });
+    fireEvent.click(screen.getByRole("button", { name: ssh.save }));
+    expect(await screen.findByRole("status")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toBe(ssh.saved);
+
     fireEvent.change(screen.getByLabelText(ssh.password), {
       target: { value: "example-password" },
     });
     fireEvent.click(screen.getByRole("button", { name: ssh.login }));
-    expect(screen.getByRole("status").textContent).toBe(ssh.unavailable);
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe(ssh.unavailable));
     expect((screen.getByLabelText(ssh.password) as HTMLInputElement).value).toBe("");
-    fireEvent.click(screen.getByRole("button", { name: ssh.cancel }));
+
+    fireEvent.click(screen.getByRole("button", { name: ssh.delete }));
+    expect(screen.queryByRole("button", { name: ssh.confirmDelete })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: ssh.confirmDelete }));
+    expect(await screen.findByText(ssh.emptyTitle)).toBeTruthy();
+
     fireEvent.click(screen.getByRole("switch", { name: ssh.enable }));
     expect(create.matches(":disabled")).toBe(true);
+  });
+
+  it("SSH 保存失败时在对话框内展示错误并保留草稿可直接重试", async () => {
+    let failOnce = true;
+    const settingsSet = vi.fn(async (partial: Record<string, unknown>) => {
+      if ("sshServers" in partial && failOnce) {
+        failOnce = false;
+        throw new Error("磁盘写入失败");
+      }
+    });
+    setPlatformForTesting({
+      settingsGet: async () => ({ advancedEnabled: true, sshServers: [] }),
+      settingsSet,
+    } as unknown as Platform);
+    render(<SettingsView />);
+    fireEvent.click(screen.getByRole("button", { name: t.groups.advanced }));
+    const ssh = t.ssh;
+    const create = await screen.findByRole("button", { name: ssh.create });
+    await waitFor(() => expect(create.matches(":disabled")).toBe(false));
+    fireEvent.click(create);
+
+    const dialog = screen.getByRole("dialog");
+    const form = within(dialog);
+    fireEvent.change(form.getByLabelText(ssh.name), { target: { value: "重试服务器" } });
+    fireEvent.change(form.getByLabelText(ssh.address), { target: { value: "retry.example.com" } });
+    fireEvent.change(form.getByLabelText(ssh.username), { target: { value: "ops" } });
+    fireEvent.click(form.getByRole("button", { name: ssh.add }));
+
+    expect((await form.findByRole("alert")).textContent).toContain("磁盘写入失败");
+    expect((form.getByLabelText(ssh.name) as HTMLInputElement).value).toBe("重试服务器");
+
+    fireEvent.click(form.getByRole("button", { name: ssh.add }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(await screen.findByRole("button", { name: /重试服务器/ })).toBeTruthy();
   });
   afterEach(() => {
     useAppearanceStore.setState(initialAppearance);
@@ -60,9 +144,10 @@ describe("设置页", () => {
     setPlatformForTesting(undefined);
   });
 
-  it("列出第 18 章的全部分组，默认显示通用", () => {
+  it("列出第 18 章的全部分组与分类标题，默认显示通用", () => {
     render(<SettingsView />);
     const nav = screen.getByRole("navigation", { name: t.title });
+    for (const label of Object.values(t.navSections)) expect(nav.textContent).toContain(label);
     for (const label of Object.values(t.groups)) expect(nav.textContent).toContain(label);
     expect(screen.getByRole("main", { name: t.groups.general })).toBeTruthy();
     expect(
@@ -119,30 +204,30 @@ describe("设置页", () => {
     expect(groupFromSearch("?group=models")).toBe("agent");
     render(<SettingsView />);
     fireEvent.click(screen.getByRole("button", { name: t.groups.agent }));
-    const execution = screen.getByRole<HTMLSelectElement>("combobox", { name: t.agent.execution });
-    expect(execution.value).toBe("ask");
-    fireEvent.change(execution, { target: { value: "edit" } });
+    const pickOption = (name: string, option: string) => {
+      const trigger = screen.getByRole("combobox", { name });
+      expect((trigger as HTMLButtonElement).disabled).toBe(false);
+      fireEvent.click(trigger);
+      fireEvent.click(screen.getByRole("option", { name: option }));
+      return trigger;
+    };
+
+    const execution = pickOption(t.agent.execution, t.agent.automaticExecution);
     expect(useAppStore.getState().permissionMode).toBe("edit");
-    fireEvent.change(execution, { target: { value: "ask" } });
+    expect(execution.textContent).toContain(t.agent.automaticExecution);
+    pickOption(t.agent.execution, t.agent.confirmFirst);
     expect(useAppStore.getState().permissionMode).toBe("ask");
 
-    const styleSelect = screen.getByRole<HTMLSelectElement>("combobox", {
-      name: t.agent.replyStyle,
-    });
-    expect(styleSelect.disabled).toBe(false);
-    fireEvent.change(styleSelect, { target: { value: "简洁" } });
+    const styleSelect = pickOption(t.agent.replyStyle, "简洁");
+    expect(styleSelect.textContent).toContain("简洁");
     expect(useSettingsStore.getState().agentReplyStyle).toBe("简洁");
 
-    const langSelect = screen.getByRole<HTMLSelectElement>("combobox", {
-      name: t.agent.replyLanguage,
-    });
-    expect(langSelect.disabled).toBe(false);
-    fireEvent.change(langSelect, { target: { value: "English" } });
+    const langSelect = pickOption(t.agent.replyLanguage, "English");
+    expect(langSelect.textContent).toContain("English");
     expect(useSettingsStore.getState().agentReplyLanguage).toBe("English");
 
-    const planSelect = screen.getByRole<HTMLSelectElement>("combobox", { name: t.agent.plan });
-    expect(planSelect.disabled).toBe(false);
-    fireEvent.change(planSelect, { target: { value: "开启" } });
+    const planSelect = pickOption(t.agent.plan, "开启");
+    expect(planSelect.textContent).toContain("开启");
     expect(useSettingsStore.getState().agentPlanMode).toBe("开启");
 
     const compactionSwitch = screen.getByRole("switch", { name: t.agent.autoCompaction });

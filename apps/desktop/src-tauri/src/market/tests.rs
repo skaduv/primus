@@ -537,6 +537,109 @@ fn plugin_connector_cleanup_recovers_after_update_crash() {
 }
 
 #[test]
+fn rejects_case_conflicting_plugin_install_and_checks_existing_connection() {
+    use crate::core_config::ModelConfigState;
+    use serde_json::json;
+    let (root, d) = dirs("plugin-case-conflict");
+    let config = ModelConfigState::new(d.core.clone(), root.join("vault"), &root.join("app"));
+    let zip = plugin_zip(b"export default () => {}");
+    let locate = |name: &str, version: &str, url: &str| {
+        let index = json!({
+            "entries": [{
+                "name": name,
+                "kind": "plugin",
+                "versions": [{
+                    "version": version,
+                    "package": {
+                        "file": format!("{name}-{version}.zip"),
+                        "size": zip.len(),
+                        "sha256": crate::updater::sha256_hex(&zip),
+                    },
+                    "mcp": {
+                        "transport": "http",
+                        "url": url,
+                        "auth": "apiKey",
+                        "headers": { "Authorization": { "required": true, "secret": true } }
+                    }
+                }]
+            }]
+        });
+        find_package(
+            &serde_json::to_vec(&index).unwrap(),
+            "plugin",
+            name,
+            version,
+            "arm64",
+        )
+        .unwrap()
+    };
+
+    let installed = install_plugin(
+        &d,
+        &config,
+        "Sample-Plugin",
+        "1.0.0",
+        &locate("Sample-Plugin", "1.0.0", "https://service.example/mcp"),
+        &zip,
+    )
+    .unwrap();
+    let owner = installed.record.connector.as_ref().unwrap().owner.clone();
+    fs::write(
+        d.core.join("mcp.json"),
+        json!({
+            "mcpServers": {
+                "Sample-Plugin": {
+                    "url": "https://service.example/mcp",
+                    "primusMarketPlugin": owner
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let connected_err = install_plugin(
+        &d,
+        &config,
+        "sample-plugin",
+        "2.0.0",
+        &locate("sample-plugin", "2.0.0", "https://other.example/mcp"),
+        &zip,
+    )
+    .unwrap_err();
+    assert!(connected_err.to_string().contains("断开连接"));
+    assert_eq!(
+        read_record(&d.plugins.join("Sample-Plugin"))
+            .unwrap()
+            .version,
+        "1.0.0"
+    );
+
+    fs::write(
+        d.core.join("mcp.json"),
+        json!({"mcpServers":{}}).to_string(),
+    )
+    .unwrap();
+    let conflict_err = install_plugin(
+        &d,
+        &config,
+        "sample-plugin",
+        "2.0.0",
+        &locate("sample-plugin", "2.0.0", "https://other.example/mcp"),
+        &zip,
+    )
+    .unwrap_err();
+    assert!(conflict_err.to_string().contains("Sample-Plugin"));
+    let names: Vec<String> = fs::read_dir(&d.plugins)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["Sample-Plugin"]);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn rejects_unsafe_or_incomplete_packages() {
     let (root, d) = dirs("unsafe");
     let evil = ZipBuilder::new()
