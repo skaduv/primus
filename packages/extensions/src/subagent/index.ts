@@ -107,11 +107,14 @@ export function nameOf(name: unknown, task: string): string {
 export interface ToolPlan {
   tools: string[];
   web: boolean;
+  /** 有修改文件或运行命令的工具（进入计划模式时停止） */
+  writes: boolean;
 }
 
 /**
- * 决定子 Agent 的工具：默认只读工具 + 当前可用的联网工具；申请的工具必须在白名单里，联网关闭时不能申请联网工具，
- * 计划模式下不能申请修改 / 命令类工具，修改 / 命令类工具目前一律不开放（等检查点）。
+ * 决定子 Agent 的工具：默认只读工具 + 当前可用的联网工具；申请的工具必须在白名单里，联网关闭时不能申请联网工具；
+ * 修改 / 命令类工具（第 3 期开放，检查点由父进程统一建，ADR 0026）必须是主会话当前启用的（命令工具只有 bash
+ * 或 powershell 之一），计划模式下不能申请。
  */
 export function planTools(
   requested: unknown,
@@ -120,19 +123,25 @@ export function planTools(
 ): ToolPlan | { error: string } {
   const activeWeb = activeTools.filter((t) => WEB.has(t));
   if (requested === undefined || (Array.isArray(requested) && requested.length === 0))
-    return { tools: [...SUBAGENT_READ_TOOLS, ...activeWeb], web: activeWeb.length > 0 };
+    return {
+      tools: [...SUBAGENT_READ_TOOLS, ...activeWeb],
+      web: activeWeb.length > 0,
+      writes: false,
+    };
   if (!Array.isArray(requested) || requested.some((t) => typeof t !== "string"))
     return { error: TEXT.error.tools(String(requested), [...ALLOWED].join("、")) };
   const list = [...new Set(requested as string[])];
   const bad = list.filter((t) => !ALLOWED.has(t));
   if (bad.length) return { error: TEXT.error.tools(bad.join("、"), [...ALLOWED].join("、")) };
-  if (list.some((t) => WRITE.has(t)))
-    return { error: planReadOnly ? TEXT.error.planWrite : TEXT.error.writeTools };
+  const writes = list.filter((t) => WRITE.has(t));
+  if (writes.length && planReadOnly) return { error: TEXT.error.planWrite };
+  const inactive = writes.filter((t) => !activeTools.includes(t));
+  if (inactive.length) return { error: TEXT.error.notActive(inactive.join("、")) };
   const web = list.filter((t) => WEB.has(t));
   if (web.some((t) => !activeWeb.includes(t))) return { error: TEXT.error.webOff };
   // 只读工具始终给全（子 Agent 至少要能读）
   const tools = [...SUBAGENT_READ_TOOLS, ...list.filter((t) => !READ.has(t))];
-  return { tools, web: web.length > 0 };
+  return { tools, web: web.length > 0, writes: writes.length > 0 };
 }
 
 interface ModelLike {
@@ -264,10 +273,17 @@ export function defaultDeps(): SubagentDeps {
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const isTerminal = (s: SubagentDetails["status"]) => s !== "queued" && s !== "running";
 
-/** 一个正在运行的子 Agent（会话结束时统一停止） */
+/** 停止的原因：用户停止 / 会话结束，或进入计划模式（只停有修改、命令工具的） */
+type StopReason = "cancelled" | "plan";
+
+/** 一个正在运行的子 Agent（会话结束时统一停止；父会话切换权限模式时同步） */
 interface Live {
   details: SubagentDetails;
-  stop: () => void;
+  stop: (reason?: StopReason) => void;
+  /** 有修改文件或运行命令的工具 */
+  writes: boolean;
+  /** 把父会话的新权限模式发给子进程（子进程启动后才有） */
+  syncMode?: (mode: string) => void;
 }
 
 export function createSubagent(deps: SubagentDeps = defaultDeps()) {
@@ -279,6 +295,21 @@ export function createSubagent(deps: SubagentDeps = defaultDeps()) {
     return limiter;
   };
   let widgetUi: ToolContext["ui"] | undefined;
+
+  // 运行中同步（ADR 0025）：父会话切换权限模式时发给所有子进程；进入计划模式时停止会修改文件或运行命令的子 Agent，
+  // 只读的继续跑（它们启动时已按当时的模式与计划开关配置）
+  let subscribed = false;
+  const subscribe = () => {
+    if (subscribed) return;
+    subscribed = true;
+    deps.mode.onChange((mode) => {
+      for (const l of live.values()) l.syncMode?.(mode);
+    });
+    deps.gate.onChange?.((readOnly) => {
+      if (!readOnly) return;
+      for (const l of live.values()) if (l.writes) l.stop("plan");
+    });
+  };
 
   const publishWidget = () => {
     const data: SubagentsData = {
@@ -307,6 +338,7 @@ export function createSubagent(deps: SubagentDeps = defaultDeps()) {
     ctx: ToolContext,
     activeTools: readonly string[],
   ): Promise<ToolResult> {
+    subscribe();
     const settings = deps.settings();
     maxConcurrency = settings.maxConcurrency;
     const cwd = ctx.cwd ?? process.cwd();
@@ -400,13 +432,16 @@ export function createSubagent(deps: SubagentDeps = defaultDeps()) {
     };
 
     // 任务级取消：排队阶段中止排队，运行阶段走 abort 流程（会话关闭时排队中的也不能再启动）
-    let stopRequested: (() => void) | undefined;
+    let stopRequested: ((reason: StopReason) => void) | undefined;
+    let queuedStop: StopReason | undefined;
     const queueAbort = new AbortController();
     const entry: Live = {
       details,
-      stop: () => {
+      writes: tp.writes,
+      stop: (reason = "cancelled") => {
+        queuedStop ??= reason;
         queueAbort.abort();
-        stopRequested?.();
+        stopRequested?.(reason);
       },
     };
     live.set(toolCallId, entry);
@@ -425,7 +460,9 @@ export function createSubagent(deps: SubagentDeps = defaultDeps()) {
       if (!release || queueAbort.signal.aborted || signal?.aborted) {
         details.status = "cancelled";
         details.endedAt = deps.now();
-        return { content: [{ type: "text", text: TEXT.status.cancelled }], details, isError: true };
+        const text = queuedStop === "plan" ? TEXT.error.planWrite : TEXT.status.cancelled;
+        if (queuedStop === "plan") details.error = TEXT.error.planWrite;
+        return { content: [{ type: "text", text }], details, isError: true };
       }
       const launch = makeLaunch();
       if ("error" in launch) return fail(launch.error);
@@ -441,9 +478,21 @@ export function createSubagent(deps: SubagentDeps = defaultDeps()) {
       details.startedAt = deps.now();
       publishWidget();
       push(true);
-      return await run(launch, details, signal, ctx, cwd, settings, push, (fn) => {
-        stopRequested = fn;
-      });
+      return await run(
+        launch,
+        details,
+        signal,
+        ctx,
+        cwd,
+        settings,
+        push,
+        (fn) => {
+          stopRequested = fn;
+        },
+        (fn) => {
+          entry.syncMode = fn;
+        },
+      );
     } finally {
       if (pushTimer) clearTimeout(pushTimer);
       release?.();
@@ -461,7 +510,8 @@ export function createSubagent(deps: SubagentDeps = defaultDeps()) {
     cwd: string,
     settings: SubagentSettings,
     push: (force?: boolean) => void,
-    onStop: (fn: () => void) => void,
+    onStop: (fn: (reason: StopReason) => void) => void,
+    onSync: (fn: (mode: string) => void) => void,
   ): Promise<ToolResult> {
     let lastAssistant: unknown;
     let toolTurns = 0;
@@ -470,7 +520,7 @@ export function createSubagent(deps: SubagentDeps = defaultDeps()) {
       resolveSettled = r;
     });
     let isSettled = false;
-    let ending: "cancelled" | "timeout" | "limit" | undefined;
+    let ending: "cancelled" | "timeout" | "limit" | "plan" | undefined;
     // 要求停止后最多再等 ABORT_SETTLE_MS：子进程不理 abort 也不能让工具一直挂着
     let resolveDeadline!: () => void;
     const deadline = new Promise<void>((r) => {
@@ -565,14 +615,19 @@ export function createSubagent(deps: SubagentDeps = defaultDeps()) {
     };
     rpc = attachRpc(proc, onRecord);
 
-    const stop = (why: "cancelled" | "timeout" | "limit") => {
+    const stop = (why: "cancelled" | "timeout" | "limit" | "plan") => {
       if (ending || isSettled) return;
       ending = why;
       uiAbort.abort();
       rpc.send({ type: "abort" });
       deadlineTimer = setTimeout(resolveDeadline, ABORT_SETTLE_MS);
     };
-    onStop(() => stop("cancelled"));
+    onStop((reason) => stop(reason));
+    onSync((mode) => {
+      if (ending || isSettled) return;
+      // 扩展命令在子进程运行中也立即执行；子进程的 guard 从下一次工具调用起按新模式判断
+      rpc.request({ type: "prompt", message: `/primus-mode ${mode}` }).catch(() => undefined);
+    });
     const onAbort = () => stop("cancelled");
     signal?.addEventListener("abort", onAbort, { once: true });
     if (signal?.aborted) stop("cancelled");
@@ -611,7 +666,10 @@ export function createSubagent(deps: SubagentDeps = defaultDeps()) {
     const answer = assistantText(lastAssistant);
     const last = lastAssistant as { stopReason?: string; errorMessage?: string } | undefined;
     for (const s of details.steps) delete s.running;
-    if (ending) details.status = ending;
+    if (ending === "plan") {
+      details.status = "cancelled";
+      details.error = TEXT.error.planWrite;
+    } else if (ending) details.status = ending;
     else if (details.status === "running") {
       if (last?.stopReason === "error") {
         details.status = "failed";

@@ -314,7 +314,7 @@ function bundlePath() {
   return found;
 }
 /** 依赖第一方扩展产物的用例：默认全量运行时产物缺失则跳过（只跑过 build:core 的流程），用 --case 点名时缺失即失败 */
-const NEEDS_BUNDLE = new Set(["subagent", "checkpoint"]);
+const NEEDS_BUNDLE = new Set(["subagent", "subagent_write", "checkpoint"]);
 
 /** 用例的额外启动参数；subagent、checkpoint 用例加载第一方扩展 */
 const caseArgs = (name) =>
@@ -900,6 +900,78 @@ const cases = {
     );
     check(systemText(childReq).includes("# 子 Agent"), "子 Agent 的系统提示词应带子 Agent 说明");
     check(!systemText(childReq).includes("# 进度说明"), "子 Agent 不应加载 narrate 的进度说明");
+
+    await expectIdleState(core, {});
+    checkFauxRequests(faux);
+    checkKnownRecords(core);
+  },
+
+  /**
+   * subagent_write（ADR 0025 第 3 期）：申请了 write 的子 Agent 在完全访问下改文件；子进程不注册检查点，
+   * 父进程在 subagent 调用前建检查点，这一轮的变更清单里有子 Agent 改的文件，撤销后恢复。没有 git 时只检查写入。
+   */
+  async subagent_write({ core, faux, workDir }) {
+    writeFileSync(join(workDir, "b.txt"), "before\n");
+    const prompt = async (message) => {
+      const from = core.records.length;
+      const r = await core.request({ type: "prompt", message });
+      check(r.success === true, `${message} 响应异常：${json(r)}`);
+      return from;
+    };
+    await prompt("/primus-mode full");
+    faux.enqueue({
+      blocks: [
+        {
+          type: "tool_use",
+          id: "toolu_sub_w",
+          name: "subagent",
+          chunks: [json({ task: "把 b.txt 改成 after", name: "改文件", tools: ["write"] })],
+        },
+      ],
+    });
+    faux.enqueue({
+      blocks: [
+        {
+          type: "tool_use",
+          id: "toolu_child_write",
+          name: "write",
+          chunks: [json({ path: "b.txt", content: "after\n" })],
+        },
+      ],
+    });
+    faux.enqueue({ chunks: ["已把 b.txt 改成 after"] });
+    faux.enqueue({ chunks: ["子 Agent 改好了。"] });
+    const from = await prompt("改 b.txt");
+    await core.waitFor((x) => x.type === "agent_settled", {
+      label: "agent_settled",
+      fromIndex: from,
+      timeoutMs: 60_000,
+    });
+    const end = core.records
+      .slice(from)
+      .find((x) => x.type === "tool_execution_end" && x.toolName === "subagent");
+    check(end?.isError === false, `子 Agent 应成功：${json(end?.result)}`);
+    check(
+      json(end.result.details.tools) === json(["read", "grep", "find", "ls", "write"]),
+      `子 Agent 的工具不符：${json(end.result.details.tools)}`,
+    );
+    check(readFileSync(join(workDir, "b.txt"), "utf8") === "after\n", "子 Agent 应已写入 b.txt");
+    const toolNames = (q) => (q.body.tools ?? []).map((t) => t.name);
+    check(toolNames(faux.requests[1]).includes("write"), "子 Agent 应提供 write 工具");
+
+    if (spawnSync("git", ["--version"]).status === 0) {
+      const changes = core.records
+        .slice(from)
+        .filter((x) => x.type === "extension_ui_request" && x.widgetKey === "primus:changes")
+        .map((x) => JSON.parse(x.widgetLines[0]).data)
+        .at(-1);
+      check(
+        changes?.files?.some((f) => f.path === "b.txt" && f.status === "modified"),
+        `变更清单应包含子 Agent 改的 b.txt：${json(changes)}`,
+      );
+      await prompt("/primus-revert-file b.txt");
+      check(readFileSync(join(workDir, "b.txt"), "utf8") === "before\n", "撤销后应恢复 b.txt");
+    }
 
     await expectIdleState(core, {});
     checkFauxRequests(faux);

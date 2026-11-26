@@ -546,6 +546,21 @@ export interface SubagentDetails {
   error?: string;
 }
 
+/**
+ * 子 Agent 转到主界面的确认框标题前缀：`子 Agent · <名称>：<原标题>`。确认卡片据此显示来源标签（名称最长 NAME 字）
+ */
+export const SUBAGENT_TITLE_PREFIX = "子 Agent · ";
+
+/** 拆出确认框标题里的子 Agent 来源；不是子 Agent 转来的返回 source undefined */
+export function splitSubagentTitle(title: string): { source?: string; title: string } {
+  if (!title.startsWith(SUBAGENT_TITLE_PREFIX)) return { title };
+  const rest = title.slice(SUBAGENT_TITLE_PREFIX.length);
+  const i = rest.indexOf("：");
+  // 名称不含“：”且不超过 24 字（primus-subagent 的 NAME_MAX_CHARS）
+  if (i <= 0 || [...rest.slice(0, i)].length > 24) return { title };
+  return { source: rest.slice(0, i), title: rest.slice(i + 1) };
+}
+
 /** details.steps 保留的最近工具调用数 */
 export const SUBAGENT_MAX_STEPS = 20;
 

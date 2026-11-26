@@ -399,6 +399,8 @@ export const strings = {
       allow: "允许",
       deny: "拒绝",
       dismiss: "关闭（视为拒绝）",
+      /** 子 Agent 转来的确认的来源标签前缀 */
+      subagentSource: "子 Agent · ",
       cancel: "取消",
       submit: "确定",
     },

@@ -157,21 +157,32 @@ describe("planTools", () => {
     expect(planTools(undefined, ["read", "web_search", "web_fetch"], false)).toEqual({
       tools: ["read", "grep", "find", "ls", "web_search", "web_fetch"],
       web: true,
+      writes: false,
     });
     expect(planTools([], ["read"], false)).toEqual({
       tools: ["read", "grep", "find", "ls"],
       web: false,
+      writes: false,
     });
   });
   it("拒绝白名单外的工具与 MCP", () => {
     expect(planTools(["mcp__x__y"], [], false)).toHaveProperty("error");
     expect(planTools(["read", 1], [], false)).toHaveProperty("error");
   });
-  it("修改 / 命令类工具目前不开放，计划模式下给出计划模式的原因", () => {
-    expect(planTools(["edit"], [], false)).toEqual({
-      error: expect.stringContaining("只读与联网"),
+  it("修改 / 命令类工具：必须是主会话启用的，计划模式下拒绝", () => {
+    const active = ["read", "edit", "write", "powershell"];
+    expect(planTools(["edit", "powershell"], active, false)).toEqual({
+      tools: ["read", "grep", "find", "ls", "edit", "powershell"],
+      web: false,
+      writes: true,
     });
-    expect(planTools(["bash"], [], true)).toEqual({ error: expect.stringContaining("计划模式") });
+    expect(planTools(["bash"], active, false)).toEqual({
+      error: expect.stringContaining("没有启用这些工具"),
+    });
+    expect(planTools(["edit"], [], false)).toEqual({ error: expect.stringContaining("edit") });
+    expect(planTools(["bash"], ["bash"], true)).toEqual({
+      error: expect.stringContaining("计划模式"),
+    });
   });
   it("联网关闭时不能申请联网工具", () => {
     expect(planTools(["web_search"], ["read"], false)).toEqual({
@@ -180,6 +191,7 @@ describe("planTools", () => {
     expect(planTools(["web_fetch"], ["web_fetch"], false)).toEqual({
       tools: ["read", "grep", "find", "ls", "web_fetch"],
       web: true,
+      writes: false,
     });
   });
 });
@@ -697,6 +709,75 @@ describe("subagent 工具", () => {
     release();
     await Promise.all([a, b]);
     expect(spawn).toHaveBeenCalledTimes(2);
+  });
+
+  it("运行中父会话切换权限模式：把 /primus-mode 发给子进程", async () => {
+    const mode = createModeChannel("ask");
+    let release!: () => void;
+    const { deps, children } = makeDeps(
+      (child, r) => {
+        if (r.type !== "prompt") return;
+        child.emitRecord({ type: "response", id: r.id, command: "prompt", success: true });
+        if (r.message === "t")
+          release = () => {
+            child.emitRecord(assistant("完成"));
+            child.emitRecord({ type: "agent_settled", aborted: false });
+          };
+      },
+      { mode },
+    );
+    const p = createSubagent(deps).execute("c", { task: "t" }, undefined, undefined, ctx(), []);
+    await vi.waitFor(() => expect(release).toBeDefined());
+    mode.set("full");
+    release();
+    const r = await p;
+    expect(r.details.status).toBe("done");
+    expect(children[0]?.written.filter((w) => w.type === "prompt").map((w) => w.message)).toEqual([
+      "t",
+      "/primus-mode full",
+    ]);
+    // 结束后再切换不再发送
+    mode.set("edit");
+    expect(children[0]?.written).toHaveLength(2);
+  });
+
+  it("进入计划模式：停止有修改工具的子 Agent（带已有结论），只读的继续", async () => {
+    const gate = createPlanGate();
+    const started: string[] = [];
+    const { deps, children } = makeDeps(
+      (child, r) => {
+        if (r.type === "prompt") {
+          child.emitRecord({ type: "response", id: r.id, command: "prompt", success: true });
+          started.push(String(r.message));
+        }
+        if (r.type === "abort") {
+          child.emitRecord(assistant("改了一半"));
+          child.emitRecord({ type: "agent_settled", aborted: true });
+        }
+      },
+      { gate },
+    );
+    const sub = createSubagent(deps);
+    const active = ["read", "edit", "write", "bash"];
+    const writer = sub.execute(
+      "w",
+      { task: "改", tools: ["edit"] },
+      undefined,
+      undefined,
+      ctx(),
+      active,
+    );
+    const reader = sub.execute("r", { task: "读" }, undefined, undefined, ctx(), active);
+    await vi.waitFor(() => expect(started).toHaveLength(2));
+    gate.readOnly = true;
+    const w = await writer;
+    expect(w.details.status).toBe("cancelled");
+    expect(w.content[0]?.text).toContain("计划模式");
+    expect(w.content[0]?.text).toContain("改了一半");
+    const readerChild = children.find((c) => c.written.some((x) => x.message === "读"));
+    expect(readerChild?.written.some((x) => x.type === "abort")).toBe(false);
+    sub.shutdown();
+    await reader;
   });
 
   it("参数错误不起进程", async () => {

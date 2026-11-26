@@ -12,6 +12,7 @@ import {
   PREVIEW_WIDGET,
   planToMarkdown,
   previewKindOf,
+  splitSubagentTitle,
   TODO_WIDGET,
 } from "./primus-data.ts";
 
@@ -100,5 +101,18 @@ describe("primus:plan / primus:todo", () => {
     expect(md).toBe(
       "# T\n\nS\n\n## 步骤\n\n1. **a**\n   - 文件：`x.ts`\n   d\n\n## 风险\n\n- r\n\n## 验证\n\n- v\n",
     );
+  });
+});
+
+describe("splitSubagentTitle", () => {
+  it("拆出子 Agent 来源；名称过长或没有分隔符时原样返回", () => {
+    expect(splitSubagentTitle("子 Agent · 改配置：写入文件 a.ts")).toEqual({
+      source: "改配置",
+      title: "写入文件 a.ts",
+    });
+    expect(splitSubagentTitle("运行命令：ls")).toEqual({ title: "运行命令：ls" });
+    expect(splitSubagentTitle("子 Agent · 没有分隔符")).toEqual({ title: "子 Agent · 没有分隔符" });
+    const long = `子 Agent · ${"长".repeat(30)}：x`;
+    expect(splitSubagentTitle(long)).toEqual({ title: long });
   });
 });

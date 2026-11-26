@@ -2,7 +2,11 @@
 
 // 扩展对话框（primus-guard 的操作确认等，RPC 的 extension_ui_request）：显示在输入框上方，回答后消失。
 // select 显示为一排按钮；confirm 为“允许 / 拒绝”；input、editor 为文本框。关闭按钮回 cancelled。
-import type { ExtensionUiDialogRequest, ExtensionUiResponse } from "@primus/protocol";
+import {
+  type ExtensionUiDialogRequest,
+  type ExtensionUiResponse,
+  splitSubagentTitle,
+} from "@primus/protocol";
 import { useState } from "react";
 import { Icon } from "@/components/icons";
 import { Tooltip } from "@/components/ui/tooltip";
@@ -22,6 +26,8 @@ export function ApprovalCard({
   onRespond: (response: ExtensionUiResponse) => void;
 }) {
   const [text, setText] = useState(request.method === "editor" ? (request.prefill ?? "") : "");
+  // 子 Agent 转来的确认：标题前缀“子 Agent · <名称>：”显示为来源标签
+  const { source, title } = splitSubagentTitle(request.title);
   const cancel = () =>
     onRespond({ type: "extension_ui_response", id: request.id, cancelled: true });
   const button =
@@ -36,7 +42,16 @@ export function ApprovalCard({
       <div className="flex items-start gap-2.5">
         <Icon name="shield-user" className="mt-0.5 text-muted" />
         <div className="min-w-0 flex-1">
-          <p className="font-medium text-fg">{t.title}</p>
+          <p className="flex flex-wrap items-center gap-x-2 font-medium text-fg">
+            {t.title}
+            {source && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-hover px-2 py-0.5 text-2xs font-normal text-muted">
+                <Icon name="layers" size="xs" />
+                {t.subagentSource}
+                {source}
+              </span>
+            )}
+          </p>
           {/* 长命令（多行脚本、heredoc）限高滚动，卡片不撑高遮住对话 */}
           <section
             aria-label={t.title}
@@ -44,9 +59,7 @@ export function ApprovalCard({
             tabIndex={0}
             className="mt-0.5 max-h-[min(9rem,22vh)] overflow-y-auto overscroll-contain rounded-md pr-1 outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
           >
-            <p className="whitespace-pre-wrap break-words font-mono text-xs text-muted">
-              {request.title}
-            </p>
+            <p className="whitespace-pre-wrap break-words font-mono text-xs text-muted">{title}</p>
             {request.method === "confirm" && request.message && (
               <p className="mt-1 whitespace-pre-wrap break-words text-muted">{request.message}</p>
             )}
