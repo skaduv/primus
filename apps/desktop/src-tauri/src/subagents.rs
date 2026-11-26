@@ -199,3 +199,170 @@ mod tests {
         assert_eq!(t.entries.len(), 3);
     }
 }
+
+// ---------- 删除会话时连带删除（ADR 0025 第 4 期、ADR 0026） ----------
+
+/// 会话 ID → primus-subagent 的目录名（与扩展的 `safeName` 一致：只留字母数字与 `._-`，其余换成 `_`，最长 80）。
+/// 结果不能作为单段目录名（空、`.`、`..`）时为 None。
+pub(crate) fn subagent_dir_name(id: &str) -> Option<String> {
+    let name: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    (!name.is_empty() && name != "." && name != "..").then_some(name)
+}
+
+/// 会话 ID → primus-checkpoint 的引用与索引文件名（与扩展的 `sessionKey` 一致）：
+/// 只含 `[A-Za-z0-9_-]` 且不超过 80 字时原样，否则 `s-` + sha256 前 24 位。
+pub(crate) fn checkpoint_key(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let plain = !id.is_empty()
+        && id.len() <= 80
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    if plain {
+        return id.to_string();
+    }
+    let digest = Sha256::digest(id.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("s-{}", &hex[..24])
+}
+
+/// 删除目录或文件；刚结束的进程可能还没释放句柄（Windows 共享冲突），短暂重试几次。不存在算成功。
+fn remove_retrying(path: &Path, dir: bool) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        let r = if dir {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+        match r {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e)
+                if attempt < 10
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || e.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                        || (cfg!(windows) && e.raw_os_error() == Some(32))) =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100 * attempt));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// 删除一个会话的附属数据：`artifacts/subagents/<会话>/`（子 Agent 的子会话），以及每个影子仓库里本会话的
+/// 检查点引用 `refs/primus/<会话>/` 与索引 `primus-index/<会话>`（对象由 git 以后清理）。
+/// 尽力而为：返回出错的路径与原因，不影响会话删除本身。
+pub(crate) fn remove_session_data(artifacts: &Path, checkpoints: &Path, id: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let remove = |errors: &mut Vec<String>, path: PathBuf, dir: bool| {
+        if let Err(e) = remove_retrying(&path, dir) {
+            errors.push(format!("{}：{e}", path.display()));
+        }
+    };
+    if let Some(name) = subagent_dir_name(id) {
+        remove(&mut errors, subagents_dir(artifacts).join(name), true);
+    }
+    let key = checkpoint_key(id);
+    match fs::read_dir(checkpoints) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(e) => {
+                        errors.push(format!("{}：{e}", checkpoints.display()));
+                        continue;
+                    }
+                };
+                let repo = entry.path();
+                // 只处理真实目录（不跟随符号链接 / 目录联接）
+                let is_dir = match entry.file_type() {
+                    Ok(t) => t.is_dir(),
+                    Err(e) => {
+                        errors.push(format!("{}：{e}", repo.display()));
+                        continue;
+                    }
+                };
+                if !is_dir {
+                    continue;
+                }
+                remove(
+                    &mut errors,
+                    repo.join("refs").join("primus").join(&key),
+                    true,
+                );
+                remove(&mut errors, repo.join("primus-index").join(&key), false);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => errors.push(format!("{}：{e}", checkpoints.display())),
+    }
+    errors
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn names_match_the_extension() {
+        assert_eq!(
+            subagent_dir_name("019a-b.c_d").as_deref(),
+            Some("019a-b.c_d")
+        );
+        assert_eq!(subagent_dir_name("a/b:c").as_deref(), Some("a_b_c"));
+        assert_eq!(subagent_dir_name(".."), None);
+        assert_eq!(subagent_dir_name(""), None);
+        assert_eq!(checkpoint_key("019a-abc_1"), "019a-abc_1");
+        // 与扩展 sessionKey("a/../b") 相同：s- + sha256("a/../b") 前 24 位
+        assert_eq!(checkpoint_key("a/../b"), "s-900ea8b7e0d8fe30857c1bb6");
+    }
+
+    #[test]
+    fn removes_transcripts_and_checkpoint_refs_only_for_that_session() {
+        let tmp = std::env::temp_dir().join(format!("primus-cleanup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let artifacts = tmp.join("artifacts");
+        let checkpoints = tmp.join("checkpoints");
+        let mine = subagents_dir(&artifacts).join("s1");
+        let other = subagents_dir(&artifacts).join("s2");
+        fs::create_dir_all(&mine).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(mine.join("c.jsonl"), b"{}\n").unwrap();
+        let repo = checkpoints.join("abcd");
+        for s in ["s1", "s2"] {
+            fs::create_dir_all(repo.join("refs/primus").join(s)).unwrap();
+            fs::write(repo.join("refs/primus").join(s).join("head"), b"x\n").unwrap();
+            fs::create_dir_all(repo.join("primus-index")).unwrap();
+            fs::write(repo.join("primus-index").join(s), b"i").unwrap();
+        }
+        assert!(remove_session_data(&artifacts, &checkpoints, "s1").is_empty());
+        assert!(!mine.exists());
+        assert!(other.exists());
+        assert!(!repo.join("refs/primus/s1").exists());
+        assert!(!repo.join("primus-index/s1").exists());
+        assert!(repo.join("refs/primus/s2/head").exists());
+        assert!(repo.join("primus-index/s2").exists());
+        // 再删一次（都不存在）不报错；没有检查点目录也不报错
+        assert!(remove_session_data(&artifacts, &tmp.join("none"), "s1").is_empty());
+        // 检查点路径存在但不可按目录读取（非 NotFound）时应记录错误
+        let bad_checkpoints = tmp.join("not-a-dir");
+        fs::write(&bad_checkpoints, b"x").unwrap();
+        let errs = remove_session_data(&artifacts, &bad_checkpoints, "s1");
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("not-a-dir"));
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+}

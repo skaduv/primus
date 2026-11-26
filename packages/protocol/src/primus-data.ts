@@ -480,6 +480,23 @@ export const SUBAGENT_TOOLS = [
 ] as const;
 export type SubagentToolName = (typeof SUBAGENT_TOOLS)[number];
 
+/**
+ * 子 Agent 设置（`users/<SID>/app/subagent.json`，薄壳 `subagent_settings_get/set` 读写，经 PRIMUS_SUBAGENT_SETTINGS
+ * 传给 primus-subagent，每次调用时读取）
+ */
+export interface SubagentSettings {
+  /** `<渠道 ID>/<模型 ID>`；缺省时与主会话相同 */
+  model?: string;
+  /** 指定了子 Agent 模型时的思考强度（默认 low） */
+  thinking: string;
+  /** 每个会话同时运行的上限 1–SUBAGENT_MAX_CONCURRENCY */
+  maxConcurrency: number;
+  /** 单个子 Agent 的时长上限（分钟）1–120，默认 30 */
+  timeoutMinutes: number;
+  /** 单个子 Agent 的工具回合上限 5–200，默认 50 */
+  maxTurns: number;
+}
+
 /** 每个会话同时运行的子 Agent 上限（可在设置里调低，不能调高） */
 export const SUBAGENT_MAX_CONCURRENCY = 3;
 
@@ -546,6 +563,21 @@ export interface SubagentDetails {
   error?: string;
 }
 
+/**
+ * 子 Agent 转到主界面的确认框标题前缀：`子 Agent · <名称>：<原标题>`。确认卡片据此显示来源标签（名称最长 NAME 字）
+ */
+export const SUBAGENT_TITLE_PREFIX = "子 Agent · ";
+
+/** 拆出确认框标题里的子 Agent 来源；不是子 Agent 转来的返回 source undefined */
+export function splitSubagentTitle(title: string): { source?: string; title: string } {
+  if (!title.startsWith(SUBAGENT_TITLE_PREFIX)) return { title };
+  const rest = title.slice(SUBAGENT_TITLE_PREFIX.length);
+  const i = rest.indexOf("：");
+  // 名称不含“：”且不超过 24 字（primus-subagent 的 NAME_MAX_CHARS）
+  if (i <= 0 || [...rest.slice(0, i)].length > 24) return { title };
+  return { source: rest.slice(0, i), title: rest.slice(i + 1) };
+}
+
 /** details.steps 保留的最近工具调用数 */
 export const SUBAGENT_MAX_STEPS = 20;
 
@@ -553,3 +585,77 @@ export const SUBAGENT_MAX_STEPS = 20;
 export interface SubagentsData {
   active: { id: string; name: string; status: "queued" | "running"; currentTool?: string }[];
 }
+
+// ---------- primus-checkpoint：检查点与变更清单（技术方案第 15.3、15.4 节、ADR 0026） ----------
+
+/** 本会话 Agent 改过的文件（每轮结束、撤销后推送） */
+export const CHANGES_WIDGET = "primus:changes";
+/** 单个文件的 Diff（前端发 `/primus-change-diff <路径>` 后推送） */
+export const CHANGE_DIFF_WIDGET = "primus:change-diff";
+/** 把整个工作区恢复到某个检查点：`/primus-restore <检查点 ID | base>`（base = 本会话第一次修改之前） */
+export const RESTORE_COMMAND = "primus-restore";
+/** 把一个文件恢复到本会话第一次修改之前：`/primus-revert-file <路径>` */
+export const REVERT_FILE_COMMAND = "primus-revert-file";
+/** 读取一个改动文件的 Diff：`/primus-change-diff <路径>` */
+export const CHANGE_DIFF_COMMAND = "primus-change-diff";
+/** `/primus-restore` 的参数：本会话第一次修改之前的检查点 */
+export const RESTORE_BASE = "base";
+
+/**
+ * 检查点不可用的原因：no-git 找不到 git 程序；workspace 工作区是磁盘根目录或用户主目录（范围太大，不建快照）；
+ * too-large 建快照超时（工作区太大）；error 其他错误（详见 message）
+ */
+export type CheckpointUnavailableReason = "no-git" | "workspace" | "too-large" | "error";
+
+export type ChangeStatus = "added" | "modified" | "deleted";
+
+/** 一个改动文件：与本会话第一次修改之前相比 */
+export interface ChangedFile {
+  /** 相对工作区的路径，分隔符为 `/` */
+  path: string;
+  status: ChangeStatus;
+  /** 增删行数；二进制文件缺省 */
+  additions?: number;
+  deletions?: number;
+  binary?: boolean;
+}
+
+/** 一个检查点：某一轮第一次修改文件之前的快照 */
+export interface CheckpointInfo {
+  /** 影子仓库里的提交 ID */
+  id: string;
+  /** 快照时会话的当前条目（这一轮之前的最后一条） */
+  entryId?: string;
+  /** Unix 毫秒 */
+  at: number;
+}
+
+/** `primus:changes` 的 data */
+export interface ChangesData {
+  available: boolean;
+  reason?: CheckpointUnavailableReason;
+  /** 不可用时给用户看的说明 */
+  message?: string;
+  /** 本会话 Agent 改过、且与第一次修改之前仍有差异的文件，按路径排序 */
+  files: ChangedFile[];
+  /** 文件超过 CHANGES_MAX_FILES 时截断 */
+  truncated?: boolean;
+  /** 本会话的检查点，从早到晚（最多 CHECKPOINTS_MAX 个） */
+  checkpoints: CheckpointInfo[];
+  /** 撤销、恢复等命令的结果（只在命令执行后的这次推送里带；at 为 Unix 毫秒，用来区分两次相同的提示） */
+  notice?: { type: "info" | "warning" | "error"; message: string; at: number };
+}
+
+/** `primus:change-diff` 的 data */
+export interface ChangeDiffData {
+  path: string;
+  /** 统一格式 Diff（不含 diff --git 头）；二进制文件为空串 */
+  diff: string;
+  binary?: boolean;
+  /** 超过 CHANGE_DIFF_MAX_BYTES 时截断 */
+  truncated?: boolean;
+}
+
+export const CHANGES_MAX_FILES = 500;
+export const CHECKPOINTS_MAX = 200;
+export const CHANGE_DIFF_MAX_BYTES = 256 * 1024;

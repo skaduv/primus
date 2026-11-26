@@ -2,6 +2,7 @@
 
 import {
   type AskAnswerArgs,
+  type CHANGE_DIFF_COMMAND,
   CONTEXT_STATS_COMMAND,
   CONTINUE_COMMAND,
   type CoreBatch,
@@ -10,6 +11,8 @@ import {
   PLAN_COMMAND,
   type PlanApproveArgs,
   type PromptDisposition,
+  type RESTORE_COMMAND,
+  type REVERT_FILE_COMMAND,
   type ThinkingLevel,
 } from "@primus/protocol";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -141,7 +144,18 @@ export interface ChatSession {
   revisePlan: (id: string, feedback: string) => Promise<boolean>;
   /** 回答 ask_user 的提问卡片（primus:ask） */
   answerAsk: (args: AskAnswerArgs) => Promise<boolean>;
+  /**
+   * 检查点命令（primus-checkpoint，ADR 0026）：`/primus-revert-file`、`/primus-restore`、`/primus-change-diff`。
+   * 结果由扩展随 primus:changes / primus:change-diff 推回；会话未打开时返回 false
+   */
+  checkpointCommand: (command: CheckpointCommand, arg: string) => Promise<boolean>;
 }
+
+/** 前端会发的检查点命令 */
+export type CheckpointCommand =
+  | typeof REVERT_FILE_COMMAND
+  | typeof RESTORE_COMMAND
+  | typeof CHANGE_DIFF_COMMAND;
 
 export interface ChatSessionOptions {
   /** 打开的历史会话文件：挂载后立即打开并加载历史；新会话不传 */
@@ -877,6 +891,21 @@ export function useChatSession(options: ChatSessionOptions = {}): ChatSession {
     [runPlanCommand, store],
   );
 
+  const checkpointCommand = useCallback(
+    async (command: CheckpointCommand, arg: string): Promise<boolean> => {
+      const c = conn.current;
+      if (!c) return false;
+      try {
+        const res = await c.client.request("prompt", { message: `/${command} ${arg}` });
+        return res.success;
+      } catch (e) {
+        fail(e);
+        return false;
+      }
+    },
+    [fail],
+  );
+
   const planPhase = state.plan?.phase;
   const planOn =
     pendingPlan ??
@@ -910,5 +939,6 @@ export function useChatSession(options: ChatSessionOptions = {}): ChatSession {
     approvePlan,
     revisePlan,
     answerAsk,
+    checkpointCommand,
   };
 }

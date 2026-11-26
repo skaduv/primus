@@ -15,14 +15,15 @@ export const TEXT = {
     `几项互不依赖的调研可以在同一轮里同时调用多次 subagent（同时最多运行 ${SUBAGENT_MAX_CONCURRENCY} 个，多出的排队）。`,
     "task 写成可以独立完成的完整说明：目标、范围（目录、文件、关键词）、已知线索、需要返回什么（例如“列出文件路径与行号，并各用一句话说明”）。子 Agent 看不到当前对话，不要写“上面说的那个”。",
     "name 用几个字概括任务（例如“查调用点”），会显示在界面上。",
-    "默认工具是只读的 read、grep、find、ls（联网开启时另有 web_search、web_fetch），通常不用传 tools。",
+    "默认工具是只读的 read、grep、find、ls（联网开启时另有 web_search、web_fetch），调研任务不用传 tools。",
+    "要让子 Agent 修改文件或运行命令时，在 tools 里加上 edit、write 或当前可用的命令工具（bash 或 powershell）；它的每次修改同样按用户的权限模式确认，改动会出现在本会话的变更清单里、可以撤销。几个子 Agent 不要同时改同一批文件。计划模式下不能申请这些工具。",
     "子 Agent 的结论是调研结果，不是事实保证：关键结论在动手修改前自己核对一下相关代码。",
   ],
   params: {
     task: "交给子 Agent 的完整任务说明（目标、范围、线索、返回格式）",
     name: `几个字的任务名称，显示在界面上（${NAME_MAX_CHARS} 字以内）`,
     tools:
-      "子 Agent 可用的工具，默认 read、grep、find、ls（联网开启时另有 web_search、web_fetch）；目前只支持只读与联网工具",
+      "子 Agent 可用的工具，默认 read、grep、find、ls（联网开启时另有 web_search、web_fetch）；要修改文件或运行命令时加上 edit、write、bash / powershell（只读工具总会给全）",
     model:
       "子 Agent 使用的模型 `<渠道 ID>/<模型 ID>`，通常不传（使用设置里的子 Agent 模型，未设置时与当前会话相同）",
   },
@@ -30,7 +31,7 @@ export const TEXT = {
     task: "缺少任务说明（task）",
     taskTooLong: `任务说明超过 ${TASK_MAX_CHARS} 个字符`,
     tools: (bad: string, allowed: string) => `不支持的工具：${bad}。可用：${allowed}`,
-    writeTools: "子 Agent 目前只支持只读与联网工具（read、grep、find、ls、web_search、web_fetch）",
+    notActive: (tools: string) => `当前会话没有启用这些工具，子 Agent 不能使用：${tools}`,
     planWrite: "计划模式只读：子 Agent 不能使用修改文件或运行命令的工具",
     webOff: "联网已关闭，子 Agent 不能使用 web_search / web_fetch",
     model: (m: string, list: string) =>
@@ -41,6 +42,8 @@ export const TEXT = {
   },
   status: {
     cancelled: "[cancelled] 用户已停止子 Agent",
+    planStopped:
+      "[cancelled] 已进入计划模式（只读），会修改文件或运行命令的子 Agent 已停止。以下是它已有的结论：",
     failed: (e: string) => `[failed] 子 Agent 失败：${e}`,
     timeout: (min: number) => `[timeout] 子 Agent 超过 ${min} 分钟，已中止。以下是它已有的结论：`,
     limit: (n: number) => `[limit] 子 Agent 调用工具超过 ${n} 轮，已中止。以下是它已有的结论：`,
@@ -54,4 +57,5 @@ export const CHILD_PROMPT = `
 你是主 Agent 委派的子 Agent，在独立的上下文里完成一项任务，用户看不到你的中间过程。
 - 只做任务说明里要求的事，不要扩大范围；不要向用户提问，信息不足时按最合理的理解完成，并在结论里写明假设。
 - 高效使用工具：先用 grep / find 缩小范围，再读相关片段；不要通读无关文件。
+- 有修改文件或运行命令的工具时，只改任务要求的文件；改之前先读，改完在结论里列出改了哪些文件、各改了什么。用户拒绝某次操作时不要换个方式绕过，在结论里说明。
 - 中间不需要说明进度。完成后用最后一条回复给出完整结论：直接回答任务，列出关键文件路径与行号、依据，以及没有解决或不确定的地方。结论要能独立看懂，不要写“见上文”。`;

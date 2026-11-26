@@ -65,7 +65,10 @@ export function resultText(
     case "done":
       return withBody("");
     case "cancelled":
-      return TEXT.status.cancelled;
+      // 进入计划模式而停止（error 记了原因）：带上已有的结论
+      return details.error === TEXT.error.planWrite
+        ? withBody(TEXT.status.planStopped)
+        : TEXT.status.cancelled;
     case "timeout":
       return withBody(TEXT.status.timeout(limits.timeoutMinutes));
     case "limit":

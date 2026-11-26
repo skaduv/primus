@@ -22,6 +22,7 @@ import { useGlassStyle } from "@/components/layout/glass-panel";
 import { useMediaQuery } from "@/components/theme/appearance-controller";
 import { GlassButton } from "@/components/ui/glass-button";
 import { Tooltip } from "@/components/ui/tooltip";
+import { useChangesBridge } from "@/features/changes/changes-store";
 import { usePreviewRequest } from "@/features/files/preview-request";
 import { useAttentionAlerts } from "@/features/notifications/use-attention-alerts";
 import { type ChatTab, useSessionsStore } from "@/features/sessions/sessions-store";
@@ -286,6 +287,7 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
     approvePlan,
     revisePlan,
     answerAsk,
+    checkpointCommand,
   } = useChatSession({
     sessionPath: tab?.sessionPath,
     workspace: tab?.workspace,
@@ -957,6 +959,16 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
 
   // Agent 用预览工具请求在右栏打开的文件 / 文件夹：只在本标签是当前标签时打开，后台标签切回时再打开
   usePreviewRequest(state.previewRequest, tabId);
+
+  // 右栏“变更”页：当前标签把本会话的变更清单登记过去（ADR 0026）
+  useChangesBridge(
+    tabId ?? "default",
+    tabId,
+    state.changes,
+    state.changeDiff,
+    state.running,
+    connected ? checkpointCommand : undefined,
+  );
 
   const togglePlan = () => void setPlanMode(!planOn);
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {

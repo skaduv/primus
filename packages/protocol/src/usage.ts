@@ -141,7 +141,10 @@ export interface UsageCall {
   cacheRate: number | null;
   cost: UsageCost | null;
   status: "success" | "failed" | "cancelled";
+  /** 调用所属的会话；子 Agent 的调用指向它的主会话，主会话已删除时缺省 */
   session?: UsageSessionRef;
+  /** 子 Agent 的调用（ADR 0025） */
+  subagent?: boolean;
 }
 
 export interface UsageCallsPage {

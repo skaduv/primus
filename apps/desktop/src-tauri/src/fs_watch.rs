@@ -1,4 +1,4 @@
-//! 会话目录监听（第 10.2 节、ADR 0006）：notify 监听 `core/sessions/`，按路径合并事件后交给会话索引增量更新，
+//! 会话目录监听（第 10.2 节、ADR 0006）：notify 监听 `core/sessions/`（以及子 Agent 的 `artifacts/subagents/`，ADR 0025），按路径合并事件后交给会话索引增量更新，
 //! 索引有变化时经 `session_watch` 注册的 Channel 通知前端（只推“变了”的信号与序号，不推内容）。
 //!
 //! - 启动后先开始监听、再全量扫描一次，扫描期间写入的文件不会漏掉。
@@ -87,9 +87,23 @@ pub(crate) fn start(index: Arc<SessionIndex>, notifier: Arc<IndexNotifier>) -> J
             if let Err(e) = std::fs::create_dir_all(index.sessions_dir()) {
                 eprintln!("无法创建会话目录：{e}");
             }
+            // 子 Agent 的子会话目录（ADR 0025）也监听：用量统计要包含子 Agent 的调用
+            if let Some(dir) = index.subagents_dir()
+                && let Err(e) = std::fs::create_dir_all(dir)
+            {
+                eprintln!("无法创建子 Agent 子会话目录：{e}");
+            }
+            let mut subagents_unwatched = false;
             let rescan_tx = tx.clone();
             let watcher = notify::recommended_watcher(tx).and_then(|mut w| {
                 w.watch(index.sessions_dir(), RecursiveMode::Recursive)?;
+                if let Some(dir) = index.subagents_dir()
+                    && let Err(e) = w.watch(dir, RecursiveMode::Recursive)
+                {
+                    // 子会话目录监听不了不影响会话列表；保留失败状态，由事件循环退避重试监听并补做扫描
+                    subagents_unwatched = true;
+                    eprintln!("子 Agent 子会话目录监听启动失败：{e}");
+                }
                 Ok(w)
             });
             match &watcher {
@@ -97,9 +111,30 @@ pub(crate) fn start(index: Arc<SessionIndex>, notifier: Arc<IndexNotifier>) -> J
                 Err(e) => eprintln!("会话目录监听启动失败，会话列表不会自动刷新：{e}"),
             }
             let scanned = scan(&index, &notifier);
-            if let Ok(watcher) = watcher {
-                // 首次扫描失败（如会话目录暂时读不了；索引因版本升级刚重建时列表会是空的）：由事件循环重试
-                run(&rx, &index, &notifier, DEBOUNCE, RESCAN_RETRY, !scanned);
+            if let Ok(mut watcher) = watcher {
+                // 首次扫描失败（如会话目录暂时读不了；索引因版本升级刚重建时列表会是空的）或子会话目录监听失败：由事件循环重试
+                run_with_subagents_retry(
+                    &rx,
+                    &index,
+                    &notifier,
+                    DEBOUNCE,
+                    RESCAN_RETRY,
+                    !scanned,
+                    subagents_unwatched,
+                    || match index.subagents_dir() {
+                        Some(dir) => {
+                            let _ = std::fs::create_dir_all(dir);
+                            match watcher.watch(dir, RecursiveMode::Recursive) {
+                                Ok(()) => true,
+                                Err(e) => {
+                                    eprintln!("重试子 Agent 子会话目录监听失败：{e}");
+                                    false
+                                }
+                            }
+                        }
+                        None => true,
+                    },
+                );
                 drop(watcher);
             }
         })
@@ -126,6 +161,7 @@ fn scan(index: &SessionIndex, notifier: &IndexNotifier) -> bool {
 
 /// 事件循环：合并事件、更新索引、通知。发送端全部断开时处理完剩余事件后返回。
 /// `rescan` 为 true 时先安排一次全量扫描（`retry` 后执行）；全量扫描失败时按 `retry` 起步、加倍退避重新安排。
+#[cfg(test)]
 fn run(
     rx: &Receiver<notify::Result<Event>>,
     index: &SessionIndex,
@@ -134,11 +170,25 @@ fn run(
     retry: Duration,
     rescan: bool,
 ) {
+    run_with_subagents_retry(rx, index, notifier, debounce, retry, rescan, false, || true);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_subagents_retry(
+    rx: &Receiver<notify::Result<Event>>,
+    index: &SessionIndex,
+    notifier: &IndexNotifier,
+    debounce: Duration,
+    retry: Duration,
+    rescan: bool,
+    mut subagents_unwatched: bool,
+    mut retry_watch_subagents: impl FnMut() -> bool,
+) {
     let mut pending: HashSet<PathBuf> = HashSet::new();
     let mut rescan = rescan;
     let mut retry_delay = retry;
     let mut deadline: Option<Instant> = None;
-    if rescan {
+    if rescan || subagents_unwatched {
         deadline = next_retry(true, &mut retry_delay, retry);
     }
     loop {
@@ -168,8 +218,15 @@ fn run(
                 rescan = true;
             }
             None => {
+                if subagents_unwatched {
+                    if retry_watch_subagents() {
+                        subagents_unwatched = false;
+                    }
+                    // 监听未恢复期间定期补扫子目录；刚恢复时也补扫一次追平期间写入
+                    rescan = true;
+                }
                 let failed = flush(index, notifier, &mut pending, &mut rescan);
-                deadline = next_retry(failed, &mut retry_delay, retry);
+                deadline = next_retry(failed || subagents_unwatched, &mut retry_delay, retry);
                 continue;
             }
         }
@@ -178,8 +235,14 @@ fn run(
         }
         // 事件源源不断时 recv_timeout 不会超时：到点就处理，不被持续写入推迟
         if deadline.is_some_and(|at| Instant::now() >= at) {
+            if subagents_unwatched {
+                if retry_watch_subagents() {
+                    subagents_unwatched = false;
+                }
+                rescan = true;
+            }
             let failed = flush(index, notifier, &mut pending, &mut rescan);
-            deadline = next_retry(failed, &mut retry_delay, retry);
+            deadline = next_retry(failed || subagents_unwatched, &mut retry_delay, retry);
         }
     }
 }
@@ -707,5 +770,64 @@ mod tests {
         assert_eq!(index.list(None, None).unwrap().items[0].id, "n");
         wait(2);
         assert!(seen.lock().unwrap().len() >= 2);
+    }
+
+    #[test]
+    fn subagents_watch_failure_retries_and_rescans_until_recovered() {
+        let dir = TempDir::new();
+        let sessions = dir.0.join("sessions");
+        let subagents = dir.0.join("subagents");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(subagents.join("p1")).unwrap();
+        let index = Arc::new(
+            SessionIndex::open_in_memory(&sessions)
+                .unwrap()
+                .with_subagents_dir(&subagents),
+        );
+        let (notifier, _seen) = recorder();
+        let (tx, rx) = mpsc::channel();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_worker = attempts.clone();
+        let index_worker = index.clone();
+        let notifier_worker = notifier.clone();
+
+        let worker = std::thread::spawn(move || {
+            run_with_subagents_retry(
+                &rx,
+                &index_worker,
+                &notifier_worker,
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                false,
+                true,
+                move || {
+                    // 前两次重试失败，第三次恢复监听
+                    attempts_worker.fetch_add(1, Ordering::SeqCst) >= 2
+                },
+            );
+        });
+
+        let sub = subagents.join("p1").join("c1.jsonl");
+        std::fs::write(
+            &sub,
+            "{\"type\":\"session\",\"version\":3,\"id\":\"c1\",\"timestamp\":\"2026-11-03T00:00:00.000Z\",\"cwd\":\"C:\\\\w\"}\n",
+        )
+        .unwrap();
+
+        assert!(
+            wait_until(|| {
+                attempts.load(Ordering::SeqCst) >= 3
+                    && index.session_id(&sub.to_string_lossy()).unwrap().as_deref() == Some("c1")
+            }),
+            "子目录监听失败后应重试监听并在恢复前补扫子会话"
+        );
+
+        // 恢复后不再持续轮询重试
+        let after = attempts.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(attempts.load(Ordering::SeqCst), after);
+
+        drop(tx);
+        worker.join().unwrap();
     }
 }

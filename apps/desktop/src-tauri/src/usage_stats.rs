@@ -84,7 +84,12 @@ pub(crate) struct UsageCall {
     cache_rate: Option<f64>,
     cost: Option<UsageCost>,
     status: String,
-    session: UsageSessionRef,
+    /// 调用所属的会话；子 Agent 的调用指向它的主会话，主会话已不在索引中时缺省
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session: Option<UsageSessionRef>,
+    /// 子 Agent 的调用（ADR 0025）
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    subagent: bool,
 }
 
 #[derive(Debug, Default, serde::Serialize)]
@@ -680,8 +685,18 @@ fn query_calls_at(
                 "SELECT u.path, u.entry_id, u.timestamp, u.model,
                         u.input_tokens, u.output_tokens, u.total_tokens, u.cache_read_tokens,
                         u.duration_ms, u.cost_amount, u.cost_currency, u.cost_estimated, u.status,
-                        s.id, s.workspace
+                        CASE WHEN s.kind = 'main' THEN s.path ELSE p.path END,
+                        CASE WHEN s.kind = 'main' THEN s.id ELSE p.id END,
+                        CASE WHEN s.kind = 'main' THEN s.workspace ELSE p.workspace END,
+                        s.kind = 'subagent'
                  FROM usage_events u JOIN sessions s ON s.path = u.path
+                 LEFT JOIN sessions p
+                   ON p.path = (
+                     SELECT p2.path FROM sessions p2
+                     WHERE s.kind = 'subagent' AND p2.kind = 'main' AND p2.id = s.parent_session_id
+                     ORDER BY p2.updated_at DESC, p2.path DESC
+                     LIMIT 1
+                   )
                  WHERE u.timestamp >= ?1 AND u.timestamp < ?2 AND u.turns > 0
                  ORDER BY u.timestamp DESC, u.path DESC, u.entry_id DESC LIMIT ?3 OFFSET ?4",
             )?;
@@ -715,11 +730,19 @@ fn query_calls_at(
                             cache_rate: cache_rate(input, row.get(7)?),
                             cost,
                             status: row.get(12)?,
-                            session: UsageSessionRef {
-                                path,
-                                id: row.get(13)?,
-                                workspace: row.get(14)?,
+                            session: match (
+                                row.get::<_, Option<String>>(13)?,
+                                row.get::<_, Option<String>>(14)?,
+                                row.get::<_, Option<String>>(15)?,
+                            ) {
+                                (Some(path), Some(id), Some(workspace)) => Some(UsageSessionRef {
+                                    path,
+                                    id,
+                                    workspace,
+                                }),
+                                _ => None,
                             },
+                            subagent: row.get(16)?,
                         })
                     },
                 )?
@@ -927,6 +950,97 @@ mod tests {
     }
 
     #[test]
+    fn subagent_calls_count_and_point_to_the_main_session() {
+        let dir = TempDir::new();
+        let sessions = dir.0.join("sessions");
+        let subagents = dir.0.join("subagents");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(subagents.join("s1")).unwrap();
+        std::fs::create_dir_all(subagents.join("gone")).unwrap();
+        let write = |path: std::path::PathBuf, id: &str, msg: Value| {
+            let header = json!({
+                "type": "session", "version": 3, "id": id, "cwd": "E:\\work",
+                "timestamp": "2024-04-03T01:00:00.000Z"
+            });
+            std::fs::write(path, format!("{header}\n{msg}\n")).unwrap();
+        };
+        let at = time("2026-11-24T03:00:00.000Z");
+        let usage = json!({ "input": 10, "output": 5, "totalTokens": 15 });
+        write(
+            sessions.join("s1.jsonl"),
+            "s1",
+            message("m1", "gw/m", at, "stop", usage.clone()),
+        );
+        write(
+            subagents.join("s1").join("t1.jsonl"),
+            "c1",
+            message("m2", "gw/m", at + 1, "stop", usage.clone()),
+        );
+        // 主会话已不在索引里的子会话：调用照常计入，但没有可打开的会话
+        write(
+            subagents.join("gone").join("t2.jsonl"),
+            "c2",
+            message("m3", "gw/m", at + 2, "stop", usage),
+        );
+        let index = SessionIndex::open_in_memory(&sessions)
+            .unwrap()
+            .with_subagents_dir(&subagents);
+        assert!(index.sync_all().unwrap());
+        let page = calls(&index, UsageRange::All, None, 0);
+        assert_eq!(page.total, 3);
+        let by_model: Vec<(bool, Option<&str>)> = page
+            .calls
+            .iter()
+            .map(|c| (c.subagent, c.session.as_ref().map(|s| s.id.as_str())))
+            .collect();
+        assert_eq!(
+            by_model,
+            vec![(true, None), (true, Some("s1")), (false, Some("s1"))]
+        );
+    }
+
+    #[test]
+    fn duplicate_main_session_id_does_not_duplicate_subagent_calls() {
+        let dir = TempDir::new();
+        let sessions = dir.0.join("sessions");
+        let subagents = dir.0.join("subagents");
+        let at = time("2026-11-24T03:00:00.000Z");
+        let usage = json!({ "input": 100, "output": 50, "totalTokens": 150 });
+        let write = |path: std::path::PathBuf, id: &str, msg: Option<Value>| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let header = json!({
+                "type": "session",
+                "version": 3,
+                "id": id,
+                "timestamp": "2026-11-24T02:00:00.000Z",
+                "cwd": "E:\\work",
+            });
+            let mut text = format!("{header}\n");
+            if let Some(m) = msg {
+                text.push_str(&format!("{m}\n"));
+            }
+            std::fs::write(path, text).unwrap();
+        };
+        // 两个主会话文件共用同一会话 ID "p1"（原文件 + 副本）
+        write(sessions.join("orig.jsonl"), "p1", None);
+        write(sessions.join("copy.jsonl"), "p1", None);
+        write(
+            subagents.join("p1").join("t1.jsonl"),
+            "c1",
+            Some(message("m1", "gw/m", at, "stop", usage)),
+        );
+        let index = SessionIndex::open_in_memory(&sessions)
+            .unwrap()
+            .with_subagents_dir(&subagents);
+        assert!(index.sync_all().unwrap());
+        let page = calls(&index, UsageRange::All, None, 0);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.calls.len(), 1);
+        assert!(page.calls[0].subagent);
+        assert_eq!(page.calls[0].session.as_ref().unwrap().id, "p1");
+    }
+
+    #[test]
     fn heatmap_and_calls_share_rolling_local_date_ranges_and_all_history() {
         let dir = TempDir::new();
         let index = index(
@@ -1095,7 +1209,10 @@ mod tests {
         assert_eq!(list.calls[0].total, Some(600));
         assert_eq!(list.calls[0].tokens_per_second, Some(50.0));
         assert_eq!(list.calls[0].cache_rate, Some(0.6));
-        assert_eq!(list.calls[0].session.workspace, "E:\\work");
+        assert_eq!(
+            list.calls[0].session.as_ref().unwrap().workspace,
+            "E:\\work"
+        );
         assert_eq!(list.calls[1].cache_rate, Some(0.0));
         assert_eq!(list.calls[1].tokens_per_second, None);
         assert_eq!(list.calls[1].status, "cancelled");

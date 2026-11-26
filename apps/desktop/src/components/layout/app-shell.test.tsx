@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useRouter } from "next/navigation";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setInspectorTab } from "@/features/changes/changes-store";
 import { showPreview, usePreviewStore } from "@/features/files/preview-store";
 import {
   setPlatformForTesting,
@@ -85,9 +86,14 @@ describe("主界面外壳", () => {
     expect(useAppStore.getState().inspectorPanelOpen).toBe(false);
   });
 
-  it("右栏只有文件预览：打开文件后显示文件名与内容，可关闭", async () => {
+  it("右栏分变更、预览两页：打开文件时切到预览，显示文件名与内容，可关闭", async () => {
     render(<AppShell />);
-    expect(screen.queryByRole("tab")).toBeNull();
+    expect(screen.getAllByRole("tab").map((x) => x.textContent)).toEqual([
+      strings.changes.tab,
+      strings.changes.previewTab,
+    ]);
+    act(() => setInspectorTab("changes"));
+    expect(screen.getByText(strings.changes.noSession)).toBeTruthy();
     act(() => showPreview("/w/src/main.ts"));
     expect(await screen.findByRole("heading", { name: "main.ts" })).toBeTruthy();
     expect(await screen.findByText(/answer = 42/)).toBeTruthy();

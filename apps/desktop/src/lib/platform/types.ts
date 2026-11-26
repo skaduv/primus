@@ -3,6 +3,7 @@ import type {
   MarketKind,
   MarketPluginConnector,
   RpcCommand,
+  SubagentSettings,
   UsageCallsPage,
   UsageCallsQuery,
   UsageHeatmapData,
@@ -334,6 +335,11 @@ export interface Platform {
    * 路径不在该目录内、不是 `.jsonl` 或文件已删除时报错（错误文案可直接显示）
    */
   subagentTranscript(path: string): Promise<SubagentTranscript>;
+
+  /** 子 Agent 设置（ADR 0025）；没有设置或内容无效时为默认值 */
+  subagentSettingsGet(): Promise<SubagentSettings>;
+  /** 保存子 Agent 设置（薄壳夹取到有效范围），返回实际保存的值；下一次调用子 Agent 时生效 */
+  subagentSettingsSet(settings: SubagentSettings): Promise<SubagentSettings>;
 
   /** 联网设置（ADR 0020）：是否允许 AI 联网搜索与读取网页；没有设置时为默认（开启） */
   webSettingsGet(): Promise<WebSettings>;
@@ -767,6 +773,8 @@ export const COMMANDS = {
   dialogPickFiles: "dialog_pick_files",
   imageSave: "image_save",
   subagentTranscript: "subagent_transcript",
+  subagentSettingsGet: "subagent_settings_get",
+  subagentSettingsSet: "subagent_settings_set",
   webSettingsGet: "web_settings_get",
   webSettingsSet: "web_settings_set",
   notificationSettingsGet: "notification_settings_get",

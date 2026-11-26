@@ -4,7 +4,9 @@
 //   立即回 cancelled。父会话没有界面时一律回 cancelled（子进程里的 guard 按拒绝处理），不能不回，否则子进程会一直等。
 // - 单向通知（notify、setStatus、setWidget、setTitle、set_editor_text 等）直接丢弃：子 Agent 不往主界面推数据。
 
-export const SUBAGENT_TITLE_PREFIX = "子 Agent · ";
+import { SUBAGENT_TITLE_PREFIX } from "@primus/protocol";
+
+export { SUBAGENT_TITLE_PREFIX };
 
 export interface ParentUi {
   hasUI: boolean;
