@@ -413,4 +413,38 @@ describe("设置·模型渠道", () => {
     });
     expect(merged[1]).toEqual({ ...prev[1], listed: true });
   });
+
+  it("获取时，命中旧通用 GLM-5 规则的 GLM-5.4 按新结果更新（保留名称与勾选），手动改过的不动", () => {
+    const glm54 = {
+      id: "glm-5.4",
+      name: "glm-5.4",
+      reasoning: true,
+      input: ["text" as const, "image" as const],
+      contextWindow: 1_000_000,
+      maxTokens: 128_000,
+    };
+    const legacy = {
+      id: "glm-5.4",
+      name: "我的 GLM",
+      reasoning: true,
+      image: false,
+      contextWindow: "200000",
+      maxTokens: "131072",
+      selected: true,
+      listed: true,
+    };
+    expect(mergeFetched([legacy], [glm54])[0]).toEqual({
+      id: "glm-5.4",
+      name: "我的 GLM",
+      reasoning: true,
+      image: true,
+      contextWindow: "1000000",
+      maxTokens: "128000",
+      selected: true,
+      listed: true,
+    });
+
+    const edited = { ...legacy, contextWindow: "100000" };
+    expect(mergeFetched([edited], [glm54])[0]).toEqual(edited);
+  });
 });

@@ -49,7 +49,7 @@ describe("设置页", () => {
     expect(screen.queryByText("D:\\Primus\\data")).toBeNull();
     expect(screen.queryByText("打开目录")).toBeNull();
   });
-  it("高级功能开关控制 SSH 表单，无示例或运行环境卡片，且校验、保存、删除与登录逻辑正确", async () => {
+  it("高级开关控制 SSH 表单，无示例或运行环境卡片，且校验、保存、删除与登录逻辑正确", async () => {
     render(<SettingsView />);
     fireEvent.click(screen.getByRole("button", { name: t.groups.advanced }));
     const ssh = t.ssh;

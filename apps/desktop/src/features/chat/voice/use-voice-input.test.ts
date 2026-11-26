@@ -220,4 +220,30 @@ describe("语音转文字", () => {
     expect(onFinal.mock.calls).toEqual([["说完了。"]]);
     expect(speechStop).toHaveBeenCalledTimes(1);
   });
+
+  it("getLevel 实时返回平台推送的音量，停止后 stopping 先置真、收尾后复位", async () => {
+    const base = createMockPlatform();
+    let onEvent: ((e: SpeechEvent) => void) | undefined;
+    const speechStop = vi.fn(async (_session: number) => {});
+    setPlatformForTesting({
+      ...base,
+      speechStart: async (cb) => {
+        onEvent = cb;
+        return 9;
+      },
+      speechStop,
+    });
+    const { result } = renderHook(() => useVoiceInput({ onFinal: () => {} }));
+    act(() => result.current.start());
+    await waitFor(() => expect(onEvent).toBeDefined());
+    expect(result.current.stopping).toBe(false);
+    act(() => onEvent?.({ type: "level", level: 0.72 }));
+    expect(result.current.getLevel()).toBeCloseTo(0.72);
+    act(() => result.current.stop());
+    expect(result.current.stopping).toBe(true);
+    act(() => onEvent?.({ type: "end" }));
+    await waitFor(() => expect(result.current.recording).toBe(false));
+    expect(result.current.stopping).toBe(false);
+    expect(result.current.getLevel()).toBe(0);
+  });
 });

@@ -66,8 +66,20 @@ import { ModelPicker, withCoreCaps } from "./model-picker";
 import { PlanApproval } from "./plan-card";
 import { DEFAULT_THINKING_LEVEL, useChatSession } from "./use-chat-session";
 import { UserBubble } from "./user-bubble";
+import { chunkRevealDelayMs, MURMUR_CONFIG } from "./voice/murmur-dots";
 import { useVoiceInput } from "./voice/use-voice-input";
 import { VoiceButton } from "./voice/voice-button";
+import {
+  prefersReducedMotion,
+  supportsMurmurCanvas,
+  VoiceMurmurOverlay,
+} from "./voice/voice-murmur-overlay";
+import {
+  commonPrefixLength,
+  diffVoiceChunks,
+  splitChunksByFinal,
+  type VoiceChunk,
+} from "./voice/voice-text-diff";
 
 // 中央对话区：实色"纸面"上的时间线 + 悬浮在其上的玻璃输入框（滚动内容从玻璃下方折射穿过）。
 // 回复按 Markdown 渲染，流式输出平滑揭示；代码高亮、虚拟列表在后续任务补上。
@@ -377,31 +389,40 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
     locked: submitting,
   });
 
-  // 语音输入：开始时记下光标前后的文字，定稿的文本插到光标处，识别中的临时文本以灰色显示在光标处
-  const voiceCtx = useRef<{ before: string; after: string } | null>(null);
-  const [voiceFinal, setVoiceFinal] = useState<{ text: string; key: number } | null>(null);
+  // 语音输入：开始时记下光标前后的文字，定稿的文本插到光标处，新识别片段由底部点阵飞点拼字后渐显
+  const voiceCtx = useRef<{ baseBefore: string; dictated: string; after: string } | null>(null);
+  const [murmur, setMurmur] = useState<{
+    heard: string;
+    chunks: VoiceChunk[];
+    pending: VoiceChunk[];
+    nextId: number;
+  }>({ heard: "", chunks: [], pending: [], nextId: 1 });
+  const [voiceErrorTick, setVoiceErrorTick] = useState(0);
   const voice = useVoiceInput({
     onStart: () => {
       const el = inputRef.current;
       const start = el?.selectionStart ?? draft.length;
       const end = el?.selectionEnd ?? draft.length;
-      voiceCtx.current = { before: draft.slice(0, start), after: draft.slice(end) };
-      setVoiceFinal(null);
+      voiceCtx.current = {
+        baseBefore: draft.slice(0, start),
+        dictated: "",
+        after: draft.slice(end),
+      };
+      setMurmur({ heard: "", chunks: [], pending: [], nextId: 1 });
     },
     onFinal: (text) => {
       const ctx = voiceCtx.current;
       if (!ctx) return;
-      ctx.before += text;
-      setDraft(ctx.before + ctx.after);
-      setVoiceFinal((v) => ({ text, key: (v?.key ?? 0) + 1 }));
+      ctx.dictated += text;
+      setDraft(ctx.baseBefore + ctx.dictated + ctx.after);
     },
     onEnd: () => {
       const ctx = voiceCtx.current;
       voiceCtx.current = null;
-      setVoiceFinal(null);
+      setMurmur({ heard: "", chunks: [], pending: [], nextId: 1 });
       if (!ctx) return;
       // 光标放到插入的文字之后
-      const caret = ctx.before.length;
+      const caret = ctx.baseBefore.length + ctx.dictated.length;
       requestAnimationFrame(() => {
         const el = inputRef.current;
         if (!el) return;
@@ -410,10 +431,46 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
       });
     },
   });
+  useEffect(() => {
+    if (voice.error) setVoiceErrorTick((n) => n + 1);
+  }, [voice.error]);
   const voiceText = voiceCtx.current;
-  // 录音中输入框显示：光标前文字 + 临时文本 + 光标后文字（临时文本在上层镜像里染成灰色）
+  const voiceHeard = voiceText ? voiceText.dictated + voice.interim : "";
+  // 渲染期内同步增量分段：避免新识别出的字符先闪现一帧再隐藏等待飞点
+  if (voice.recording && voiceText && murmur.heard !== voiceHeard) {
+    const deltaLen = Math.max(1, voiceHeard.length - commonPrefixLength(murmur.heard, voiceHeard));
+    const res = diffVoiceChunks(murmur.chunks, murmur.heard, voiceHeard, {
+      now: typeof performance !== "undefined" ? performance.now() : Date.now(),
+      nextId: murmur.nextId,
+      revealDelayMs: chunkRevealDelayMs(deltaLen),
+      settleMs: MURMUR_CONFIG.settleMs,
+      animate: supportsMurmurCanvas() && !prefersReducedMotion(),
+    });
+    setMurmur({
+      heard: voiceHeard,
+      chunks: res.chunks,
+      pending: res.added.length > 0 ? [...murmur.pending, ...res.added] : murmur.pending,
+      nextId: res.nextId,
+    });
+  }
+  const onMurmurSpawned = useCallback((ids: number[]) => {
+    if (ids.length === 0) return;
+    const done = new Set(ids);
+    setMurmur((prev) => {
+      const next = prev.pending.filter((c) => !done.has(c.id));
+      return next.length === prev.pending.length ? prev : { ...prev, pending: next };
+    });
+  }, []);
+  const dictatedLen = voiceText?.dictated.length ?? 0;
+  const renderedVoiceParts = useMemo(
+    () => splitChunksByFinal(murmur.chunks, dictatedLen),
+    [murmur.chunks, dictatedLen],
+  );
+  // 录音中输入框显示：光标前文字 + 本次听写（定稿+临时） + 光标后文字（听写部分在上层镜像里按分段显现）
   const shownDraft =
-    voice.recording && voiceText ? voiceText.before + voice.interim + voiceText.after : draft;
+    voice.recording && voiceText
+      ? voiceText.baseBefore + voiceText.dictated + voice.interim + voiceText.after
+      : draft;
 
   // 输入框随内容伸缩：最少 2 行、最多 6 行；超出后可展开编辑（更高），仍超出则在框内滚动（不显示滚动条）
   const [expanded, setExpanded] = useState(false);
@@ -449,7 +506,7 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
     const mark = voiceCaretRef.current;
     const ctx = voiceCtx.current;
     if (!el || !mirror || !mark || !ctx) return;
-    const caret = ctx.before.length + voice.interim.length;
+    const caret = ctx.baseBefore.length + ctx.dictated.length + voice.interim.length;
     if (el.selectionStart !== caret || el.selectionEnd !== caret)
       el.setSelectionRange(caret, caret);
     const top = mark.offsetTop;
@@ -1169,10 +1226,27 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
             <div
               ref={composerBoxRef}
               data-drop={dragOver || undefined}
+              data-voice={voice.recording || undefined}
               {...htmlDrag}
               className="relative rounded-[24px] bg-surface shadow-[0_12px_40px_-12px_rgb(0_0_0/0.35)] ring-1 ring-border transition-[box-shadow] duration-200 focus-within:shadow-[0_14px_44px_-12px_rgb(0_0_0/0.4)] data-[drop]:ring-2 data-[drop]:ring-accent/45"
             >
-              <form onSubmit={submit} className="flex flex-col gap-2 px-3.5 pt-3.5 pb-3">
+              <VoiceMurmurOverlay
+                recording={voice.recording}
+                stopping={voice.stopping}
+                errorTick={voiceErrorTick}
+                getLevel={voice.getLevel}
+                containerRef={composerBoxRef}
+                mirrorRef={mirrorRef}
+                pendingSpawns={murmur.pending}
+                onSpawned={onMurmurSpawned}
+              />
+              <form
+                onSubmit={submit}
+                className={cn(
+                  "relative flex flex-col gap-2 px-3.5 pt-3.5 transition-[padding] duration-300",
+                  voice.recording ? "pb-6" : "pb-3",
+                )}
+              >
                 {pickError ? (
                   <p role="alert" className="text-xs text-danger">
                     {pickError}
@@ -1220,7 +1294,8 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
                     )}
                   />
                   {voice.recording && voiceText && (
-                    // 镜像层：与输入框同样排版，把识别中的临时文本染成灰色、刚定稿的一段从灰色过渡到正文色
+                    // 镜像层：与输入框同样排版；新听到的文字先隐身占位供飞点定位，飞点落位后再平滑显现，
+                    // 临时文本保持弱化灰、定稿后平滑过渡为正文色
                     <div
                       ref={mirrorRef}
                       aria-hidden
@@ -1230,20 +1305,28 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
                         (overflowing || expanded) && "pr-8",
                       )}
                     >
-                      {voiceFinal && voiceText.before.endsWith(voiceFinal.text) ? (
-                        <>
-                          {voiceText.before.slice(
-                            0,
-                            voiceText.before.length - voiceFinal.text.length,
+                      {voiceText.baseBefore}
+                      {renderedVoiceParts.map((part) => (
+                        <span
+                          key={part.key}
+                          data-murmur-chunk={part.animate ? part.chunkId : undefined}
+                          style={
+                            part.animate
+                              ? {
+                                  animationDelay: `${part.revealDelayMs}ms`,
+                                  animationDuration: `${part.settleMs}ms`,
+                                }
+                              : undefined
+                          }
+                          className={cn(
+                            part.isInterim ? "text-muted" : "text-fg",
+                            "transition-colors duration-300",
+                            part.animate && "voice-murmur-chunk",
                           )}
-                          <span key={voiceFinal.key} className="voice-final">
-                            {voiceFinal.text}
-                          </span>
-                        </>
-                      ) : (
-                        voiceText.before
-                      )}
-                      <span className="text-muted transition-colors">{voice.interim}</span>
+                        >
+                          {part.text}
+                        </span>
+                      ))}
                       <span ref={voiceCaretRef} />
                       {voiceText.after}
                     </div>
@@ -1257,7 +1340,7 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
                           setExpanded((v) => !v);
                           inputRef.current?.focus();
                         }}
-                        className="absolute top-0 right-0 grid size-7 place-items-center rounded-lg text-muted outline-none transition-colors hover:bg-hover hover:text-fg"
+                        className="absolute top-0 right-0 z-10 grid size-7 place-items-center rounded-lg text-muted outline-none transition-colors hover:bg-hover hover:text-fg"
                       >
                         {expanded ? (
                           <Icon name="minimize" size="sm" />
@@ -1269,144 +1352,168 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
                   )}
                 </div>
                 <div className="@container/bar flex min-w-0 items-center gap-2.5 text-xs text-muted">
-                  {/* “+”菜单：添加文件（只引用本地路径）、计划模式；与模型选择同款弹层 */}
-                  <AddMenu
-                    canPickFiles={canPickFiles}
-                    filesDisabled={submitting}
-                    onPickFiles={() => void pickFiles()}
-                    planOn={planOn}
-                    onPlanChange={(on) => void setPlanMode(on)}
-                    imageOn={imageOn}
-                    onImageChange={setImageOn}
-                    capabilities={capabilities.items}
-                    selected={pickedKeys}
-                    onToggleCapability={toggleCap}
-                    onOpenChange={capabilities.setOpen}
+                  {/* 录音中淡出非录音控件，把卡片底边留给 Murmur Dots 点阵声波 */}
+                  <div
+                    inert={voice.recording}
+                    className={cn(
+                      "flex min-w-0 flex-1 items-center gap-2.5 transition-opacity duration-200",
+                      voice.recording && "pointer-events-none opacity-0",
+                    )}
                   >
-                    <button
-                      type="button"
-                      aria-label={t.add.title}
-                      className={composerGhostClass({ icon: true })}
+                    {/* “+”菜单：添加文件（只引用本地路径）、计划模式；与模型选择同款弹层 */}
+                    <AddMenu
+                      canPickFiles={canPickFiles}
+                      filesDisabled={submitting}
+                      onPickFiles={() => void pickFiles()}
+                      planOn={planOn}
+                      onPlanChange={(on) => void setPlanMode(on)}
+                      imageOn={imageOn}
+                      onImageChange={setImageOn}
+                      capabilities={capabilities.items}
+                      selected={pickedKeys}
+                      onToggleCapability={toggleCap}
+                      onOpenChange={capabilities.setOpen}
                     >
-                      <Icon name="plus" size="sm" />
-                    </button>
-                  </AddMenu>
-                  <PermissionPicker mode={permissionMode} onChange={setPermissionMode}>
-                    {/* 完全访问：文字与图标用警示色；其他档位是普通的弱化幽灵按钮 */}
-                    <button
-                      type="button"
-                      aria-label={`${t.permissionMode}：${t.permissions[permissionMode].label}`}
-                      className={composerGhostClass({
-                        tone: permissionMode === "full" ? "warning" : "muted",
-                      })}
-                    >
-                      <Icon
-                        name={permissionMeta[permissionMode].icon}
-                        size="sm"
-                        className={permissionMeta[permissionMode].tone}
+                      <button
+                        type="button"
+                        aria-label={t.add.title}
+                        tabIndex={voice.recording ? -1 : undefined}
+                        className={composerGhostClass({ icon: true })}
+                      >
+                        <Icon name="plus" size="sm" />
+                      </button>
+                    </AddMenu>
+                    <PermissionPicker mode={permissionMode} onChange={setPermissionMode}>
+                      {/* 完全访问：文字与图标用警示色；其他档位是普通的弱化幽灵按钮 */}
+                      <button
+                        type="button"
+                        aria-label={`${t.permissionMode}：${t.permissions[permissionMode].label}`}
+                        tabIndex={voice.recording ? -1 : undefined}
+                        className={composerGhostClass({
+                          tone: permissionMode === "full" ? "warning" : "muted",
+                        })}
+                      >
+                        <Icon
+                          name={permissionMeta[permissionMode].icon}
+                          size="sm"
+                          className={permissionMeta[permissionMode].tone}
+                        />
+                        <span>{t.permissions[permissionMode].short}</span>
+                      </button>
+                    </PermissionPicker>
+                    {/* 计划模式开启时的标记（强调色）：点击关闭；开启在“+”菜单或 Shift+Tab */}
+                    {planOn && (
+                      <Tooltip content={t.plan.on} wrap>
+                        <button
+                          type="button"
+                          aria-label={t.plan.turnOff}
+                          tabIndex={voice.recording ? -1 : undefined}
+                          onClick={togglePlan}
+                          className={composerGhostClass({
+                            tone: "accent",
+                            className: "group/plan",
+                          })}
+                        >
+                          <Icon name="bulb" size="sm" className="group-hover/plan:hidden" />
+                          <Icon name="x" size="sm" className="hidden group-hover/plan:block" />
+                          <span>{t.plan.short}</span>
+                        </button>
+                      </Tooltip>
+                    )}
+                    <span className="flex-1" />
+                    <ModelPicker
+                      models={models}
+                      onOpenChange={(open) => open && refreshModels()}
+                      providerNames={modelConfig.providerNames}
+                      onOpenSettings={openModelSettings}
+                      current={currentModel}
+                      thinkingLevel={
+                        state.thinkingLevel ?? pendingModel.thinkingLevel ?? DEFAULT_THINKING_LEVEL
+                      }
+                      thinkingLevels={state.model ? state.thinkingLevels : undefined}
+                      modelLocked={conversationStarted || modelLocked}
+                      onSelectModel={(model) => void selectModel({ model })}
+                      onSelectThinking={(thinkingLevel) => void selectModel({ thinkingLevel })}
+                    />
+                    {/* 上下文：紧挨模型按钮的小圆环（百分比只在无障碍名称里），点开是上下文卡片；底栏窄时隐藏 */}
+                    <span className="hidden @min-[30rem]/bar:contents">
+                      <ContextButton
+                        usage={state.contextUsage}
+                        sessionUsage={state.sessionUsage}
+                        autoCompaction={state.autoCompaction ?? chosenAutoCompaction}
+                        compacting={state.compacting}
+                        stats={state.contextStats}
+                        connected={connected}
+                        busy={state.running || submitting}
+                        onOpen={() => {
+                          // 已缓存的数据直接显示（每条回复、压缩、切换模型后已刷新；清单由扩展每轮结束重推）；
+                          // 只补取还没有的
+                          if (!state.contextUsage) refreshStats();
+                          if (!state.contextStats) requestContextStats();
+                        }}
+                        onCompact={() => void compact()}
+                        onAutoCompactionChange={(enabled) => void setAutoCompaction(enabled)}
                       />
-                      <span>{t.permissions[permissionMode].short}</span>
-                    </button>
-                  </PermissionPicker>
-                  {/* 计划模式开启时的标记（强调色）：点击关闭；开启在“+”菜单或 Shift+Tab */}
-                  {planOn && (
-                    <Tooltip content={t.plan.on} wrap>
-                      <button
-                        type="button"
-                        aria-label={t.plan.turnOff}
-                        onClick={togglePlan}
-                        className={composerGhostClass({ tone: "accent", className: "group/plan" })}
-                      >
-                        <Icon name="bulb" size="sm" className="group-hover/plan:hidden" />
-                        <Icon name="x" size="sm" className="hidden group-hover/plan:block" />
-                        <span>{t.plan.short}</span>
-                      </button>
-                    </Tooltip>
-                  )}
-                  <span className="flex-1" />
-                  <ModelPicker
-                    models={models}
-                    onOpenChange={(open) => open && refreshModels()}
-                    providerNames={modelConfig.providerNames}
-                    onOpenSettings={openModelSettings}
-                    current={currentModel}
-                    thinkingLevel={
-                      state.thinkingLevel ?? pendingModel.thinkingLevel ?? DEFAULT_THINKING_LEVEL
-                    }
-                    thinkingLevels={state.model ? state.thinkingLevels : undefined}
-                    modelLocked={conversationStarted || modelLocked}
-                    onSelectModel={(model) => void selectModel({ model })}
-                    onSelectThinking={(thinkingLevel) => void selectModel({ thinkingLevel })}
-                  />
-                  {/* 上下文：紧挨模型按钮的小圆环（百分比只在无障碍名称里），点开是上下文卡片；底栏窄时隐藏 */}
-                  <span className="hidden @min-[30rem]/bar:contents">
-                    <ContextButton
-                      usage={state.contextUsage}
-                      sessionUsage={state.sessionUsage}
-                      autoCompaction={state.autoCompaction ?? chosenAutoCompaction}
-                      compacting={state.compacting}
-                      stats={state.contextStats}
-                      connected={connected}
-                      busy={state.running || submitting}
-                      onOpen={() => {
-                        // 已缓存的数据直接显示（每条回复、压缩、切换模型后已刷新；清单由扩展每轮结束重推）；
-                        // 只补取还没有的
-                        if (!state.contextUsage) refreshStats();
-                        if (!state.contextStats) requestContextStats();
-                      }}
-                      onCompact={() => void compact()}
-                      onAutoCompactionChange={(enabled) => void setAutoCompaction(enabled)}
-                    />
-                  </span>
+                    </span>
+                  </div>
                   {voice.available && (
-                    <VoiceButton
-                      recording={voice.recording}
-                      levels={voice.levels}
-                      elapsed={voice.elapsed}
-                      disabled={submitting}
-                      onStart={voice.start}
-                      onStop={voice.stop}
-                    />
+                    <div className="relative z-10 flex shrink-0 items-center">
+                      <VoiceButton
+                        recording={voice.recording}
+                        stopping={voice.stopping}
+                        elapsed={voice.elapsed}
+                        disabled={submitting}
+                        onStart={voice.start}
+                        onStop={voice.stop}
+                      />
+                    </div>
                   )}
-                  {/* 运行中：输入框为空时是停止按钮，有内容时是发送（插话）按钮 */}
-                  {state.running &&
-                  (stopping ||
-                    (!draft.trim() && !attachments.hasContent && pickedCaps.length === 0)) ? (
-                    <Tooltip content={stopping ? t.stopping : t.stop} wrap>
-                      <button
-                        type="button"
-                        aria-label={stopping ? t.stopping : t.stop}
-                        aria-busy={stopping}
-                        disabled={stopping}
-                        onClick={stop}
-                        className="grid aspect-square size-8 shrink-0 place-items-center rounded-full bg-fg text-surface transition-opacity disabled:opacity-40"
+                  {/* 运行中：输入框为空时是停止按钮，有内容时是发送（插话）按钮；录音中平滑收起让停止键靠右 */}
+                  <div
+                    className="voice-send-slot"
+                    data-hidden={voice.recording || undefined}
+                    inert={voice.recording}
+                  >
+                    {state.running &&
+                    (stopping ||
+                      (!draft.trim() && !attachments.hasContent && pickedCaps.length === 0)) ? (
+                      <Tooltip content={stopping ? t.stopping : t.stop} wrap>
+                        <button
+                          type="button"
+                          aria-label={stopping ? t.stopping : t.stop}
+                          aria-busy={stopping}
+                          disabled={stopping}
+                          tabIndex={voice.recording ? -1 : undefined}
+                          onClick={stop}
+                          className="grid aspect-square size-8 shrink-0 place-items-center rounded-full bg-fg text-surface transition-opacity disabled:opacity-40"
+                        >
+                          <Icon name="stop" size="xs" />
+                        </button>
+                      </Tooltip>
+                    ) : (
+                      <Tooltip
+                        content={attachments.pending ? t.attachments.readingBlocksSend : undefined}
+                        wrap
                       >
-                        <Icon name="stop" size="xs" />
-                      </button>
-                    </Tooltip>
-                  ) : (
-                    <Tooltip
-                      content={attachments.pending ? t.attachments.readingBlocksSend : undefined}
-                      wrap
-                    >
-                      <button
-                        type="submit"
-                        aria-label={state.running ? t.steerSend : t.send}
-                        disabled={
-                          submitting ||
-                          unresponsive ||
-                          modelConfig.unavailable ||
-                          attachments.pending ||
-                          voice.recording ||
-                          (!draft.trim() && !attachments.hasContent && pickedCaps.length === 0) ||
-                          (imageOn && !draft.trim())
-                        }
-                        className="grid aspect-square size-8 shrink-0 place-items-center rounded-full bg-fg text-surface transition-[opacity,transform] active:scale-95 disabled:opacity-20 disabled:active:scale-100"
-                      >
-                        <Icon name="arrow-up" />
-                      </button>
-                    </Tooltip>
-                  )}
+                        <button
+                          type="submit"
+                          aria-label={state.running ? t.steerSend : t.send}
+                          disabled={
+                            submitting ||
+                            unresponsive ||
+                            modelConfig.unavailable ||
+                            attachments.pending ||
+                            voice.recording ||
+                            (!draft.trim() && !attachments.hasContent && pickedCaps.length === 0) ||
+                            (imageOn && !draft.trim())
+                          }
+                          className="grid aspect-square size-8 shrink-0 place-items-center rounded-full bg-fg text-surface transition-[opacity,transform] active:scale-95 disabled:opacity-20 disabled:active:scale-100"
+                        >
+                          <Icon name="arrow-up" />
+                        </button>
+                      </Tooltip>
+                    )}
+                  </div>
                 </div>
               </form>
             </div>

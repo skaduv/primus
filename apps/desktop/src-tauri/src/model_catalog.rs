@@ -414,6 +414,25 @@ pub(crate) fn lookup(id: &str) -> Option<Capabilities> {
     None
 }
 
+/// 判断已保存的能力是否完全匹配已被取代的旧版自动推断结果（而不是用户手动改过的值）：
+/// - `glm-5.4`（及其变体）在新增专属规则前会落到通用 `glm-5` 规则（200K 上下文、131,072 最大输出、仅文本、支持思考）。
+///
+/// 四项能力与旧规则完全一致时，重新获取模型时按现行规则更新；用户改过任一项时保留不动。
+pub(crate) fn is_superseded_capabilities(id: &str, caps: Capabilities) -> bool {
+    let mut key = normalize_model_id(id);
+    while let Some(shorter) = strip_suffix(&key) {
+        key = shorter;
+    }
+    (key == "glm-5-4" || key.starts_with("glm-5-4-"))
+        && caps
+            == Capabilities {
+                context_window: 200_000,
+                max_tokens: 131_072,
+                image: false,
+                reasoning: true,
+            }
+}
+
 /// 查一个模型 ID 的官方参考价格（美元 / 百万 token）；免费或未知模型返回 None。
 pub(crate) fn lookup_cost(id: &str) -> Option<ModelCost> {
     let raw = id.trim().to_ascii_lowercase();
@@ -571,6 +590,28 @@ mod tests {
         // 已收录的旧版本仍按表取值：glm-5.3 不能看图
         assert_eq!(lookup("glm-5.3"), Some(table()["glm-5-3"]));
         assert!(!table()["glm-5-3"].image);
+
+        // 曾落到旧通用 glm-5 规则的 GLM-5.4 判定为过时推断；改过任一项或其他模型不触发
+        let legacy_glm5 = Capabilities {
+            context_window: 200_000,
+            max_tokens: 131_072,
+            image: false,
+            reasoning: true,
+        };
+        assert!(is_superseded_capabilities("glm-5.4", legacy_glm5));
+        assert!(is_superseded_capabilities(
+            "zai/glm-5.4-highspeed",
+            legacy_glm5
+        ));
+        assert!(!is_superseded_capabilities(
+            "glm-5.4",
+            Capabilities {
+                context_window: 100_000,
+                ..legacy_glm5
+            }
+        ));
+        assert!(!is_superseded_capabilities("glm-5.3", legacy_glm5));
+        assert!(!is_superseded_capabilities("glm-5-40", legacy_glm5));
     }
 
     #[test]

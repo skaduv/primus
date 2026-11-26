@@ -11,12 +11,8 @@ const compactFmt = new Intl.NumberFormat("zh-CN", {
 const decimalFmt = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });
 const percentFmt = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 });
 const moneyFmt = new Intl.NumberFormat("zh-CN", {
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 6,
-});
-const overviewMoneyFmt = new Intl.NumberFormat("zh-CN", {
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 2,
+  minimumFractionDigits: 4,
+  maximumFractionDigits: 4,
 });
 
 export function formatCount(value: number | null, compact = false): string {
@@ -31,9 +27,20 @@ export function formatSpeed(value: number | null): string {
   return value == null ? t.unavailable : `${decimalFmt.format(value)} ${t.speedUnit}`;
 }
 
-export function formatCost(cost: UsageCost, compact = false): string {
-  const formatter = compact && cost.amount >= 0.01 ? overviewMoneyFmt : moneyFmt;
-  return `${cost.currency} ${formatter.format(cost.amount)}`;
+const CURRENCY_SYMBOLS: Record<string, string> = {
+  CNY: "¥",
+  RMB: "¥",
+  USD: "$",
+  EUR: "€",
+  GBP: "£",
+};
+
+export function formatCost(cost: UsageCost): string {
+  const amount = moneyFmt.format(cost.amount);
+  const currency = cost.currency.trim().toUpperCase();
+  const symbol = CURRENCY_SYMBOLS[currency];
+  if (symbol) return `${symbol}${amount}`;
+  return currency ? `${currency} ${amount}` : amount;
 }
 
 export interface UsageDelta {

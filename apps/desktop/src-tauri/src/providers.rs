@@ -134,6 +134,21 @@ impl ProviderModel {
             && self.context_window == DEFAULT_CONTEXT_WINDOW
             && self.max_tokens == DEFAULT_MAX_TOKENS
     }
+
+    /// 能力仍是默认参数，或完全匹配已被取代的旧版自动推断结果（如旧通用 GLM-5 规则下的 GLM-5.4）：
+    /// 重新获取模型时按现行规则更新；用户改过任一项参数时返回 false，保持不变。
+    pub(crate) fn should_redetect_capabilities(&self) -> bool {
+        self.has_default_capabilities()
+            || crate::model_catalog::is_superseded_capabilities(
+                &self.id,
+                crate::model_catalog::Capabilities {
+                    context_window: self.context_window,
+                    max_tokens: self.max_tokens,
+                    image: self.image(),
+                    reasoning: self.reasoning,
+                },
+            )
+    }
 }
 
 /// 一个渠道（`providers.json` 中的一项）。
@@ -356,7 +371,8 @@ pub(crate) fn write_atomic(file: &Path, text: &str) -> io::Result<()> {
 }
 
 /// 用获取到的模型列表生成新的模型清单：已保存的模型保留用户改过的参数，新模型用接口给出的能力（没给的用默认参数）；
-/// 顺序按获取结果。已保存但能力仍是默认参数的模型（当时没识别出来）按现在的规则重新识别，名称保留。
+/// 顺序按获取结果。已保存但能力仍是默认参数（当时没识别出来）或完全匹配已被取代的旧版推断结果（如旧规则下的 GLM-5.4）的模型，
+/// 按现在的规则重新识别，名称保留。
 pub(crate) fn merge_models(
     saved: &[ProviderModel],
     fetched: &[FetchedModel],
@@ -364,7 +380,7 @@ pub(crate) fn merge_models(
     fetched
         .iter()
         .map(|f| match saved.iter().find(|m| m.id == f.id) {
-            Some(m) if !m.has_default_capabilities() => m.clone(),
+            Some(m) if !m.should_redetect_capabilities() => m.clone(),
             Some(m) => ProviderModel {
                 name: m.name.clone(),
                 ..ProviderModel::from_fetched(f)
@@ -905,6 +921,48 @@ mod tests {
             ..FetchedModel::default()
         });
         assert_eq!((wide.context_window, wide.max_tokens), (128_000, 128_000));
+        // 接口明确返回较小的上下文与最大输出时，不得被目录的较大值覆盖
+        let capped = ProviderModel::from_fetched(&FetchedModel {
+            id: "gemini-3-pro".into(),
+            context_window: Some(64_000),
+            max_tokens: Some(16_000),
+            ..FetchedModel::default()
+        });
+        assert_eq!((capped.context_window, capped.max_tokens), (64_000, 16_000));
+        // 已保存的 GLM-5.4 若完全匹配旧版通用 GLM-5 推断结果，重新获取时更新到 1M / 128K / 图片 / 思考（保留名称）
+        let legacy_glm54 = ProviderModel {
+            id: "glm-5.4".into(),
+            name: "我的 GLM".into(),
+            reasoning: true,
+            input: vec![Input::Text],
+            context_window: 200_000,
+            max_tokens: 131_072,
+        };
+        let fetched_glm54 = FetchedModel {
+            id: "glm-5.4".into(),
+            ..FetchedModel::default()
+        };
+        let upgraded = merge_models(
+            std::slice::from_ref(&legacy_glm54),
+            std::slice::from_ref(&fetched_glm54),
+        );
+        assert_eq!(upgraded[0].name, "我的 GLM");
+        assert_eq!(
+            (
+                upgraded[0].context_window,
+                upgraded[0].max_tokens,
+                upgraded[0].image(),
+                upgraded[0].reasoning,
+            ),
+            (1_000_000, 128_000, true, true)
+        );
+        // 用户手动改过 GLM-5.4 的任一项能力时，重新获取保持用户设置不变
+        let manual_glm54 = ProviderModel {
+            context_window: 100_000,
+            ..legacy_glm54
+        };
+        let preserved = merge_models(std::slice::from_ref(&manual_glm54), &[fetched_glm54]);
+        assert_eq!(preserved[0], manual_glm54);
     }
 
     #[test]
