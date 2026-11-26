@@ -43,11 +43,31 @@ pub(crate) const BUILTIN_IMAGE_SECRET: &str = "builtin:image";
 /// 内置联网搜索服务密钥的名字（primus-web 扩展用 `--secret builtin:search` 取，输出每行一把）。
 pub(crate) const BUILTIN_SEARCH_SECRET: &str = "builtin:search";
 
-/// `--secret` 模式接受的保险库名字：只有 `provider:<渠道 ID>`（内置的 [`BUILTIN_IMAGE_SECRET`]、
-/// [`BUILTIN_SEARCH_SECRET`] 另行处理）。
+/// 远程 SSH 服务器密码在保险库中的前缀（ADR 0027）。
+pub(crate) const SSH_SECRET_PREFIX: &str = "ssh:";
+
+/// 远程 SSH 服务器 ID 校验：只允许小写字母、数字与 `-`，长度 1–48（覆盖 UUID 与自定义短 ID）。
+pub(crate) fn is_valid_ssh_id(id: &str) -> bool {
+    (1..=48).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// 构造远程 SSH 服务器的保险库键名 `ssh:<id>`；ID 不合法返回 `None`。
+pub(crate) fn ssh_secret_id(server_id: &str) -> Option<String> {
+    let lower = server_id.trim().to_ascii_lowercase();
+    is_valid_ssh_id(&lower).then(|| format!("{SSH_SECRET_PREFIX}{lower}"))
+}
+
+/// `--secret` 模式接受的保险库名字：`provider:<渠道 ID>` 或 `ssh:<服务器 ID>`（内置的
+/// [`BUILTIN_IMAGE_SECRET`]、[`BUILTIN_SEARCH_SECRET`] 另行处理）。
 pub(crate) fn is_secret_name(name: &str) -> bool {
     name.strip_prefix(crate::providers::SECRET_PREFIX)
         .is_some_and(crate::providers::is_valid_id)
+        || name
+            .strip_prefix(SSH_SECRET_PREFIX)
+            .is_some_and(is_valid_ssh_id)
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -523,5 +543,16 @@ mod tests {
             Err(SecretExit::NotFound),
             "旧令牌名与其他名字一律拒绝"
         );
+        assert_eq!(
+            secret_value("ssh:550e8400-e29b-41d4-a716-446655440000"),
+            Err(SecretExit::Denied),
+            "合法 ssh:<id> 仅对作业内调用方开放"
+        );
+        assert_eq!(secret_value("ssh:bad id"), Err(SecretExit::NotFound));
+        assert_eq!(
+            ssh_secret_id("550E8400-e29b-41d4-a716-446655440000").as_deref(),
+            Some("ssh:550e8400-e29b-41d4-a716-446655440000")
+        );
+        assert_eq!(ssh_secret_id("../bad"), None);
     }
 }

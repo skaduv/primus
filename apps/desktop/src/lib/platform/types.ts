@@ -3,6 +3,7 @@ import type {
   MarketKind,
   MarketPluginConnector,
   RpcCommand,
+  SshConnectResult,
   SubagentSettings,
   UsageCallsPage,
   UsageCallsQuery,
@@ -12,6 +13,9 @@ import type {
 } from "@primus/protocol";
 
 export type {
+  SshAuthMethod,
+  SshConnectResult,
+  SshConnectStatus,
   UsageBreakdownItem,
   UsageCall,
   UsageCallsPage,
@@ -24,6 +28,15 @@ export type {
   UsageOverview,
   UsageRange,
 } from "@primus/protocol";
+
+export interface SshConnectInput {
+  serverId: string;
+  address: string;
+  port: number;
+  username: string;
+  password?: string;
+  trustHostKey?: string;
+}
 
 // 平台接口（附录 B 薄壳命令）。前端只依赖这里的类型，不直接依赖 Tauri。
 // 返回值中细节尚未定稿的字段先用宽松类型，随对应模块落地再收紧。
@@ -386,6 +399,12 @@ export interface Platform {
 
   settingsGet(): Promise<Record<string, unknown>>;
   settingsSet(patch: Record<string, unknown>): Promise<void>;
+  /** 测试 SSH 连通性、确认主机指纹，并在密码认证成功后加密存入保险库（ADR 0027） */
+  sshConnect(request: SshConnectInput): Promise<SshConnectResult>;
+  /** 查询各 SSH 服务器是否已在保险库中保存密码（只返回布尔值） */
+  sshCredentialStatus(serverIds: string[]): Promise<Record<string, boolean>>;
+  /** 清除保险库中某台 SSH 服务器的已存密码 */
+  sshClearSecret(serverId: string): Promise<void>;
   /** 按本地日期范围读取模型调用明细，每页最多 20 条。 */
   usageStats(query: UsageCallsQuery): Promise<UsageCallsPage>;
   /** 在 SQLite 按范围聚合用量总览和每日模型调用。 */
@@ -794,6 +813,9 @@ export const COMMANDS = {
   coreRestart: "core_restart",
   settingsGet: "settings_get",
   settingsSet: "settings_set",
+  sshConnect: "ssh_connect",
+  sshCredentialStatus: "ssh_credential_status",
+  sshClearSecret: "ssh_clear_secret",
   usageStats: "usage_stats",
   usageHeatmap: "usage_heatmap",
   authStatus: "auth_status",

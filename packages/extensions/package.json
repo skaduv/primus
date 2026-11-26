@@ -4,10 +4,14 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --outfile=../../dist/agent-core/extensions/primus-bundle.js",
+    "build": "node build.mjs",
     "test": "vitest run"
   },
   "dependencies": {
-    "@primus/protocol": "workspace:*"
+    "@primus/protocol": "workspace:*",
+    "ssh2": "1.17.0"
+  },
+  "devDependencies": {
+    "@types/ssh2": "1.15.6"
   }
 }

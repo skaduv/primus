@@ -92,8 +92,12 @@ describe("设置页", () => {
       target: { value: "example-password" },
     });
     fireEvent.click(screen.getByRole("button", { name: ssh.login }));
-    await waitFor(() => expect(screen.getByRole("status").textContent).toBe(ssh.unavailable));
+    // 首次连接提示核对主机指纹，点击信任后完成认证并清空密码框
+    const trustButton = await screen.findByRole("button", { name: ssh.trustAndConnect });
+    fireEvent.click(trustButton);
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("连接成功"));
     expect((screen.getByLabelText(ssh.password) as HTMLInputElement).value).toBe("");
+    expect(screen.getByRole("button", { name: ssh.clearPassword })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: ssh.delete }));
     expect(screen.queryByRole("button", { name: ssh.confirmDelete })).toBeTruthy();

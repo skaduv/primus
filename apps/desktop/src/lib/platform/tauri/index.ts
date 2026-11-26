@@ -86,6 +86,9 @@ export function createTauriPlatform(): Platform {
 
     settingsGet: () => call("settingsGet"),
     settingsSet: (patch) => call("settingsSet", { patch }),
+    sshConnect: (request) => call("sshConnect", { request }),
+    sshCredentialStatus: (serverIds) => call("sshCredentialStatus", { serverIds }),
+    sshClearSecret: (serverId) => call("sshClearSecret", { serverId }),
     usageStats: (query) => call("usageStats", { query }),
     usageHeatmap: (query) => call("usageHeatmap", { query }),
 

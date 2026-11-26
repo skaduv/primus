@@ -24,6 +24,10 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { fileURLToPath } from "node:url";
 import {
   IMAGEGEN_TOOL,
+  SSH_EXEC_TOOL,
+  SSH_LS_TOOL,
+  SSH_READ_TOOL,
+  SSH_WRITE_TOOL,
   SUBAGENT_COMMAND_TOOLS,
   SUBAGENT_EDIT_TOOLS,
   SUBAGENT_TOOL,
@@ -496,6 +500,13 @@ export function decidePlan(
   }
   // 联网搜索与读取网页只读：交给常规规则（放行）
   if (WEB_TOOL_NAMES.has(call.toolName)) return undefined;
+  // 远程 SSH（ADR 0027）：计划模式禁止写远程文件与修改类远程命令；只读远程命令与读/列仍需每次确认
+  if (call.toolName === SSH_WRITE_TOOL) return "deny";
+  if (call.toolName === SSH_EXEC_TOOL) {
+    const command = call.input?.command;
+    if (typeof command !== "string") return "ask";
+    return classifyCommand(command, false) === "write" ? "deny" : "ask";
+  }
   if (call.toolName === "bash" || call.toolName === "powershell") {
     const command = call.input?.command;
     if (typeof command !== "string") return "ask";
@@ -716,6 +727,16 @@ export function approvalKey(call: ToolCall, cwd: string): string {
   const input = call.input ?? {};
   if (call.toolName === "bash" || call.toolName === "powershell")
     return `${call.toolName}\u0000${String(input.command ?? "")}`;
+  if (call.toolName === SSH_EXEC_TOOL) {
+    return `${call.toolName}\u0000${String(input.server ?? "")}\u0000${String(input.cwd ?? "")}\u0000${String(input.command ?? "")}`;
+  }
+  if (
+    call.toolName === SSH_READ_TOOL ||
+    call.toolName === SSH_WRITE_TOOL ||
+    call.toolName === SSH_LS_TOOL
+  ) {
+    return `${call.toolName}\u0000${String(input.server ?? "")}\u0000${String(input.path ?? "")}`;
+  }
   const path = targetPath(call);
   if (path) return `${call.toolName}\u0000${resolveToolPath(path, cwd)}`;
   let args = "";
@@ -730,6 +751,8 @@ export function describeCall(call: ToolCall, cwd: string): string {
   const input = call.input ?? {};
   const path = targetPath(call);
   const where = path ? resolveToolPath(path, cwd) : "";
+  const sshServer =
+    typeof input.server === "string" && input.server.trim() ? input.server.trim() : "默认服务器";
   switch (call.toolName) {
     case "bash":
     case "powershell":
@@ -743,6 +766,14 @@ export function describeCall(call: ToolCall, cwd: string): string {
     case "find":
     case "ls":
       return `读取工作区以外的内容：${where}`;
+    case SSH_EXEC_TOOL:
+      return `在远程服务器 ${sshServer} 运行命令：${String(input.command ?? "")}`;
+    case SSH_WRITE_TOOL:
+      return `写入远程服务器 ${sshServer} 文件：${String(input.path ?? "")}`;
+    case SSH_READ_TOOL:
+      return `读取远程服务器 ${sshServer} 文件：${String(input.path ?? "")}`;
+    case SSH_LS_TOOL:
+      return `查看远程服务器 ${sshServer} 目录：${String(input.path ?? ".")}`;
     case IMAGEGEN_TOOL: {
       const refs = Array.isArray(input.images)
         ? input.images.map((p) => (typeof p === "string" ? resolveToolPath(p, cwd) : String(p)))
