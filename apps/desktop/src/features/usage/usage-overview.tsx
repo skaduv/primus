@@ -277,9 +277,7 @@ export function UsageOverviewCards({
       return (
         <ul className="flex flex-wrap gap-x-2.5 gap-y-0.5">
           {costs.map((item) => (
-            <li key={item.currency}>
-              {formatCost(item)}
-            </li>
+            <li key={item.currency}>{formatCost(item)}</li>
           ))}
         </ul>
       );
@@ -398,9 +396,7 @@ export function UsageOverviewCards({
             {t.multipleCurrencies}
           </span>
         ) : singleCost ? (
-          <span
-            className="inline-flex items-baseline leading-none tracking-tight tabular-nums text-2xl font-semibold text-fg"
-          >
+          <span className="inline-flex items-baseline leading-none tracking-tight tabular-nums text-2xl font-semibold text-fg">
             {singleCost}
           </span>
         ) : (

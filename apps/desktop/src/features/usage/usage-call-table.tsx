@@ -178,11 +178,7 @@ export function UsageCallTable({
                   {formatPercent(call.cacheRate)}
                 </CallCell>
                 <CallCell label={t.rowCost}>
-                  {call.cost ? (
-                    <span>{formatCost(call.cost)}</span>
-                  ) : (
-                    t.unavailable
-                  )}
+                  {call.cost ? <span>{formatCost(call.cost)}</span> : t.unavailable}
                 </CallCell>
                 <td
                   role="cell"
