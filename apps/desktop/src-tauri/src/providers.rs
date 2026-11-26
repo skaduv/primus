@@ -83,7 +83,8 @@ pub(crate) struct ProviderModel {
 }
 
 impl ProviderModel {
-    /// 新获取到的模型：每项能力按 接口给出的值 → 已知模型能力表（`model_catalog`）→ 默认参数 的顺序取。
+    /// 新获取到的模型：布尔能力按 接口给出的值 → 已知模型能力表（`model_catalog`）→ 默认参数 的顺序取；
+    /// 上下文窗口与最大输出取接口与能力表中的较大值，确保本地能力表的权威数据不会被接口回传的低值覆盖。
     pub(crate) fn from_fetched(f: &FetchedModel) -> Self {
         let known = crate::model_catalog::lookup(&f.id);
         let mut m = Self::with_defaults(&f.id, f.display_name.as_deref());
@@ -94,13 +95,18 @@ impl ProviderModel {
         if f.image.or(known.map(|k| k.image)).unwrap_or(false) {
             m.input = vec![Input::Text, Input::Image];
         }
-        m.context_window = f
-            .context_window
-            .or(known.map(|k| k.context_window))
-            .unwrap_or(m.context_window);
-        m.max_tokens = f
-            .max_tokens
-            .or(known.map(|k| k.max_tokens))
+        m.context_window = [
+            f.context_window,
+            known.map(|k| k.context_window),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(m.context_window);
+        m.max_tokens = [f.max_tokens, known.map(|k| k.max_tokens)]
+            .into_iter()
+            .flatten()
+            .max()
             .unwrap_or(m.max_tokens);
         // 最大输出不超过上下文长度
         m.max_tokens = m.max_tokens.min(m.context_window);
@@ -357,6 +363,7 @@ pub(crate) fn write_atomic(file: &Path, text: &str) -> io::Result<()> {
 
 /// 用获取到的模型列表生成新的模型清单：已保存的模型保留用户改过的参数，新模型用接口给出的能力（没给的用默认参数）；
 /// 顺序按获取结果。已保存但能力仍是默认参数的模型（当时没识别出来）按现在的规则重新识别，名称保留。
+/// 已保存且能力非默认的模型也会与最新的识别结果取较大值（上下文窗口与最大输出），确保能力表更新后生效。
 pub(crate) fn merge_models(
     saved: &[ProviderModel],
     fetched: &[FetchedModel],
@@ -364,7 +371,14 @@ pub(crate) fn merge_models(
     fetched
         .iter()
         .map(|f| match saved.iter().find(|m| m.id == f.id) {
-            Some(m) if !m.has_default_capabilities() => m.clone(),
+            Some(m) if !m.has_default_capabilities() => {
+                let fresh = ProviderModel::from_fetched(f);
+                ProviderModel {
+                    context_window: m.context_window.max(fresh.context_window),
+                    max_tokens: m.max_tokens.max(fresh.max_tokens),
+                    ..m.clone()
+                }
+            }
             Some(m) => ProviderModel {
                 name: m.name.clone(),
                 ..ProviderModel::from_fetched(f)

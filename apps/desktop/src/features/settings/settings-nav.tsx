@@ -30,7 +30,7 @@ const GROUP_ICONS = {
   general: "settings",
   account: "user",
   usage: "chart",
-  agent: "thinking",
+  agent: "atom",
   archived: "archive",
   capabilities: "puzzle",
   advanced: "tuning",

@@ -570,7 +570,7 @@ export const strings = {
       agent: "Agent",
       archived: "已归档的聊天",
       capabilities: "能力中心",
-      advanced: "高级功能",
+      advanced: "高级",
       about: "关于",
     },
     groupDescriptions: {
@@ -1231,9 +1231,9 @@ export const strings = {
     },
     ssh: {
       title: "SSH 远程连接",
-      enable: "开启高级功能",
+      enable: "开启高级",
       hint: "配置远程服务器，通过 SSH 登录。",
-      disabledHint: "开启右上角“高级功能”开关后可管理 SSH 服务器。",
+      disabledHint: "开启右上角“高级”开关后可管理 SSH 服务器。",
       emptyTitle: "暂无远程服务器",
       emptyHint: "点击右上角“新建服务器”添加 SSH 配置。",
       create: "新建服务器",

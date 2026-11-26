@@ -91,6 +91,7 @@ export const ICONS = {
   coins: { source: "Coins" },
   bolt: { source: "Bolt" },
   cpu: { source: "Cpu" },
+  atom: { source: "Atom" },
   filter: { source: "Filter" },
   "log-in": { source: "Login" },
   "log-out": { source: "Logout" },
