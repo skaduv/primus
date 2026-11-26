@@ -321,6 +321,28 @@ pub(crate) fn subagent_transcript(
     crate::subagents::read_transcript(&real)
 }
 
+/// 子 Agent 设置（附录 B `subagent_settings_get`，ADR 0025）：文件不存在或无效时为默认值，读取失败时报错。
+#[tauri::command]
+pub(crate) fn subagent_settings_get(
+    paths: State<'_, DataPaths>,
+) -> Result<crate::subagent_settings::SubagentSettings, String> {
+    crate::subagent_settings::SubagentSettings::load(&crate::subagent_settings::settings_file(
+        &paths,
+    ))
+    .map_err(|e| format!("读取子 Agent 设置失败：{e}"))
+}
+
+/// 保存子 Agent 设置（夹取到有效范围后保存，返回实际保存的值）；primus-subagent 每次调用时读取，不需要重启 Core。
+#[tauri::command]
+pub(crate) fn subagent_settings_set(
+    paths: State<'_, DataPaths>,
+    settings: crate::subagent_settings::SubagentSettings,
+) -> Result<crate::subagent_settings::SubagentSettings, String> {
+    settings
+        .save(&crate::subagent_settings::settings_file(&paths))
+        .map_err(|e| format!("保存子 Agent 设置失败：{e}"))
+}
+
 /// 联网设置（ADR 0020）：是否允许 AI 联网搜索与读取网页。文件不存在或无效时为默认（开启），读取失败时报错。
 #[tauri::command]
 pub(crate) fn web_settings_get(
@@ -608,8 +630,15 @@ pub(crate) fn session_delete(
     supervisor: State<'_, Supervisor>,
     index: State<'_, Arc<SessionIndex>>,
     notifier: State<'_, Arc<IndexNotifier>>,
+    paths: State<'_, DataPaths>,
     session_path: String,
 ) -> Result<(), CoreCommandError> {
+    // 会话 ID 在删除前取（删除后文件头读不到）：用来连带删除子 Agent 的子会话与检查点引用
+    let id = index
+        .session_id(&session_path)
+        .ok()
+        .flatten()
+        .or_else(|| crate::session_index::session_file_id(Path::new(&session_path)));
     delete_session(
         &sessions,
         &index,
@@ -620,6 +649,16 @@ pub(crate) fn session_delete(
         },
         remove_file_retrying,
     )?;
+    // 会话的 Core 已在 delete_session 里结束：连带删除 artifacts/subagents/<会话>/ 与检查点引用（尽力而为）
+    if let Some(id) = id {
+        for e in crate::subagents::remove_session_data(
+            &paths.artifacts_dir(),
+            &paths.checkpoints_dir(),
+            &id,
+        ) {
+            eprintln!("删除会话 {id} 的附属数据失败：{e}");
+        }
+    }
     notifier.notify();
     Ok(())
 }

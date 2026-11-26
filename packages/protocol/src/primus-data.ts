@@ -480,6 +480,23 @@ export const SUBAGENT_TOOLS = [
 ] as const;
 export type SubagentToolName = (typeof SUBAGENT_TOOLS)[number];
 
+/**
+ * 子 Agent 设置（`users/<SID>/app/subagent.json`，薄壳 `subagent_settings_get/set` 读写，经 PRIMUS_SUBAGENT_SETTINGS
+ * 传给 primus-subagent，每次调用时读取）
+ */
+export interface SubagentSettings {
+  /** `<渠道 ID>/<模型 ID>`；缺省时与主会话相同 */
+  model?: string;
+  /** 指定了子 Agent 模型时的思考强度（默认 low） */
+  thinking: string;
+  /** 每个会话同时运行的上限 1–SUBAGENT_MAX_CONCURRENCY */
+  maxConcurrency: number;
+  /** 单个子 Agent 的时长上限（分钟）1–120，默认 30 */
+  timeoutMinutes: number;
+  /** 单个子 Agent 的工具回合上限 5–200，默认 50 */
+  maxTurns: number;
+}
+
 /** 每个会话同时运行的子 Agent 上限（可在设置里调低，不能调高） */
 export const SUBAGENT_MAX_CONCURRENCY = 3;
 

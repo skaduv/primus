@@ -5,7 +5,7 @@
 //!   -e <agent-core>/extensions/primus-bundle.js`，工作目录为项目目录。
 //! - 环境变量（第 4.4 节）：`PRIMUS_CODING_AGENT_DIR`、`PRIMUS_CODING_AGENT_SESSION_DIR`、`TEMP`/`TMP` 指向
 //!   `data/users/<SID>`，`PRIMUS_SKIP_VERSION_CHECK=1`、`PRIMUS_TELEMETRY`、`PRIMUS_OFFLINE`，内置图片生成用的
-//!   `PRIMUS_IMAGE_BASE_URL` 与 `PRIMUS_EXE`（ADR 0018）、`PRIMUS_SEARCH_BASE_URL` 与 `PRIMUS_WEB_SETTINGS`（ADR 0020），
+//!   `PRIMUS_IMAGE_BASE_URL` 与 `PRIMUS_EXE`（ADR 0018）、`PRIMUS_SEARCH_BASE_URL` 与 `PRIMUS_WEB_SETTINGS`（ADR 0020）、`PRIMUS_SUBAGENT_SETTINGS`（ADR 0025），
 //!   并清空 `NODE_OPTIONS`；
 //!   开着 Windows 系统代理时另设 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`（`platform::proxy`）。
 //!   其余环境变量（如 `PATH`）照常继承，工具命令需要它们。
@@ -322,6 +322,11 @@ fn apply_core_env(
         .env(
             "PRIMUS_WEB_SETTINGS",
             crate::web_settings::settings_file(paths),
+        )
+        // 子 Agent 设置（ADR 0025）：primus-subagent 每次调用时读取
+        .env(
+            "PRIMUS_SUBAGENT_SETTINGS",
+            crate::subagent_settings::settings_file(paths),
         )
         .env_remove("NODE_OPTIONS");
     match std::env::current_exe() {
@@ -1354,6 +1359,14 @@ pub(crate) mod tests {
             ))
         );
         assert_eq!(
+            env_of(&cmd, "PRIMUS_SUBAGENT_SETTINGS"),
+            Some(Some(
+                crate::subagent_settings::settings_file(&paths)
+                    .to_string_lossy()
+                    .into_owned()
+            ))
+        );
+        assert_eq!(
             env_of(&cmd, "PRIMUS_EXE"),
             Some(Some(
                 std::env::current_exe()
@@ -1409,6 +1422,7 @@ pub(crate) mod tests {
             "PRIMUS_IMAGE_BASE_URL",
             "PRIMUS_SEARCH_BASE_URL",
             "PRIMUS_WEB_SETTINGS",
+            "PRIMUS_SUBAGENT_SETTINGS",
             "PRIMUS_EXE",
             "NODE_OPTIONS",
         ] {

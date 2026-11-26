@@ -23,6 +23,7 @@ import {
   type RpcCommand,
   type RpcResponse,
   type RpcSlashCommand,
+  type SubagentSettings,
   TODO_WIDGET,
   type TodoItem,
 } from "@primus/protocol";
@@ -462,6 +463,12 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
   const history = new Map<string, AgentMessage[]>();
   /** 联网设置（浏览器预览只存在内存里） */
   const webSettings = { enabled: true };
+  let subagentSettings: SubagentSettings = {
+    thinking: "low",
+    maxConcurrency: 3,
+    timeoutMinutes: 30,
+    maxTurns: 50,
+  };
   let notificationSettings: NotificationSettings = { ...DEFAULT_NOTIFICATION_SETTINGS };
   let notificationListener: ((tag: string) => void) | undefined;
   let indexListener: ((e: SessionIndexEvent) => void) | undefined;
@@ -1191,6 +1198,20 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
     },
     notificationWatch: async (onActivate) => {
       notificationListener = onActivate;
+    },
+    subagentSettingsGet: async () => ({ ...subagentSettings }),
+    subagentSettingsSet: async (next) => {
+      // 与薄壳一样夹取到有效范围
+      const clamp = (v: number, lo: number, hi: number) =>
+        Math.min(hi, Math.max(lo, Math.round(v)));
+      subagentSettings = {
+        ...(next.model?.includes("/") ? { model: next.model.trim() } : {}),
+        thinking: next.thinking,
+        maxConcurrency: clamp(next.maxConcurrency, 1, 3),
+        timeoutMinutes: clamp(next.timeoutMinutes, 1, 120),
+        maxTurns: clamp(next.maxTurns, 5, 200),
+      };
+      return { ...subagentSettings };
     },
     webSettingsGet: async () => ({ ...webSettings }),
     webSettingsSet: async (enabled) => {
