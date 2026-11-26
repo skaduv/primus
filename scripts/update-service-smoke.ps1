@@ -159,10 +159,13 @@ function Wait-Until([scriptblock] $Condition, [string] $What, [int] $Seconds = $
   throw "✗ $Seconds 秒内没有等到：$What"
 }
 function Get-ServiceLogText { if (Test-Path -LiteralPath $ServiceLog) { Get-Content -LiteralPath $ServiceLog -Raw } else { '' } }
+function Has-StagedPackage {
+  @(Get-ChildItem -LiteralPath $UpdateStagingDir -Filter 'package*.msi' -File -ErrorAction SilentlyContinue).Count -gt 0
+}
 function Wait-Installed([string] $Version) {
   Wait-Until { (Get-InstalledPrimusVersion) -ceq $Version } "静默升级到 $Version"
   # 安装进程删除暂存安装包后才算结束
-  Wait-Until { -not (Test-Path -LiteralPath (Join-Path $UpdateStagingDir 'package.msi')) } '暂存安装包被删除' 60
+  Wait-Until { -not (Has-StagedPackage) } '暂存安装包被删除' 60
   Assert-True ((Get-InstalledPrimusVersion) -ceq $Version) "已静默升级到 $Version"
   Assert-UpdateServiceInstalled $InstallDir $Version
 }
@@ -192,18 +195,20 @@ try {
   Assert-True ((Get-InstalledPrimusVersion) -ceq $BaseVersion) "版本仍为 $BaseVersion"
   Assert-True ((Get-Service $UpdateServiceName).Status -eq 'Running') '普通用户的请求按需启动了更新服务'
 
-  Write-Step '安装目录下的程序一直在运行：放弃本次安装'
+  Write-Step '安装目录下的程序一直在运行：并发请求报忙，等待后放弃本次安装'
   $holder = Start-Holder 120
   try {
     $r = Invoke-Request $Pkg1 "$Pkg1.sig" $Version1
     Assert-True ($r.Code -eq 0 -and $r.Output -match '"code":"accepted"') '服务接受请求'
+    $busy = Invoke-Request $Pkg1 "$Pkg1.sig" $Version1
+    Assert-True ($busy.Code -eq 1 -and $busy.Output -match '"code":"busy"') '安装进程持有互斥锁期间的并发请求被拒绝（busy）'
     Wait-Until { (Get-ServiceLogText) -match '安装目录下仍有进程在运行，放弃本次安装' } '安装进程放弃安装' 90
     Assert-True ((Get-InstalledPrimusVersion) -ceq $BaseVersion) "版本仍为 $BaseVersion"
     Assert-True (-not $holder.HasExited) '运行中的程序没有被结束'
   } finally {
     if (-not $holder.HasExited) { $holder.Kill() }
   }
-  Wait-Until { -not (Test-Path -LiteralPath (Join-Path $UpdateStagingDir 'package.msi')) } '暂存安装包被删除' 60
+  Wait-Until { -not (Has-StagedPackage) } '暂存安装包被删除' 60
 
   Write-Step "程序正在退出：等它退出后静默升级到 $Version1"
   $holder = Start-Holder 10

@@ -2,12 +2,15 @@
 //!
 //! 处理一个请求（[`handle_request`]）：
 //! 1. 读一条消息（限长、限时），按 [`InstallRequest::decode`] 白名单校验。
-//! 2. **以客户端身份**（`ImpersonateNamedPipeClient`）打开安装包：只能读到请求者自己能读的文件；需要重开时同时取得
+//! 2. 锁住暂存目录（只有 SYSTEM 与 Administrators 可写，见 [`win::lock_staging_dir`]）并独占打开互斥锁文件
+//!    `worker.lock`（短暂重试以避开上次安装收尾瞬间），再确认版本高于 MSI 记录的已安装版本。
+//! 3. **以客户端身份**（`ImpersonateNamedPipeClient`）打开安装包：只能读到请求者自己能读的文件；需要重开时同时取得
 //!    请求者的令牌（复制为主令牌，提权的完整令牌换成其受限的关联令牌）。随即恢复为 SYSTEM。
-//! 3. 读入安装包（≤ 512 MB），用编译进服务的公钥验签（含签名绑定的版本），版本须高于 MSI 记录的已安装版本。
-//! 4. 锁住暂存目录（只有 SYSTEM 与 Administrators 可写，见 [`win::lock_staging_dir`]），把**已验签的字节**写成
-//!    `package.msi`，以只共享读的方式重新打开并交给安装进程持有：从验签到 msiexec 读完，安装包不可能被替换。
-//! 5. 把服务自身复制成暂存目录里的安装进程并启动（[`crate::worker`]），应答 `accepted`。
+//! 4. 读入安装包（≤ 512 MB），用编译进服务的公钥验签（含签名绑定的版本）。
+//! 5. 把**已验签的字节**以 `CREATE_NEW` 写成独立暂存安装包（`package-<pid>-<ms>-<seq>.msi`），以只共享读的方式
+//!    重新打开并交给安装进程持有：从验签到 msiexec 读完，安装包不可能被替换。
+//! 6. 把服务自身复制为暂存目录里的独立安装进程副本（`worker-<pid>-<ms>-<seq>.exe`）并启动（[`crate::worker`]），
+//!    把 `worker.lock` 句柄一并继承给它，应答 `accepted`。
 
 use std::ffi::c_void;
 use std::fs;
@@ -16,14 +19,16 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use primus_update::pipe::{
     Handle, event, finish_overlapped, last_error, read_message, write_message,
 };
 use primus_update::protocol::{
-    InstallRequest, MAX_REQUEST_BYTES, PROTOCOL_VERSION, Response, ResponseCode, peek_protocol,
+    BUSY_INSTALLING_MESSAGE, BUSY_OTHER_USER_MESSAGE, InstallRequest, MAX_REQUEST_BYTES,
+    PROTOCOL_VERSION, Response, ResponseCode, peek_protocol,
 };
+use primus_update::staging;
 use primus_update::verify::{is_newer, parse_version, verify_signature};
 use primus_update::{MAX_PACKAGE_BYTES, PIPE_NAME, SERVICE_NAME, compiled_pubkey};
 use windows_sys::Win32::Foundation::{
@@ -65,6 +70,11 @@ use crate::win::{self, wide};
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 读请求、写应答的上限（客户端连接后不发数据也不会卡住服务）。
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// 抢占 `worker.lock` 遇到共享冲突时的重试窗口：覆盖上一次安装进程收尾退出的短暂瞬间。
+const LOCK_RETRY_TIMEOUT: Duration = Duration::from_millis(2500);
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const ERROR_SHARING_VIOLATION: i32 = 32;
+const ERROR_LOCK_VIOLATION: i32 = 33;
 /// 管道 ACL：SYSTEM、Administrators 完全控制，交互用户可读写（连接并发请求）；拒绝网络登录。
 /// 管道本身另设 `PIPE_REJECT_REMOTE_CLIENTS`。
 const PIPE_SDDL: &str = "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
@@ -245,7 +255,10 @@ fn serve(stop: &Handle) -> io::Result<()> {
         &format!("服务启动（版本 {}）", env!("CARGO_PKG_VERSION")),
     );
     if locked.is_ok() {
-        cleanup_stale(&dir);
+        let removed = staging::cleanup_stale(&dir);
+        if removed > 0 {
+            win::log(&dir, &format!("启动时清理了 {removed} 个残留暂存文件"));
+        }
     }
     while wait_connect(&pipe, stop)? {
         let response = match handle_request(&pipe) {
@@ -266,13 +279,6 @@ fn serve(stop: &Handle) -> io::Result<()> {
     }
     win::log(&dir, "服务停止（空闲或收到停止请求）");
     Ok(())
-}
-
-/// 上次安装留下的暂存文件：没有安装进程持有时删除（被持有说明安装还在进行，删除会失败，忽略）。
-fn cleanup_stale(dir: &Path) {
-    for name in [win::PACKAGE_FILE, win::WORKER_FILE] {
-        let _ = fs::remove_file(dir.join(name));
-    }
 }
 
 /// 模拟管道客户端期间做的事；离开作用域一定恢复为 SYSTEM（恢复失败直接终止进程，不能带着别人的身份继续）。
@@ -429,17 +435,52 @@ fn read_package(file: &Handle) -> Result<Vec<u8>, Response> {
     Ok(bytes)
 }
 
-/// 把已验签的字节写成暂存目录里的 `package.msi`，再以只共享读的方式打开交给安装进程。
-fn stage_package(dir: &Path, bytes: &[u8]) -> Result<Handle, Response> {
+/// 独占打开暂存目录中的互斥锁文件（`share_mode(0)`），确保同一时间只有一个安装进程在运行。
+/// 若上次安装进程正处于收尾退出的短暂瞬间，会在 [`LOCK_RETRY_TIMEOUT`] 内短暂重试，避免误报忙；
+/// 成功返回的句柄随后继承给安装进程，由安装进程在重开 Primus 前关闭释放。
+fn acquire_worker_lock(dir: &Path) -> Result<Handle, Response> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::IntoRawHandle;
+    let path = dir.join(staging::LOCK_FILE);
+    let deadline = Instant::now() + LOCK_RETRY_TIMEOUT;
+    let mut cleared_readonly = false;
+    loop {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(&path)
+        {
+            Ok(file) => return Ok(Handle(file.into_raw_handle() as HANDLE)),
+            Err(e) => {
+                let raw = e.raw_os_error();
+                if matches!(raw, Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)) {
+                    if Instant::now() >= deadline {
+                        return Err(fail(ResponseCode::Busy, BUSY_INSTALLING_MESSAGE));
+                    }
+                    std::thread::sleep(LOCK_RETRY_INTERVAL);
+                    continue;
+                }
+                if !cleared_readonly && e.kind() == io::ErrorKind::PermissionDenied {
+                    cleared_readonly = true;
+                    staging::clear_readonly(&path);
+                    continue;
+                }
+                return Err(fail(ResponseCode::Failed, format!("无法获取安装锁：{e}")));
+            }
+        }
+    }
+}
+
+/// 把已验签的字节以 `CREATE_NEW` 写成暂存目录里的独立安装包文件，再以只共享读的方式打开交给安装进程。
+/// 每次安装使用独立文件名，不依赖删除旧安装包来判断并发，杀软扫描旧文件也不会阻塞新安装。
+fn stage_package(dir: &Path, bytes: &[u8], service_pid: u32) -> Result<(Handle, String), Response> {
     use std::io::Write;
     use std::os::windows::io::FromRawHandle;
-    let path = dir.join(win::PACKAGE_FILE);
-    // 上一次的残留：删不掉说明安装进程还持有它（安装进行中）
-    match fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err(fail(ResponseCode::Busy, "上一次更新仍在安装")),
-    }
+    let file_name = staging::next_package_name(service_pid);
+    let path = dir.join(&file_name);
     let name = wide(&path);
     // SAFETY: 名称以 NUL 结尾；CREATE_NEW：不打开任何已存在的文件（包括硬链接）
     let handle = Handle(unsafe {
@@ -463,9 +504,14 @@ fn stage_package(dir: &Path, bytes: &[u8]) -> Result<Handle, Response> {
         // SAFETY: 句柄的所有权转给 File，写完即关闭
         let mut file = unsafe { fs::File::from_raw_handle(handle.0) };
         std::mem::forget(handle);
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| fail(ResponseCode::Failed, format!("写入暂存安装包失败：{e}")))?;
+        if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            staging::remove_file_best_effort(&path);
+            return Err(fail(
+                ResponseCode::Failed,
+                format!("写入暂存安装包失败：{e}"),
+            ));
+        }
     }
     // 只读、只共享读：msiexec 可以读取，任何人都不能写入、改名或删除
     // SAFETY: 同上
@@ -481,12 +527,14 @@ fn stage_package(dir: &Path, bytes: &[u8]) -> Result<Handle, Response> {
         )
     });
     if !locked.is_valid() {
+        let err = last_error();
+        staging::remove_file_best_effort(&path);
         return Err(fail(
             ResponseCode::Failed,
-            format!("无法锁定暂存安装包：{}", last_error()),
+            format!("无法锁定暂存安装包：{err}"),
         ));
     }
-    Ok(locked)
+    Ok((locked, file_name))
 }
 
 fn install_dir() -> io::Result<PathBuf> {
@@ -516,16 +564,6 @@ fn handle_request(pipe: &Handle) -> Result<Response, Response> {
             "此版本的更新服务没有内置更新公钥",
         )
     })?;
-    let installed = win::installed_version()
-        .ok()
-        .and_then(|v| parse_version(&v))
-        .ok_or_else(|| fail(ResponseCode::Unavailable, "无法读取已安装的版本"))?;
-    if !is_newer(&request.version, &installed) {
-        return Err(fail(
-            ResponseCode::NotNewer,
-            format!("待装版本 {} 不高于已安装版本 {installed}", request.version),
-        ));
-    }
 
     let mut client_pid = 0u32;
     // SAFETY: 输出参数有效
@@ -567,9 +605,23 @@ fn handle_request(pipe: &Handle) -> Result<Response, Response> {
         .filter(|p| p.session != client_session)
         .count();
     if others > 0 {
+        return Err(fail(ResponseCode::Busy, BUSY_OTHER_USER_MESSAGE));
+    }
+
+    let (dir, _dir_locks) = win::lock_staging_dir()
+        .map_err(|e| fail(ResponseCode::Unavailable, format!("暂存目录不可用：{e}")))?;
+    // 在读取大安装包与验签之前先抢占安装互斥锁：后台确实在安装时快速返回 Busy
+    let worker_lock = acquire_worker_lock(&dir)?;
+
+    // 拿到锁后再核对已安装版本：若等待锁期间上一次安装刚完成升级，能立刻识别为 NotNewer 而不重复安装
+    let installed = win::installed_version()
+        .ok()
+        .and_then(|v| parse_version(&v))
+        .ok_or_else(|| fail(ResponseCode::Unavailable, "无法读取已安装的版本"))?;
+    if !is_newer(&request.version, &installed) {
         return Err(fail(
-            ResponseCode::Busy,
-            "其他 Windows 用户正在使用 Primus，等他们退出后再更新",
+            ResponseCode::NotNewer,
+            format!("待装版本 {} 不高于已安装版本 {installed}", request.version),
         ));
     }
 
@@ -579,32 +631,53 @@ fn handle_request(pipe: &Handle) -> Result<Response, Response> {
     verify_signature(&bytes, &request.signature, pubkey, &request.version)
         .map_err(|e| fail(ResponseCode::Signature, format!("安装包签名校验失败：{e}")))?;
 
-    let (dir, _dir_locks) = win::lock_staging_dir()
-        .map_err(|e| fail(ResponseCode::Unavailable, format!("暂存目录不可用：{e}")))?;
-    let package = stage_package(&dir, &bytes)?;
+    // 已持有独占安装锁，此时没有其他安装进程在运行：尽力清理历史残留（单个被占用文件跳过）
+    staging::cleanup_stale(&dir);
+
+    // SAFETY: 无参数
+    let service_pid = unsafe { GetCurrentProcessId() };
+    let (package, package_name) = stage_package(&dir, &bytes, service_pid)?;
     drop(bytes);
+    let package_path = dir.join(&package_name);
 
-    // 安装进程从暂存目录里的副本运行：MSI 升级时会停止服务并替换安装目录里的 PrimusUpdate.exe
-    let worker = dir.join(win::WORKER_FILE);
-    let _ = fs::remove_file(&worker);
-    fs::copy(install_dir.join("PrimusUpdate.exe"), &worker)
-        .map_err(|e| fail(ResponseCode::Failed, format!("无法准备安装进程：{e}")))?;
+    // 安装进程从暂存目录里的独立副本运行：MSI 升级时会停止服务并替换安装目录里的 PrimusUpdate.exe，
+    // 独立文件名避免上一次安装进程退出瞬间导致复制失败
+    let worker = dir.join(staging::next_worker_name(service_pid));
+    if let Err(e) = fs::copy(install_dir.join("PrimusUpdate.exe"), &worker) {
+        drop(package);
+        staging::remove_file_best_effort(&package_path);
+        return Err(fail(ResponseCode::Failed, format!("无法准备安装进程：{e}")));
+    }
+    // 若安装目录中的 exe 带只读属性，复制出的副本会继承该属性；去掉便于后续清理
+    staging::clear_readonly(&worker);
 
-    let mut inherit = vec![&package, &client];
+    let mut inherit = vec![&worker_lock, &package, &client];
     if let Some(token) = &token {
         inherit.push(token);
     }
-    for handle in &inherit {
-        win::make_inheritable(handle)
-            .map_err(|e| fail(ResponseCode::Failed, format!("无法传递句柄：{e}")))?;
+    let mut raw = Vec::with_capacity(inherit.len());
+    let mut inherit_err = None;
+    for handle in inherit {
+        if let Err(e) = win::make_inheritable(handle) {
+            inherit_err = Some(e);
+            break;
+        }
+        raw.push(handle.0);
+    }
+    if let Some(e) = inherit_err {
+        drop(package);
+        staging::remove_file_best_effort(&package_path);
+        staging::remove_file_best_effort(&worker);
+        return Err(fail(ResponseCode::Failed, format!("无法传递句柄：{e}")));
     }
     let mut command = format!(
-        "\"{}\" --worker --package {} --client {} --service-pid {} --install-dir \"{}\" --version {}",
+        "\"{}\" --worker --lock {} --package {} --package-name {} --client {} --service-pid {} --install-dir \"{}\" --version {}",
         worker.display(),
+        win::handle_arg(&worker_lock),
         win::handle_arg(&package),
+        package_name,
         win::handle_arg(&client),
-        // SAFETY: 无参数
-        unsafe { GetCurrentProcessId() },
+        service_pid,
         install_dir.display(),
         request.version,
     );
@@ -614,12 +687,21 @@ fn handle_request(pipe: &Handle) -> Result<Response, Response> {
             command.push_str(&format!(" --data-dir \"{data_dir}\""));
         }
     }
-    let raw: Vec<HANDLE> = inherit.iter().map(|h| h.0).collect();
-    let process = win::spawn(&worker, &command, &raw)
-        .map_err(|e| fail(ResponseCode::Failed, format!("无法启动安装进程：{e}")))?;
+    let process = match win::spawn(&worker, &command, &raw) {
+        Ok(process) => process,
+        Err(e) => {
+            drop(package);
+            staging::remove_file_best_effort(&package_path);
+            staging::remove_file_best_effort(&worker);
+            return Err(fail(ResponseCode::Failed, format!("无法启动安装进程：{e}")));
+        }
+    };
     // 安装进程已继承需要的句柄；服务这边的副本随函数返回关闭
     // SAFETY: 进程句柄有效；只确认它没有立即退出（参数错误等）
     if unsafe { WaitForSingleObject(process.0, 200) } == WAIT_OBJECT_0 {
+        drop(package);
+        staging::remove_file_best_effort(&package_path);
+        staging::remove_file_best_effort(&worker);
         return Err(fail(ResponseCode::Failed, "安装进程启动后立即退出"));
     }
     Ok(fail(

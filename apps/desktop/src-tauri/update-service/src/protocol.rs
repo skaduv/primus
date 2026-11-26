@@ -58,6 +58,19 @@ pub enum ResponseCode {
     Failed,
 }
 
+/// 后台已有更新安装进程在运行时的 `Busy` 应答文案（服务与薄壳共用）。
+pub const BUSY_INSTALLING_MESSAGE: &str = "后台正在完成上一次更新安装，请稍候约 30 秒后重试";
+/// 其他 Windows 会话正在使用 Primus 时的 `Busy` 应答文案。
+pub const BUSY_OTHER_USER_MESSAGE: &str = "其他 Windows 用户正在使用 Primus，等他们退出后再更新";
+
+/// 应答是否表示“后台已有更新正在安装”（兼容旧版服务的“上一次更新仍在安装”文案，区分“其他用户正在使用”）。
+pub fn is_installing_busy(response: &Response) -> bool {
+    response.code == ResponseCode::Busy
+        && (response.message == BUSY_INSTALLING_MESSAGE
+            || response.message.contains("正在完成上一次更新安装")
+            || response.message.contains("上一次更新仍在安装"))
+}
+
 /// 应答。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -423,5 +436,25 @@ mod tests {
         assert_eq!(Response::decode(&bytes).unwrap().code, ResponseCode::Failed);
         assert!(Response::decode(br#"{"code":"accepted","message":"","x":1}"#).is_err());
         assert!(Response::decode(br#"{"code":"other","message":""}"#).is_err());
+    }
+
+    #[test]
+    fn installing_busy_classification() {
+        assert!(is_installing_busy(&Response::new(
+            ResponseCode::Busy,
+            BUSY_INSTALLING_MESSAGE
+        )));
+        assert!(is_installing_busy(&Response::new(
+            ResponseCode::Busy,
+            "上一次更新仍在安装"
+        )));
+        assert!(!is_installing_busy(&Response::new(
+            ResponseCode::Busy,
+            BUSY_OTHER_USER_MESSAGE
+        )));
+        assert!(!is_installing_busy(&Response::new(
+            ResponseCode::Failed,
+            BUSY_INSTALLING_MESSAGE
+        )));
     }
 }

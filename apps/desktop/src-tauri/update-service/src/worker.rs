@@ -1,13 +1,13 @@
-//! 安装进程：由服务从暂存目录里的副本启动（SYSTEM），继承三个句柄——只共享读的暂存安装包、请求者进程
-//! （SYNCHRONIZE）、按需的请求者主令牌。依次：
+//! 安装进程：由服务从暂存目录里的独立副本启动（SYSTEM），继承四个句柄——独占的安装互斥锁 `worker.lock`、
+//! 只共享读的暂存安装包、请求者进程（SYNCHRONIZE）、按需的请求者主令牌。依次：
 //! 1. 等请求者退出（最多 [`CLIENT_EXIT_TIMEOUT`]；超时说明它没有退出，放弃本次安装）。
 //! 2. 等安装目录下的进程全部结束（其他 Windows 会话里还开着 Primus、Core 的 node.exe 还没退干净等），
 //!    最多 [`OTHERS_TIMEOUT`]；仍有进程就放弃本次安装（安装包保留在请求者那里，下次再试）。
-//! 3. `msiexec /i package.msi /quiet /norestart …`，另一个安装正在进行（1618）时稍后重试。
-//! 4. 关闭并删除暂存安装包；需要重开时以请求者身份在其会话中重新打开 Primus（安装失败也重开旧版本）。
+//! 3. `msiexec /i <暂存安装包> /quiet /norestart …`，另一个安装正在进行（1618）时稍后重试。
+//! 4. 关闭并尽力删除暂存安装包、释放互斥锁 `worker.lock`；需要重开时再以请求者身份在其会话中重新打开 Primus
+//!    （安装失败也重开旧版本）。
 
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use primus_update::msiexec::{Outcome, install_params};
 use primus_update::pipe::{Handle, last_error};
 use primus_update::protocol::{relaunch_command_line, validate_local_path};
+use primus_update::staging;
 use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::Threading::{
@@ -24,14 +25,16 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::win::{self, wide};
 
-const CLIENT_EXIT_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+const CLIENT_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 const OTHERS_TIMEOUT: Duration = Duration::from_secs(30);
 const MSIEXEC_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const BUSY_RETRIES: u32 = 5;
 const BUSY_DELAY: Duration = Duration::from_secs(15);
 
 struct Args {
+    lock: Handle,
     package: Handle,
+    package_name: String,
     client: Handle,
     /// 拉起本进程的服务：服务应答后还会空闲运行一段时间，它的映像也在安装目录下，不算“仍在运行的程序”
     /// （msiexec 的 ServiceControl 会先停止它）
@@ -43,7 +46,9 @@ struct Args {
 }
 
 fn parse(args: &[OsString]) -> Result<Args, String> {
+    let mut lock = None;
     let mut package = None;
+    let mut package_name = None;
     let mut client = None;
     let mut service_pid = None;
     let mut install_dir = None;
@@ -56,7 +61,14 @@ fn parse(args: &[OsString]) -> Result<Args, String> {
         let value = iter.next().ok_or(format!("{key} 缺少值"))??;
         let handle = || win::parse_handle(value).ok_or(format!("{key} 不是句柄"));
         match key {
+            "--lock" => lock = Some(handle()?),
             "--package" => package = Some(handle()?),
+            "--package-name" => {
+                if !staging::is_valid_package_name(value) {
+                    return Err(format!("--package-name 不合法：{value}"));
+                }
+                package_name = Some(value.to_owned());
+            }
             "--client" => client = Some(handle()?),
             "--service-pid" => {
                 service_pid = Some(value.parse().map_err(|_| "--service-pid 不是进程 ID")?);
@@ -75,7 +87,9 @@ fn parse(args: &[OsString]) -> Result<Args, String> {
         }
     }
     Ok(Args {
+        lock: lock.ok_or("缺少 --lock")?,
         package: package.ok_or("缺少 --package")?,
+        package_name: package_name.ok_or("缺少 --package-name")?,
         client: client.ok_or("缺少 --client")?,
         service_pid: service_pid.ok_or("缺少 --service-pid")?,
         install_dir: install_dir.ok_or("缺少 --install-dir")?,
@@ -121,11 +135,22 @@ pub fn run(args: &[OsString]) -> i32 {
         }
     };
     let code = install(&dir, &args);
-    drop(args.package);
-    let _ = fs::remove_file(dir.join(win::PACKAGE_FILE));
+    let package_path = dir.join(&args.package_name);
+    let Args {
+        lock,
+        package,
+        token,
+        install_dir,
+        data_dir,
+        ..
+    } = args;
+    drop(package);
+    staging::remove_file_best_effort(&package_path);
+    // 先释放互斥锁再重新打开 Primus：避免新启动的 Primus 立即发安装请求时与本进程的锁竞争
+    drop(lock);
     // 请求者没有退出（3）时它仍在运行，不再打开第二个
-    if let Some(token) = args.token.as_ref().filter(|_| code != 3) {
-        relaunch(&dir, token, &args.install_dir, args.data_dir.as_deref());
+    if let Some(token) = token.as_ref().filter(|_| code != 3) {
+        relaunch(&dir, token, &install_dir, data_dir.as_deref());
     }
     code
 }
@@ -173,8 +198,8 @@ fn install(dir: &Path, args: &Args) -> i32 {
     }
 
     let msiexec = win::system_dir().join("msiexec.exe");
-    let package = dir.join(win::PACKAGE_FILE);
-    let log = dir.join(win::MSI_LOG_FILE);
+    let package = dir.join(&args.package_name);
+    let log = dir.join(staging::MSI_LOG_FILE);
     let params = install_params(&package.to_string_lossy(), &log.to_string_lossy());
     let command = format!("\"{}\" {params}", msiexec.display());
     for attempt in 1..=BUSY_RETRIES {
