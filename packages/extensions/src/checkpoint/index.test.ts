@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -321,6 +329,42 @@ describe("primus-checkpoint", () => {
     await broken.emit("session_start", {}, b.ctx);
     await expect(turn(broken, b, () => write("a.txt", "c\n"))).resolves.toBeUndefined();
     expect(b.changes()).toMatchObject({ available: false, reason: "error" });
+  });
+
+  it("工作区含 .gitattributes（text eol=crlf）时保留原始 CRLF 字节并正常输出文本 Diff，已有影子仓库也会补写属性", async () => {
+    write(".gitattributes", "* text eol=crlf\n");
+    write("crlf.txt", "line1\r\nline2\r\n");
+    const f = fakePi();
+    checkpoint(f.pi, { env });
+    const c = makeCtx();
+    await f.emit("session_start", {}, c.ctx);
+    await turn(f, c, () => write("crlf.txt", "line1\r\nchanged\r\n"));
+
+    await f.command(CHANGE_DIFF_COMMAND, "crlf.txt", c.ctx);
+    const diff = c.widgets.get(CHANGE_DIFF_WIDGET) as ChangeDiffData;
+    expect(diff.binary).toBeFalsy();
+    expect(diff.diff).toContain("-line2");
+    expect(diff.diff).toContain("+changed");
+
+    await f.command(REVERT_FILE_COMMAND, "crlf.txt", c.ctx);
+    expect(readFileSync(join(ws, "crlf.txt"))).toEqual(Buffer.from("line1\r\nline2\r\n"));
+
+    // 模拟旧版本留下的影子仓库（HEAD 已存在但缺少 info/attributes）：新实例应补写属性文件
+    const repoDir = join(root, "data", "users", "S-1", "checkpoints");
+    const [hash] = readdirSync(repoDir);
+    if (!hash) throw new Error("缺少影子仓库目录");
+    const attrs = join(repoDir, hash, "info", "attributes");
+    rmSync(attrs);
+    expect(existsSync(attrs)).toBe(false);
+
+    const f2 = fakePi();
+    checkpoint(f2.pi, { env });
+    const c2 = makeCtx("sess-2");
+    await f2.emit("session_start", {}, c2.ctx);
+    await turn(f2, c2, () => write("crlf.txt", "line1\r\nsecond\r\n"));
+    expect(existsSync(attrs)).toBe(true);
+    await f2.command(REVERT_FILE_COMMAND, "crlf.txt", c2.ctx);
+    expect(readFileSync(join(ws, "crlf.txt"))).toEqual(Buffer.from("line1\r\nline2\r\n"));
   });
 
   it("API 不完整时不注册", () => {

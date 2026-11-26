@@ -267,25 +267,47 @@ fn remove_retrying(path: &Path, dir: bool) -> std::io::Result<()> {
 /// 尽力而为：返回出错的路径与原因，不影响会话删除本身。
 pub(crate) fn remove_session_data(artifacts: &Path, checkpoints: &Path, id: &str) -> Vec<String> {
     let mut errors = Vec::new();
-    let mut remove = |path: PathBuf, dir: bool| {
+    let remove = |errors: &mut Vec<String>, path: PathBuf, dir: bool| {
         if let Err(e) = remove_retrying(&path, dir) {
             errors.push(format!("{}：{e}", path.display()));
         }
     };
     if let Some(name) = subagent_dir_name(id) {
-        remove(subagents_dir(artifacts).join(name), true);
+        remove(&mut errors, subagents_dir(artifacts).join(name), true);
     }
     let key = checkpoint_key(id);
-    if let Ok(entries) = fs::read_dir(checkpoints) {
-        for entry in entries.flatten() {
-            let repo = entry.path();
-            // 只处理真实目录（不跟随符号链接 / 目录联接）
-            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                continue;
+    match fs::read_dir(checkpoints) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(e) => {
+                        errors.push(format!("{}：{e}", checkpoints.display()));
+                        continue;
+                    }
+                };
+                let repo = entry.path();
+                // 只处理真实目录（不跟随符号链接 / 目录联接）
+                let is_dir = match entry.file_type() {
+                    Ok(t) => t.is_dir(),
+                    Err(e) => {
+                        errors.push(format!("{}：{e}", repo.display()));
+                        continue;
+                    }
+                };
+                if !is_dir {
+                    continue;
+                }
+                remove(
+                    &mut errors,
+                    repo.join("refs").join("primus").join(&key),
+                    true,
+                );
+                remove(&mut errors, repo.join("primus-index").join(&key), false);
             }
-            remove(repo.join("refs").join("primus").join(&key), true);
-            remove(repo.join("primus-index").join(&key), false);
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => errors.push(format!("{}：{e}", checkpoints.display())),
     }
     errors
 }
@@ -335,6 +357,12 @@ mod cleanup_tests {
         assert!(repo.join("primus-index/s2").exists());
         // 再删一次（都不存在）不报错；没有检查点目录也不报错
         assert!(remove_session_data(&artifacts, &tmp.join("none"), "s1").is_empty());
+        // 检查点路径存在但不可按目录读取（非 NotFound）时应记录错误
+        let bad_checkpoints = tmp.join("not-a-dir");
+        fs::write(&bad_checkpoints, b"x").unwrap();
+        let errs = remove_session_data(&artifacts, &bad_checkpoints, "s1");
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("not-a-dir"));
         fs::remove_dir_all(&tmp).unwrap();
     }
 }

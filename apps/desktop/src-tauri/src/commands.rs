@@ -633,35 +633,58 @@ pub(crate) fn session_delete(
     paths: State<'_, DataPaths>,
     session_path: String,
 ) -> Result<(), CoreCommandError> {
-    // 会话 ID 在删除前取（删除后文件头读不到）：用来连带删除子 Agent 的子会话与检查点引用
-    let id = index
-        .session_id(&session_path)
-        .ok()
-        .flatten()
-        .or_else(|| crate::session_index::session_file_id(Path::new(&session_path)));
-    delete_session(
+    delete_session_and_data(
         &sessions,
         &index,
         &notifier,
+        &paths.artifacts_dir(),
+        &paths.checkpoints_dir(),
         &session_path,
         |key| {
             supervisor.stop(key);
         },
         remove_file_retrying,
-    )?;
-    // 会话的 Core 已在 delete_session 里结束：连带删除 artifacts/subagents/<会话>/ 与检查点引用（尽力而为）
+    )
+}
+
+/// 删除会话文件、索引条目，并在确认没有其他打开或已索引主会话继续引用同一会话 ID 时连带清理附属数据。
+#[allow(clippy::too_many_arguments)]
+fn delete_session_and_data<S: BatchSink + Clone>(
+    sessions: &Sessions<S>,
+    index: &SessionIndex,
+    notifier: &IndexNotifier,
+    artifacts: &Path,
+    checkpoints: &Path,
+    session_path: &str,
+    stop: impl FnMut(&str),
+    remove: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), CoreCommandError> {
+    // 会话 ID 在删除前取（删除后文件头读不到）：用来连带删除子 Agent 的子会话与检查点引用
+    let id = index
+        .session_id(session_path)
+        .ok()
+        .flatten()
+        .or_else(|| crate::session_index::session_file_id(Path::new(session_path)));
+    delete_session(sessions, index, notifier, session_path, stop, remove)?;
+    // 只有确认没有其他打开中或仍在索引里的主会话使用同一 ID（如删除复制出的副本，原会话仍保留）时才清理附属数据
     if let Some(id) = id {
-        if let Some(name) = crate::subagents::subagent_dir_name(&id)
-            && let Err(e) = index.remove_subagents_of(&name)
-        {
-            eprintln!("删除会话 {id} 的子 Agent 索引失败：{e}");
-        }
-        for e in crate::subagents::remove_session_data(
-            &paths.artifacts_dir(),
-            &paths.checkpoints_dir(),
-            &id,
-        ) {
-            eprintln!("删除会话 {id} 的附属数据失败：{e}");
+        let still_referenced = sessions.has_session_with_id(&id)
+            || match index.has_main_session_id(&id) {
+                Ok(exists) => exists,
+                Err(e) => {
+                    eprintln!("检查会话 {id} 是否仍被引用失败，跳过附属数据清理：{e}");
+                    true
+                }
+            };
+        if !still_referenced {
+            if let Some(name) = crate::subagents::subagent_dir_name(&id)
+                && let Err(e) = index.remove_subagents_of(&name)
+            {
+                eprintln!("删除会话 {id} 的子 Agent 索引失败：{e}");
+            }
+            for e in crate::subagents::remove_session_data(artifacts, checkpoints, &id) {
+                eprintln!("删除会话 {id} 的附属数据失败：{e}");
+            }
         }
     }
     notifier.notify();
@@ -1179,16 +1202,38 @@ mod tests {
 
         #[test]
         fn deleting_a_copy_keeps_the_new_session_open() {
-            // 副本保留原文件头的会话 ID `x`，但不是 Core 为新会话 `x` 建的文件：删除副本不关闭那个新会话
-            let (_tmp, dir, index, sessions) = setup();
+            // 副本保留原文件头的会话 ID `x`，但不是 Core 为新会话 `x` 建的文件：
+            // 删除副本既不关闭那个新会话，也不清理仍由原会话使用的子 Agent 索引、子会话目录与检查点引用
+            let (tmp, dir, index, sessions) = setup();
+            let artifacts = tmp.0.join("artifacts");
+            let checkpoints = tmp.0.join("checkpoints");
+            let subagents = crate::subagents::subagents_dir(&artifacts);
+            let index = index.with_subagents_dir(&subagents);
+
             let copy = write_session(&dir, "copy.jsonl");
+            let sub_dir = subagents.join("x");
+            std::fs::create_dir_all(&sub_dir).unwrap();
+            let sub_file = sub_dir.join("c1.jsonl");
+            std::fs::write(
+                &sub_file,
+                "{\"type\":\"session\",\"version\":3,\"id\":\"c1\",\"timestamp\":\"2026-11-03T00:00:00.000Z\",\"cwd\":\"C:\\\\w\"}\n",
+            )
+            .unwrap();
+            let repo = checkpoints.join("repo1");
+            std::fs::create_dir_all(repo.join("refs/primus/x")).unwrap();
+            std::fs::write(repo.join("refs/primus/x/head"), b"abc\n").unwrap();
+            std::fs::create_dir_all(repo.join("primus-index")).unwrap();
+            std::fs::write(repo.join("primus-index/x"), b"idx").unwrap();
+
             index.sync_all().unwrap();
             sessions.insert_idle_for_test("s1", None, Some("x"), NoSink);
             let stopped = std::cell::RefCell::new(Vec::new());
-            delete_session(
+            delete_session_and_data(
                 &sessions,
                 &index,
                 &IndexNotifier::default(),
+                &artifacts,
+                &checkpoints,
                 &copy,
                 |k| stopped.borrow_mut().push(k.to_owned()),
                 |p| std::fs::remove_file(p),
@@ -1197,6 +1242,55 @@ mod tests {
             assert!(stopped.borrow().is_empty());
             assert!(!Path::new(&copy).exists());
             assert!(sessions.session_id("s1").is_some());
+            assert!(sub_file.exists(), "副本删除不得清理原会话的子会话文件");
+            assert!(
+                repo.join("refs/primus/x/head").exists(),
+                "副本删除不得清理原会话的检查点引用"
+            );
+            assert!(
+                repo.join("primus-index/x").exists(),
+                "副本删除不得清理原会话的检查点索引"
+            );
+            assert!(
+                index
+                    .session_id(&sub_file.to_string_lossy())
+                    .unwrap()
+                    .is_some(),
+                "副本删除不得清理原会话的子 Agent 索引"
+            );
+
+            // 删除唯一主会话（关闭原会话并删除其真实会话文件）时应连带清理全部附属数据
+            let real = write_session(&dir, "2026-11-03T00-00-00-000Z_x.jsonl");
+            index.sync_all().unwrap();
+            delete_session_and_data(
+                &sessions,
+                &index,
+                &IndexNotifier::default(),
+                &artifacts,
+                &checkpoints,
+                &real,
+                |k| stopped.borrow_mut().push(k.to_owned()),
+                |p| std::fs::remove_file(p),
+            )
+            .unwrap();
+            assert_eq!(stopped.borrow().as_slice(), ["s1"]);
+            assert!(!Path::new(&real).exists());
+            assert!(!sub_dir.exists(), "删除唯一主会话应清理子会话目录");
+            assert!(
+                !repo.join("refs/primus/x").exists(),
+                "删除唯一主会话应清理检查点引用"
+            );
+            assert!(
+                !repo.join("primus-index/x").exists(),
+                "删除唯一主会话应清理检查点索引"
+            );
+            assert!(
+                index
+                    .session_id(&sub_file.to_string_lossy())
+                    .unwrap()
+                    .is_none(),
+                "删除唯一主会话应清理子 Agent 索引"
+            );
         }
 
         #[test]

@@ -175,18 +175,29 @@ export class CheckpointStore {
     return (await this.git(args, { timeoutMs })).stdout.toString("utf8");
   }
 
-  /** 影子仓库不存在时建一个裸仓库并写入排除规则 */
+  private attributesReady = false;
+
+  /** 影子仓库不存在时建一个裸仓库并写入排除规则；已有仓库也会补写属性覆盖工作区 .gitattributes */
   private async ensureRepo(): Promise<void> {
     await mkdir(join(this.opts.gitDir, "primus-index"), { recursive: true });
-    if (existsSync(join(this.opts.gitDir, "HEAD"))) return;
-    await mkdir(this.opts.gitDir, { recursive: true });
-    await this.git(["init", "--bare", "--quiet", this.opts.gitDir], { bare: true });
-    await mkdir(join(this.opts.gitDir, "info"), { recursive: true });
-    await writeFile(
-      join(this.opts.gitDir, "info", "exclude"),
-      `# Primus 检查点：工作区的 .gitignore 之外再排除这些\n${DEFAULT_EXCLUDES.join("\n")}\n`,
-    );
-    await writeFile(join(this.opts.gitDir, "primus-workspace"), `${this.opts.workTree}\n`);
+    if (!existsSync(join(this.opts.gitDir, "HEAD"))) {
+      await mkdir(this.opts.gitDir, { recursive: true });
+      await this.git(["init", "--bare", "--quiet", this.opts.gitDir], { bare: true });
+      await mkdir(join(this.opts.gitDir, "info"), { recursive: true });
+      await writeFile(
+        join(this.opts.gitDir, "info", "exclude"),
+        `# Primus 检查点：工作区的 .gitignore 之外再排除这些\n${DEFAULT_EXCLUDES.join("\n")}\n`,
+      );
+      await writeFile(join(this.opts.gitDir, "primus-workspace"), `${this.opts.workTree}\n`);
+    }
+    if (!this.attributesReady) {
+      await mkdir(join(this.opts.gitDir, "info"), { recursive: true });
+      await writeFile(
+        join(this.opts.gitDir, "info", "attributes"),
+        "# Primus 检查点：覆盖工作区 .gitattributes 的行尾与过滤转换，保留原始字节；不用 -text 以保证 diff() 输出文本差异\n* !text !eol -filter -ident -working-tree-encoding\n",
+      );
+      this.attributesReady = true;
+    }
   }
 
   private async resolveRef(ref: string): Promise<string | undefined> {

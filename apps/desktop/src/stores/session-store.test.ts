@@ -416,6 +416,14 @@ describe("会话 store：流式消息重建（第 7.4 节）", () => {
     ]);
     expect(s1.changes?.files.map((f) => f.path)).toEqual(["a.ts", "b.ts"]);
     expect(s1.changeDiff?.path).toBe("b.ts");
+    // 同一路径仍在更新后的清单里时，旧 Diff 也应失效以便视图重新拉取
+    const s1b = applyChunks(s1, [
+      {
+        records: [widget("primus:changes", { available: true, files, checkpoints: [] })],
+        gap: false,
+      },
+    ]);
+    expect(s1b.changeDiff).toBeUndefined();
     const s2 = applyChunks(s1, [
       {
         records: [

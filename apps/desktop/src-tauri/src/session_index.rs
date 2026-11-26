@@ -435,6 +435,19 @@ impl SessionIndex {
             .optional()?)
     }
 
+    /// 索引中是否仍有主会话使用该会话 ID（删除会话副本时据此避免误清原会话的附属数据）。
+    pub(crate) fn has_main_session_id(&self, id: &str) -> Result<bool, IndexError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT 1 FROM sessions WHERE kind = 'main' AND id = ?1 LIMIT 1",
+                [id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     /// 设置或取消归档。会话不在索引中时返回 false。
     pub(crate) fn set_archived(&self, path: &str, archived: bool) -> Result<bool, IndexError> {
         let conn = self.conn();

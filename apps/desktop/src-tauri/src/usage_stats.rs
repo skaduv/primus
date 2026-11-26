@@ -691,7 +691,12 @@ fn query_calls_at(
                         s.kind = 'subagent'
                  FROM usage_events u JOIN sessions s ON s.path = u.path
                  LEFT JOIN sessions p
-                   ON s.kind = 'subagent' AND p.kind = 'main' AND p.id = s.parent_session_id
+                   ON p.path = (
+                     SELECT p2.path FROM sessions p2
+                     WHERE s.kind = 'subagent' AND p2.kind = 'main' AND p2.id = s.parent_session_id
+                     ORDER BY p2.updated_at DESC, p2.path DESC
+                     LIMIT 1
+                   )
                  WHERE u.timestamp >= ?1 AND u.timestamp < ?2 AND u.turns > 0
                  ORDER BY u.timestamp DESC, u.path DESC, u.entry_id DESC LIMIT ?3 OFFSET ?4",
             )?;
@@ -992,6 +997,47 @@ mod tests {
             by_model,
             vec![(true, None), (true, Some("s1")), (false, Some("s1"))]
         );
+    }
+
+    #[test]
+    fn duplicate_main_session_id_does_not_duplicate_subagent_calls() {
+        let dir = TempDir::new();
+        let sessions = dir.0.join("sessions");
+        let subagents = dir.0.join("subagents");
+        let at = time("2026-11-24T03:00:00.000Z");
+        let usage = json!({ "input": 100, "output": 50, "totalTokens": 150 });
+        let write = |path: std::path::PathBuf, id: &str, msg: Option<Value>| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let header = json!({
+                "type": "session",
+                "version": 3,
+                "id": id,
+                "timestamp": "2026-11-24T02:00:00.000Z",
+                "cwd": "E:\\work",
+            });
+            let mut text = format!("{header}\n");
+            if let Some(m) = msg {
+                text.push_str(&format!("{m}\n"));
+            }
+            std::fs::write(path, text).unwrap();
+        };
+        // 两个主会话文件共用同一会话 ID "p1"（原文件 + 副本）
+        write(sessions.join("orig.jsonl"), "p1", None);
+        write(sessions.join("copy.jsonl"), "p1", None);
+        write(
+            subagents.join("p1").join("t1.jsonl"),
+            "c1",
+            Some(message("m1", "gw/m", at, "stop", usage)),
+        );
+        let index = SessionIndex::open_in_memory(&sessions)
+            .unwrap()
+            .with_subagents_dir(&subagents);
+        assert!(index.sync_all().unwrap());
+        let page = calls(&index, UsageRange::All, None, 0);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.calls.len(), 1);
+        assert!(page.calls[0].subagent);
+        assert_eq!(page.calls[0].session.as_ref().unwrap().id, "p1");
     }
 
     #[test]

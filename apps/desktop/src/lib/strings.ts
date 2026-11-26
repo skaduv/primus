@@ -827,6 +827,7 @@ export const strings = {
           medium: "中",
           high: "高",
           xhigh: "极高",
+          max: "最高",
         },
         concurrency: "每个会话同时运行",
         concurrencyHint:

@@ -963,17 +963,16 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
           return;
         }
         const scenario = promptScenario(message, now());
-        // 第一轮普通对话结束前演示变更清单（与扩展一样在 turn_end 时推送，先于 agent_end；之后只在撤销时变化）
+        // 第一轮普通对话初始化示例变更清单；后续普通对话也推送当前清单（与扩展 turn_end 行为一致），
+        // 避免首次推送在 abort / coreRestart 时被丢弃后无法补发，同时保留撤销后的空数组
         const records = [...scenario.records];
-        if (s.changes === undefined) {
-          s.changes = MOCK_CHANGED_FILES.map((f) => ({ ...f }));
-          const end = records.findIndex((r) => r.type === "agent_end");
-          records.splice(
-            end < 0 ? records.length : end,
-            0,
-            widget(CHANGES_WIDGET, "changes", mockChanges(s.changes)),
-          );
-        }
+        s.changes ??= MOCK_CHANGED_FILES.map((f) => ({ ...f }));
+        const end = records.findIndex((r) => r.type === "agent_end");
+        records.splice(
+          end < 0 ? records.length : end,
+          0,
+          widget(CHANGES_WIDGET, "changes", mockChanges(s.changes)),
+        );
         emit(s, respond(cmd, { disposition: "started" }), ...records);
         return;
       }

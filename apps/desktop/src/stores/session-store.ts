@@ -370,9 +370,8 @@ function applyChangesWidget(draft: SessionState, key: string, lines: string[] | 
             checkpoints: Array.isArray(d.checkpoints) ? d.checkpoints : [],
           }
         : undefined;
-    // 文件已不在变更清单里（撤销了）时，它的 Diff 也不再有效
-    if (draft.changeDiff && !draft.changes?.files.some((f) => f.path === draft.changeDiff?.path))
-      draft.changeDiff = undefined;
+    // 清单更新时快照或文件内容可能已变化：使旧 Diff 失效，由已展开的视图重新请求最新 Diff
+    draft.changeDiff = undefined;
     return;
   }
   const d = data as Partial<ChangeDiffData> | undefined;

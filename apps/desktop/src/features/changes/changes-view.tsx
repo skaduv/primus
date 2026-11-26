@@ -5,11 +5,12 @@
 import {
   CHANGE_DIFF_COMMAND,
   type ChangedFile,
+  type ChangesData,
   RESTORE_BASE,
   RESTORE_COMMAND,
   REVERT_FILE_COMMAND,
 } from "@primus/protocol";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { FileIcon, Icon } from "@/components/icons";
 import {
   GlassDialog,
@@ -26,6 +27,8 @@ import { cn } from "@/lib/utils";
 import { useChangesStore } from "./changes-store";
 
 const t = strings.changes;
+
+type RevertTarget = { kind: "file"; path: string; owner: string } | { kind: "all"; owner: string };
 
 const STATUS_CLASS: Record<ChangedFile["status"], string> = {
   added: "text-success",
@@ -81,24 +84,25 @@ function FileRow({
   return (
     <li className="flex flex-col">
       <div className="group flex items-center gap-1 rounded-md px-1 py-0.5 hover:bg-hover">
-        <button
-          type="button"
-          onClick={onToggle}
-          aria-expanded={open}
-          title={open ? t.hideDiff : t.showDiff}
-          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md py-0.5 text-left text-xs outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-        >
-          <Icon
-            name="chevron-right"
-            size="xs"
-            className={cn("shrink-0 text-muted transition-[rotate]", open && "rotate-90")}
-          />
-          <FileIcon name={fileIconForName(name)} size="sm" className="shrink-0" />
-          <span className={cn("truncate text-fg", file.status === "deleted" && "line-through")}>
-            {name}
-          </span>
-          {dir && <span className="truncate text-2xs text-muted">{dir}</span>}
-        </button>
+        <Tooltip content={open ? t.hideDiff : t.showDiff}>
+          <button
+            type="button"
+            onClick={onToggle}
+            aria-expanded={open}
+            className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md py-0.5 text-left text-xs outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+          >
+            <Icon
+              name="chevron-right"
+              size="xs"
+              className={cn("shrink-0 text-muted transition-[rotate]", open && "rotate-90")}
+            />
+            <FileIcon name={fileIconForName(name)} size="sm" className="shrink-0" />
+            <span className={cn("truncate text-fg", file.status === "deleted" && "line-through")}>
+              {name}
+            </span>
+            {dir && <span className="truncate text-2xs text-muted">{dir}</span>}
+          </button>
+        </Tooltip>
         <span className={cn("shrink-0 text-2xs", STATUS_CLASS[file.status])}>{t[file.status]}</span>
         {file.binary ? (
           <span className="shrink-0 text-2xs text-muted">{t.binary}</span>
@@ -108,7 +112,7 @@ function FileRow({
             <span className="text-danger">−{file.deletions ?? 0}</span>
           </span>
         )}
-        <Tooltip content={canRevert ? t.revert : t.busy}>
+        <Tooltip content={canRevert ? t.revert : t.busy} wrap>
           <button
             type="button"
             onClick={onRevert}
@@ -132,17 +136,19 @@ function ConfirmRevert({
   onCancel,
   onConfirm,
 }: {
-  target: string | null;
+  target: RevertTarget | null;
   count: number;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
-  const all = target === RESTORE_BASE;
+  const all = target?.kind === "all";
   return (
     <GlassDialog open={target !== null} onOpenChange={(o) => !o && onCancel()}>
       <GlassDialogContent>
         <GlassDialogTitle>
-          {all ? t.revertAllTitle : fill(t.revertTitle, { path: target ?? "" })}
+          {all
+            ? t.revertAllTitle
+            : fill(t.revertTitle, { path: target?.kind === "file" ? target.path : "" })}
         </GlassDialogTitle>
         <GlassDialogDescription>
           {all ? fill(t.revertAllDescription, { n: count }) : t.revertDescription}
@@ -172,8 +178,28 @@ export function ChangesView() {
   const run = useChangesStore((s) => s.run);
   const owner = useChangesStore((s) => s.owner);
   const [open, setOpen] = useState<string | null>(null);
-  /** 等待确认的撤销：文件路径，或 RESTORE_BASE（全部） */
-  const [pending, setPending] = useState<string | null>(null);
+  /** 等待确认的撤销目标（带所属会话，避免切换会话后作用到新会话） */
+  const [pending, setPending] = useState<RevertTarget | null>(null);
+  const requestedRef = useRef<{ owner?: string; data?: ChangesData; path: string } | null>(null);
+
+  // 切换会话（或会话清空）时清掉展开与待确认状态
+  useEffect(() => {
+    void owner;
+    setOpen(null);
+    setPending(null);
+    requestedRef.current = null;
+  }, [owner]);
+
+  const openInList = !!open && !!data?.available && data.files.some((f) => f.path === open);
+  // 展开文件或清单更新（使旧 Diff 失效）时请求最新 Diff；同一快照下不重复请求
+  useEffect(() => {
+    if (!owner || !open || !openInList || !run) return;
+    const prev = requestedRef.current;
+    if (prev && prev.owner === owner && prev.data === data && prev.path === open) return;
+    if (useChangesStore.getState().diff?.path === open) return;
+    requestedRef.current = { owner, data, path: open };
+    void run(CHANGE_DIFF_COMMAND, open);
+  }, [owner, open, openInList, data, run]);
 
   if (!owner) return <Empty>{t.noSession}</Empty>;
   if (!data) return <Empty>{run ? t.loading : t.noSession}</Empty>;
@@ -182,17 +208,19 @@ export function ChangesView() {
   const toggle = (path: string) => {
     if (open === path) {
       setOpen(null);
+      requestedRef.current = null;
       return;
     }
+    requestedRef.current = null;
     setOpen(path);
-    void run?.(CHANGE_DIFF_COMMAND, path);
   };
+  const activePending = pending?.owner === owner ? pending : null;
   const confirm = () => {
-    const target = pending;
+    const target = activePending;
     setPending(null);
     if (!target || !run) return;
-    if (target === RESTORE_BASE) void run(RESTORE_COMMAND, RESTORE_BASE);
-    else void run(REVERT_FILE_COMMAND, target);
+    if (target.kind === "all") void run(RESTORE_COMMAND, RESTORE_BASE);
+    else void run(REVERT_FILE_COMMAND, target.path);
   };
 
   return (
@@ -211,7 +239,7 @@ export function ChangesView() {
                 file={f}
                 open={open === f.path}
                 onToggle={() => toggle(f.path)}
-                onRevert={() => setPending(f.path)}
+                onRevert={() => setPending({ kind: "file", path: f.path, owner })}
                 canRevert={canRevert}
               />
             ))}
@@ -223,15 +251,16 @@ export function ChangesView() {
           )}
           <div className="flex items-center justify-between gap-2 px-1">
             <p className="text-2xs text-muted">{t.limits}</p>
-            <button
-              type="button"
-              onClick={() => setPending(RESTORE_BASE)}
-              disabled={!canRevert}
-              title={canRevert ? undefined : t.busy}
-              className="shrink-0 rounded-full border border-border px-2.5 py-0.5 text-2xs text-fg outline-none transition-colors hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-40"
-            >
-              {t.revertAll}
-            </button>
+            <Tooltip content={canRevert ? undefined : t.busy} wrap>
+              <button
+                type="button"
+                onClick={() => setPending({ kind: "all", owner })}
+                disabled={!canRevert}
+                className="shrink-0 rounded-full border border-border px-2.5 py-0.5 text-2xs text-fg outline-none transition-colors hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-40"
+              >
+                {t.revertAll}
+              </button>
+            </Tooltip>
           </div>
         </>
       )}
@@ -251,7 +280,7 @@ export function ChangesView() {
         </p>
       )}
       <ConfirmRevert
-        target={pending}
+        target={activePending}
         count={data.files.length}
         onCancel={() => setPending(null)}
         onConfirm={confirm}

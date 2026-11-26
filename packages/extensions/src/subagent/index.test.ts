@@ -233,9 +233,11 @@ describe("工具函数", () => {
     expect(transcriptPath({}, "s", "c")).toBeUndefined();
     expect(safeName("..")).toBe("..".replace(/[^A-Za-z0-9._-]/g, "_"));
   });
-  it("nameOf 取 name 或任务首行，最长 24 字", () => {
+  it("nameOf 取 name 或任务首行，去掉全角冒号，最长 24 字", () => {
     expect(nameOf(" 查调用点 ", "x")).toBe("查调用点");
-    expect(nameOf(undefined, "第一行\n第二行")).toBe("第一行");
+    expect(nameOf("调查：配置", "x")).toBe("调查配置");
+    expect(nameOf(undefined, "第一行：细节\n第二行")).toBe("第一行细节");
+    expect(nameOf("：：", "x")).toBe("子 Agent");
     expect([...nameOf(undefined, "字".repeat(40))]).toHaveLength(24);
   });
   it("stepSummary", () => {

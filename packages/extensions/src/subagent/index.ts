@@ -97,10 +97,10 @@ export function transcriptPath(
   );
 }
 
-/** 没给 name 时取任务首行 */
+/** 没给 name 时取任务首行；去掉全角冒号“：”，避免确认卡片按来源前缀拆分时误截断（见 splitSubagentTitle） */
 export function nameOf(name: unknown, task: string): string {
   const n = typeof name === "string" ? name.trim() : "";
-  const base = n || (task.split(/\r?\n/)[0] ?? "").trim();
+  const base = (n || (task.split(/\r?\n/)[0] ?? "").trim()).replace(/：/g, "").trim();
   return [...base].slice(0, NAME_MAX_CHARS).join("") || TEXT.label;
 }
 

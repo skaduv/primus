@@ -97,4 +97,71 @@ describe("ChangesView", () => {
     expect(diffLineClass("-a")).toBe("text-danger");
     expect(diffLineClass(" a")).toBe("text-fg/80");
   });
+
+  it("名为 base 的文件撤销执行单文件撤销而非撤销全部，且无原生 title 属性", async () => {
+    const run = vi.fn(async () => true);
+    useChangesStore.setState({
+      owner: "t1",
+      run,
+      data: {
+        available: true,
+        files: [{ path: "base", status: "modified", additions: 1, deletions: 1 }],
+        checkpoints: [{ id: "c1", at: 1 }],
+      },
+    });
+    const { container } = render(<ChangesView />);
+    expect(container.querySelector("[title]")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: `${t.revert} base` }));
+    expect(await screen.findByText(t.revertDescription)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: t.confirm }));
+    expect(run).toHaveBeenCalledWith("primus-revert-file", "base");
+  });
+
+  it("撤销确认打开时切换会话会关闭确认框，不作用到新会话", async () => {
+    const run1 = vi.fn(async () => true);
+    const run2 = vi.fn(async () => true);
+    useChangesStore.setState({ owner: "t1", data: DATA, run: run1 });
+    render(<ChangesView />);
+
+    fireEvent.click(screen.getByRole("button", { name: `${t.revert} src/a.ts` }));
+    expect(await screen.findByRole("button", { name: t.confirm })).toBeTruthy();
+
+    act(() => {
+      useChangesStore.setState({ owner: "t2", data: DATA, run: run2 });
+    });
+    expect(screen.queryByRole("button", { name: t.confirm })).toBeNull();
+    expect(run1).not.toHaveBeenCalled();
+    expect(run2).not.toHaveBeenCalled();
+  });
+
+  it("已展开的文件在变更清单更新且旧 Diff 失效后会自动重新请求最新 Diff", () => {
+    const run = vi.fn(async () => true);
+    useChangesStore.setState({ owner: "t1", data: DATA, run });
+    render(<ChangesView />);
+
+    fireEvent.click(screen.getByText("a.ts"));
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenLastCalledWith("primus-change-diff", "src/a.ts");
+
+    act(() => {
+      useChangesStore.setState({
+        diff: { path: "src/a.ts", diff: "@@ -1 +1 @@\n-v1\n+v2\n" },
+      });
+    });
+    expect(screen.getByText("+v2")).toBeTruthy();
+
+    // Agent 再次修改 src/a.ts：新清单到达并使旧 Diff 失效
+    act(() => {
+      useChangesStore.setState({
+        data: {
+          ...DATA,
+          files: [{ path: "src/a.ts", status: "modified", additions: 5, deletions: 1 }],
+        },
+        diff: undefined,
+      });
+    });
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(run).toHaveBeenLastCalledWith("primus-change-diff", "src/a.ts");
+  });
 });

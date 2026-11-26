@@ -410,6 +410,20 @@ impl<S: BatchSink + Clone> Sessions<S> {
             .and_then(|entry| entry.opts.session_id.clone())
     }
 
+    /// 是否有仍打开中的会话使用指定会话 ID（新会话按 `--session-id`，恢复的会话按其会话文件头 ID）。
+    pub(crate) fn has_session_with_id(&self, id: &str) -> bool {
+        self.entries().values().any(|entry| {
+            entry.opts.session_id.as_deref() == Some(id)
+                || entry
+                    .opts
+                    .session_file
+                    .as_deref()
+                    .and_then(crate::session_index::session_file_id)
+                    .as_deref()
+                    == Some(id)
+        })
+    }
+
     /// 是否有打开中的会话使用这个会话文件或会话 ID。新会话按薄壳定好的会话 ID 判断，
     /// 恢复的会话按会话文件的身份或路径判断（`platform::file_keys`）。
     #[cfg(test)]
