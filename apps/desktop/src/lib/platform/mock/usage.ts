@@ -86,7 +86,7 @@ function generateMockCalls(
         cacheRate: i % 13 === 0 ? null : i % 11 === 0 ? 0 : 0.34 + wave * 0.55,
         cost:
           status === "success"
-            ? { amount: (input + output) / 650_000, currency: "USD", estimated: true }
+            ? { amount: (input + output) / 650_000, currency: "CNY", estimated: false }
             : null,
         status,
       });
@@ -152,7 +152,7 @@ function summarizeCalls(calls: readonly MockCall[]) {
     totalTokens: calls.length ? input + output : null,
     cacheRate: cacheInput > 0 ? cached / cacheInput : null,
     cacheReadTokens: cacheInput > 0 ? cached : null,
-    costs: cost > 0 ? [{ amount: cost, currency: "USD", estimated: true }] : [],
+    costs: cost > 0 ? [{ amount: cost, currency: "CNY", estimated: false }] : [],
   };
 }
 

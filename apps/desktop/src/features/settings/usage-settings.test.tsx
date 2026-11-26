@@ -20,7 +20,7 @@ function setup() {
     total: 600,
     tokensPerSecond: i === 1 ? null : 50,
     cacheRate: i === 1 ? null : i === 0 ? 0.6 : 0,
-    cost: { amount: 0.01, currency: "USD", estimated: true },
+    cost: { amount: 0.01, currency: "CNY", estimated: false },
     status: "success",
   }));
   const usageHeatmap = vi.fn(async (query: UsageHeatmapQuery) => buildMockUsageHeatmap(query, NOW));
@@ -150,7 +150,7 @@ describe("用量设置", () => {
     expect(await screen.findByText("Model 0")).toBeTruthy();
   });
 
-  it("切换范围失败保留旧快照时继续置灰且不显示新范围环比；非估算实测费用不显示暂无计费记录", async () => {
+  it("切换范围失败保留旧快照时继续置灰且不显示新范围环比；有费用数据不显示暂无计费记录", async () => {
     const usageHeatmap = vi.fn(async (query: UsageHeatmapQuery) => {
       if (query.range === "week") throw new Error("boom");
       const data = buildMockUsageHeatmap(query, NOW);
@@ -162,7 +162,7 @@ describe("用量设置", () => {
           successfulCalls: 0,
           totalTokens: 1500,
           cacheRate: 0.6,
-          costs: [{ amount: 1.5, currency: "USD", estimated: false }],
+          costs: [{ amount: 1.5, currency: "CNY", estimated: false }],
           previous: {
             calls: 10,
             totalTokens: 1000,
@@ -186,6 +186,6 @@ describe("用量设置", () => {
     expect(screen.queryByText("↓ 100%")).toBeNull();
     expect(screen.queryByText("↑ 50%")).toBeNull();
     expect(screen.queryByText("↑ 20pp")).toBeNull();
-    expect(screen.getByText("1.50").closest("dd")?.className).toContain("opacity-55");
+    expect(screen.getByText("¥1.5000").closest("dd")?.className).toContain("opacity-55");
   });
 });

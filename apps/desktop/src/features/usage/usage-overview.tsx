@@ -270,9 +270,7 @@ export function UsageOverviewCards({
 
   const costs = overview?.costs ?? [];
   const cost = costs[0];
-  const singleCostCompact = cost && costs.length === 1 ? formatCost(cost, true) : null;
-  const singleCostExact = cost && costs.length === 1 ? formatCost(cost) : null;
-  const singleCostParts = singleCostCompact ? singleCostCompact.split(" ") : null;
+  const singleCost = cost && costs.length === 1 ? formatCost(cost) : null;
 
   const costFooter = (() => {
     if (costs.length > 1) {
@@ -281,7 +279,6 @@ export function UsageOverviewCards({
           {costs.map((item) => (
             <li key={item.currency}>
               {formatCost(item)}
-              {item.estimated ? ` · ${t.estimate}` : ""}
             </li>
           ))}
         </ul>
@@ -289,7 +286,6 @@ export function UsageOverviewCards({
     }
     if (!cost) return t.noCostData;
     const parts: string[] = [];
-    if (cost.estimated) parts.push(t.includesEstimates);
     if (calls && calls > 0) {
       parts.push(
         t.avgPerCall.replace("{cost}", formatCost({ ...cost, amount: cost.amount / calls })),
@@ -401,15 +397,11 @@ export function UsageOverviewCards({
           <span className="text-xl font-semibold leading-none tracking-tight text-fg">
             {t.multipleCurrencies}
           </span>
-        ) : singleCostParts ? (
+        ) : singleCost ? (
           <span
-            data-tooltip={
-              singleCostExact && singleCostExact !== singleCostCompact ? singleCostExact : undefined
-            }
-            className="inline-flex items-baseline leading-none tracking-tight tabular-nums"
+            className="inline-flex items-baseline leading-none tracking-tight tabular-nums text-2xl font-semibold text-fg"
           >
-            <span className="mr-1 text-xs font-medium text-muted">{singleCostParts[0]}</span>
-            <span className="text-2xl font-semibold text-fg">{singleCostParts[1]}</span>
+            {singleCost}
           </span>
         ) : (
           <span className="text-2xl font-medium leading-none text-muted">{t.unavailable}</span>
