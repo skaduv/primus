@@ -317,8 +317,29 @@ function hasDefaultCapabilities(d: DraftModel): boolean {
   );
 }
 
+/** 能力仍是默认参数或完全匹配已被取代的旧版推断结果（如旧通用 GLM-5 规则下的 GLM-5.4）：按这次获取的结果重新识别 */
+function shouldRedetectCapabilities(d: DraftModel): boolean {
+  if (hasDefaultCapabilities(d)) return true;
+  const normalized =
+    d.id
+      .trim()
+      .toLowerCase()
+      .replace(/^~/, "")
+      .split("/")
+      .pop()
+      ?.split(":")[0]
+      ?.replace(/[._]/g, "-") ?? "";
+  return (
+    (normalized === "glm-5-4" || normalized.startsWith("glm-5-4-")) &&
+    d.reasoning &&
+    !d.image &&
+    d.contextWindow.trim() === "200000" &&
+    d.maxTokens.trim() === "131072"
+  );
+}
+
 /**
- * 合并获取结果：对话框里已有的模型保留勾选与改过的参数（能力仍是默认参数的按这次获取的结果重新识别，名称与勾选保留）；
+ * 合并获取结果：对话框里已有的模型保留勾选与改过的参数（能力仍是默认参数或旧版过时推断结果的按这次获取的结果重新识别，名称与勾选保留）；
  * 新模型在还没有任何模型时默认全选，否则不选；已勾选但接口没列出的模型保留（标“接口未列出”），未勾选的丢弃
  */
 export function mergeFetched(prev: DraftModel[], fetched: ProviderModel[]): DraftModel[] {
@@ -327,7 +348,7 @@ export function mergeFetched(prev: DraftModel[], fetched: ProviderModel[]): Draf
   const merged = fetched.map((m) => {
     const old = byId.get(m.id);
     if (!old) return toDraft(m, selectNew);
-    if (!hasDefaultCapabilities(old)) return { ...old, listed: true };
+    if (!shouldRedetectCapabilities(old)) return { ...old, listed: true };
     return { ...toDraft(m, old.selected), name: old.name };
   });
   const fetchedIds = new Set(fetched.map((m) => m.id));

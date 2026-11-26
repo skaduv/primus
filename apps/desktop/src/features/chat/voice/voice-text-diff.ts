@@ -34,11 +34,27 @@ export interface RenderedVoicePart {
   settleMs: number;
 }
 
-/** 两个字符串的最长公共前缀长度 */
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/** 两个字符串的最长公共前缀长度（不落在 UTF-16 代理对中间） */
 export function commonPrefixLength(a: string, b: string): number {
   const limit = Math.min(a.length, b.length);
   let i = 0;
   while (i < limit && a.charCodeAt(i) === b.charCodeAt(i)) i += 1;
+  if (
+    i > 0 &&
+    isHighSurrogate(a.charCodeAt(i - 1)) &&
+    ((i < a.length && isLowSurrogate(a.charCodeAt(i))) ||
+      (i < b.length && isLowSurrogate(b.charCodeAt(i))))
+  ) {
+    i -= 1;
+  }
   return i;
 }
 

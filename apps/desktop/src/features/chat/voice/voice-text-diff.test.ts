@@ -98,4 +98,44 @@ describe("语音听写增量分段", () => {
     expect(parts[0]).toMatchObject({ key: "c-1", text: "你好", isInterim: false });
     expect(parts[1]).toMatchObject({ key: "c-1-m", text: "世界", isInterim: true });
   });
+
+  it("修正非 BMP 字符（如 😀 → 😁）时不在 UTF-16 代理对中间切分片段", () => {
+    expect(commonPrefixLength("😀", "😁")).toBe(0);
+    expect(commonPrefixLength("你好😀", "你好😁")).toBe(2);
+    expect(commonPrefixLength("😀a", "😀b")).toBe(2);
+
+    let res = diffVoiceChunks([], "", "😀", {
+      now: 100,
+      nextId: 1,
+      revealDelayMs: 400,
+      settleMs: 360,
+      animate: true,
+    });
+    res = diffVoiceChunks(res.chunks, "😀", "😁", {
+      now: 220,
+      nextId: res.nextId,
+      revealDelayMs: 400,
+      settleMs: 360,
+      animate: true,
+    });
+    expect(res.chunks.map((c) => c.text)).toEqual(["😁"]);
+    expect(res.added.map((c) => c.text)).toEqual(["😁"]);
+
+    let prefixed = diffVoiceChunks([], "", "你好😀", {
+      now: 100,
+      nextId: 1,
+      revealDelayMs: 400,
+      settleMs: 360,
+      animate: true,
+    });
+    prefixed = diffVoiceChunks(prefixed.chunks, "你好😀", "你好😁", {
+      now: 220,
+      nextId: prefixed.nextId,
+      revealDelayMs: 400,
+      settleMs: 360,
+      animate: true,
+    });
+    expect(prefixed.chunks.map((c) => c.text)).toEqual(["你好", "😁"]);
+    expect(prefixed.added.map((c) => c.text)).toEqual(["😁"]);
+  });
 });

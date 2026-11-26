@@ -27,8 +27,20 @@ export function formatSpeed(value: number | null): string {
   return value == null ? t.unavailable : `${decimalFmt.format(value)} ${t.speedUnit}`;
 }
 
+const CURRENCY_SYMBOLS: Record<string, string> = {
+  CNY: "¥",
+  RMB: "¥",
+  USD: "$",
+  EUR: "€",
+  GBP: "£",
+};
+
 export function formatCost(cost: UsageCost): string {
-  return `¥${moneyFmt.format(cost.amount)}`;
+  const amount = moneyFmt.format(cost.amount);
+  const currency = cost.currency.trim().toUpperCase();
+  const symbol = CURRENCY_SYMBOLS[currency];
+  if (symbol) return `${symbol}${amount}`;
+  return currency ? `${currency} ${amount}` : amount;
 }
 
 export interface UsageDelta {

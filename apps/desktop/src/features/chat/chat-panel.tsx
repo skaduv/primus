@@ -1351,6 +1351,7 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
                 <div className="@container/bar flex min-w-0 items-center gap-2.5 text-xs text-muted">
                   {/* 录音中淡出非录音控件，把卡片底边留给 Murmur Dots 点阵声波 */}
                   <div
+                    inert={voice.recording}
                     className={cn(
                       "flex min-w-0 flex-1 items-center gap-2.5 transition-opacity duration-200",
                       voice.recording && "pointer-events-none opacity-0",
@@ -1465,7 +1466,11 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
                     </div>
                   )}
                   {/* 运行中：输入框为空时是停止按钮，有内容时是发送（插话）按钮；录音中平滑收起让停止键靠右 */}
-                  <div className="voice-send-slot" data-hidden={voice.recording || undefined}>
+                  <div
+                    className="voice-send-slot"
+                    data-hidden={voice.recording || undefined}
+                    inert={voice.recording}
+                  >
                     {state.running &&
                     (stopping ||
                       (!draft.trim() && !attachments.hasContent && pickedCaps.length === 0)) ? (
@@ -1475,6 +1480,7 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
                           aria-label={stopping ? t.stopping : t.stop}
                           aria-busy={stopping}
                           disabled={stopping}
+                          tabIndex={voice.recording ? -1 : undefined}
                           onClick={stop}
                           className="grid aspect-square size-8 shrink-0 place-items-center rounded-full bg-fg text-surface transition-opacity disabled:opacity-40"
                         >

@@ -241,7 +241,15 @@ export function VoiceMurmurOverlay({
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) return;
 
-    const reduced = prefersReducedMotion();
+    const mq =
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-reduced-motion: reduce)")
+        : null;
+    let reduced = Boolean(mq?.matches);
+    const syncMotion = () => {
+      reduced = Boolean(mq?.matches);
+    };
+    mq?.addEventListener("change", syncMotion);
     let raf = 0;
     let lastMs = performance.now();
 
@@ -299,7 +307,10 @@ export function VoiceMurmurOverlay({
     };
 
     raf = requestAnimationFrame(frame);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      cancelAnimationFrame(raf);
+      mq?.removeEventListener("change", syncMotion);
+    };
   }, [active, containerRef, mirrorRef]);
 
   if (!active) return null;
