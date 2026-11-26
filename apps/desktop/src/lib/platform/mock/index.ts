@@ -3,6 +3,10 @@ import {
   ASK_WIDGET,
   type AssistantContent,
   type AssistantMessage,
+  CHANGE_DIFF_COMMAND,
+  CHANGE_DIFF_WIDGET,
+  CHANGES_WIDGET,
+  type ChangedFile,
   CONTEXT_STATS_COMMAND,
   CONTEXT_STATS_WIDGET,
   CONTINUE_COMMAND,
@@ -14,6 +18,8 @@ import {
   type PlanData,
   type PlanDoc,
   type PlanPhase,
+  RESTORE_COMMAND,
+  REVERT_FILE_COMMAND,
   type RpcCommand,
   type RpcResponse,
   type RpcSlashCommand,
@@ -42,6 +48,7 @@ import {
   type WorkspaceInfo,
 } from "../types";
 import { createMockCapabilities } from "./capabilities";
+import { MOCK_CHANGED_FILES, mockChangeDiff, mockChanges, mockRevert } from "./checkpoint";
 import { createMockMarket } from "./market";
 import {
   continueScenario,
@@ -265,6 +272,9 @@ const MOCK_COMMANDS: RpcSlashCommand[] = [
   CONTEXT_STATS_COMMAND,
   PLAN_COMMAND,
   CONTINUE_COMMAND,
+  REVERT_FILE_COMMAND,
+  RESTORE_COMMAND,
+  CHANGE_DIFF_COMMAND,
 ].map((name) => ({
   name,
   source: "extension",
@@ -276,6 +286,8 @@ type Queued = CoreRecord | (() => CoreRecord);
 
 interface MockSession {
   key: string;
+  /** 检查点演示的变更清单；第一轮普通对话前为 undefined */
+  changes?: ChangedFile[];
   /** 会话文件路径（mock 中只是标识），新会话首条消息定稿后才进入索引，与 Core 落盘时机一致 */
   path: string;
   workspace: string;
@@ -826,6 +838,39 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
           emit(s, respond(cmd, { disposition: "handled" }), ...continueScenario(now()).records);
           return;
         }
+        const checkpoint = /^\/(primus-revert-file|primus-restore|primus-change-diff) (.+)$/s.exec(
+          message.trim(),
+        );
+        if (checkpoint) {
+          const [, name, arg = ""] = checkpoint;
+          const files = s.changes ?? [];
+          if (name === CHANGE_DIFF_COMMAND) {
+            const file = files.find((f) => f.path === arg);
+            emit(
+              s,
+              file
+                ? widget(CHANGE_DIFF_WIDGET, "change-diff", mockChangeDiff(file))
+                : widget(CHANGES_WIDGET, "changes", mockChanges(files)),
+              respond(cmd, { disposition: "handled" }),
+            );
+            return;
+          }
+          const next = mockRevert(files, name === RESTORE_COMMAND ? "restore" : "revert", arg);
+          s.changes = next.files;
+          emit(
+            s,
+            widget(
+              CHANGES_WIDGET,
+              "changes",
+              mockChanges(next.files, {
+                type: next.files.length < files.length ? "info" : "warning",
+                message: next.message,
+              }),
+            ),
+            respond(cmd, { disposition: "handled" }),
+          );
+          return;
+        }
         if (message.startsWith("/primus-")) {
           // primus-context-stats：先推清单数据（setWidget），再回 handled，与 Core 中命令执行完才回响应一致；不写历史
           if (message.trim() === `/${CONTEXT_STATS_COMMAND}`)
@@ -911,7 +956,18 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
           return;
         }
         const scenario = promptScenario(message, now());
-        emit(s, respond(cmd, { disposition: "started" }), ...scenario.records);
+        // 第一轮普通对话结束前演示变更清单（与扩展一样在 turn_end 时推送，先于 agent_end；之后只在撤销时变化）
+        const records = [...scenario.records];
+        if (s.changes === undefined) {
+          s.changes = MOCK_CHANGED_FILES.map((f) => ({ ...f }));
+          const end = records.findIndex((r) => r.type === "agent_end");
+          records.splice(
+            end < 0 ? records.length : end,
+            0,
+            widget(CHANGES_WIDGET, "changes", mockChanges(s.changes)),
+          );
+        }
+        emit(s, respond(cmd, { disposition: "started" }), ...records);
         return;
       }
       case "clear_queue": {

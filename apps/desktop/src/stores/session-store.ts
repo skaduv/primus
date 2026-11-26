@@ -2,6 +2,8 @@ import type {
   AgentMessage,
   AssistantContent,
   AssistantMessageEvent,
+  ChangeDiffData,
+  ChangesData,
   ContextStatsData,
   ContextUsage,
   CoreRecord,
@@ -18,6 +20,8 @@ import type {
 import {
   ASK_WIDGET,
   type AskData,
+  CHANGE_DIFF_WIDGET,
+  CHANGES_WIDGET,
   CONTEXT_STATS_WIDGET,
   isDialogRequest,
   isPlanPhase,
@@ -128,6 +132,10 @@ export interface SessionState {
    * 只给唇条显示活跃数；卡片状态以工具结果的 details 为准
    */
   subagents: SubagentsData["active"];
+  /** 本会话 Agent 改过的文件与检查点（primus-checkpoint 经 setWidget("primus:changes") 推送；整体替换，ADR 0026） */
+  changes?: ChangesData;
+  /** 最近一次请求的单个文件 Diff（`/primus-change-diff` 后经 setWidget("primus:change-diff") 推送） */
+  changeDiff?: ChangeDiffData;
   /** 自动压缩开关（get_state 的 autoCompactionEnabled；切换时乐观更新，set_auto_compaction 失败回滚）。Core 的全局持久设置 */
   autoCompaction?: boolean;
   /**
@@ -347,6 +355,33 @@ function applySubagentsWidget(draft: SessionState, key: string, lines: string[] 
   );
 }
 
+/** `primus:changes` / `primus:change-diff`：整体替换；缺省 widgetLines 或数据不合法时清除 */
+function applyChangesWidget(draft: SessionState, key: string, lines: string[] | undefined): void {
+  const data = lines === undefined ? undefined : parsePrimusData(key, lines)?.data;
+  if (key === CHANGES_WIDGET) {
+    const d = data as Partial<ChangesData> | undefined;
+    draft.changes =
+      d && typeof d.available === "boolean"
+        ? {
+            ...(d as ChangesData),
+            files: Array.isArray(d.files)
+              ? d.files.filter((f) => !!f && typeof f.path === "string")
+              : [],
+            checkpoints: Array.isArray(d.checkpoints) ? d.checkpoints : [],
+          }
+        : undefined;
+    // 文件已不在变更清单里（撤销了）时，它的 Diff 也不再有效
+    if (draft.changeDiff && !draft.changes?.files.some((f) => f.path === draft.changeDiff?.path))
+      draft.changeDiff = undefined;
+    return;
+  }
+  const d = data as Partial<ChangeDiffData> | undefined;
+  draft.changeDiff =
+    d && typeof d.path === "string" && typeof d.diff === "string"
+      ? (d as ChangeDiffData)
+      : undefined;
+}
+
 /** 即发即弃的 setWidget：只处理前端认识的 `primus:*` 主题，其余忽略 */
 function applyWidget(draft: SessionState, key: string, lines: string[] | undefined): void {
   if (key === ASK_WIDGET) {
@@ -370,6 +405,10 @@ function applyWidget(draft: SessionState, key: string, lines: string[] | undefin
   }
   if (key === SUBAGENTS_WIDGET) {
     applySubagentsWidget(draft, key, lines);
+    return;
+  }
+  if (key === CHANGES_WIDGET || key === CHANGE_DIFF_WIDGET) {
+    applyChangesWidget(draft, key, lines);
     return;
   }
   if (key !== CONTEXT_STATS_WIDGET) return;

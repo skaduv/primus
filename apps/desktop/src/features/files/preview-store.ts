@@ -1,6 +1,7 @@
 // 右栏预览的当前文件或文件夹（全局唯一）：点击回复里的文件引用、或一轮结束时 Agent 最后写出的文件，都在右栏打开。
 // 在文件夹预览里点开子项时记下来处，标题栏的“返回”回到上一个位置。
 import { create } from "zustand";
+import { setInspectorTab } from "@/features/changes/changes-store";
 import { useAppStore } from "@/stores/app-store";
 
 /** “返回”最多记住的位置数 */
@@ -26,6 +27,7 @@ export const usePreviewStore = create<PreviewState>()((set) => ({
 /** 在右栏预览文件或文件夹：右栏收起时一并展开 */
 export function showPreview(path: string): void {
   usePreviewStore.setState((s) => ({ path, seq: s.seq + 1, back: [] }));
+  setInspectorTab("preview");
   const app = useAppStore.getState();
   if (!app.inspectorPanelOpen) app.setInspectorPanelOpen(true);
 }

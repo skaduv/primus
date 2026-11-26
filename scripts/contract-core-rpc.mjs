@@ -13,6 +13,7 @@
 // 每条用例单独起一个 Core 进程与一个 Faux 模型服务（core-contract/faux-model.mjs），配置与会话目录在临时目录，
 // --offline 运行；模型请求只发到 127.0.0.1 上的 Faux 服务。
 // 记录类型对照 packages/protocol（Node 24 直接加载其 .ts 源码，类型注解在加载时擦除）。
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -313,10 +314,11 @@ function bundlePath() {
   return found;
 }
 /** 依赖第一方扩展产物的用例：默认全量运行时产物缺失则跳过（只跑过 build:core 的流程），用 --case 点名时缺失即失败 */
-const NEEDS_BUNDLE = new Set(["subagent"]);
+const NEEDS_BUNDLE = new Set(["subagent", "checkpoint"]);
 
-/** 用例的额外启动参数；subagent 用例加载第一方扩展（子 Agent 由 primus-subagent 拉起） */
-const caseArgs = (name) => (name === "subagent" ? ["-e", bundlePath()] : (CASE_ARGS[name] ?? []));
+/** 用例的额外启动参数；subagent、checkpoint 用例加载第一方扩展 */
+const caseArgs = (name) =>
+  NEEDS_BUNDLE.has(name) ? ["-e", bundlePath()] : (CASE_ARGS[name] ?? []);
 
 const pluginSettings = (coreDir, enabled) =>
   writeFileSync(
@@ -898,6 +900,80 @@ const cases = {
     );
     check(systemText(childReq).includes("# 子 Agent"), "子 Agent 的系统提示词应带子 Agent 说明");
     check(!systemText(childReq).includes("# 进度说明"), "子 Agent 不应加载 narrate 的进度说明");
+
+    await expectIdleState(core, {});
+    checkFauxRequests(faux);
+    checkKnownRecords(core);
+  },
+
+  /**
+   * checkpoint（ADR 0026）：write 工具执行前 primus-checkpoint 建检查点（系统 git 影子仓库），一轮结束推送 primus:changes；
+   * /primus-change-diff 推送 Diff，/primus-revert-file 把文件恢复到第一次修改之前。没有 git 时跳过。
+   */
+  async checkpoint({ core, faux, workDir }) {
+    if (spawnSync("git", ["--version"]).status !== 0) {
+      console.log("  （未找到 git，跳过 checkpoint 用例）");
+      return;
+    }
+    writeFileSync(join(workDir, "a.txt"), "old\n");
+    const widgets = (key, from) =>
+      core.records
+        .slice(from)
+        .filter(
+          (x) =>
+            x.type === "extension_ui_request" && x.method === "setWidget" && x.widgetKey === key,
+        )
+        .map((x) => (x.widgetLines ? JSON.parse(x.widgetLines[0]).data : undefined));
+    const command = async (message) => {
+      const from = core.records.length;
+      const r = await core.request({ type: "prompt", message });
+      check(r.success === true, `${message} 响应异常：${json(r)}`);
+      return from;
+    };
+    // 完全访问：write 不弹确认
+    await command("/primus-mode full");
+
+    faux.enqueue({
+      blocks: [
+        {
+          type: "tool_use",
+          id: "toolu_write_1",
+          name: "write",
+          chunks: [json({ path: "a.txt", content: "new\n" })],
+        },
+      ],
+    });
+    faux.enqueue({ chunks: ["改好了。"] });
+    const from = await command("把 a.txt 改成 new");
+    await core.waitFor((x) => x.type === "agent_settled", {
+      label: "agent_settled",
+      fromIndex: from,
+      timeoutMs: 60_000,
+    });
+    check(readFileSync(join(workDir, "a.txt"), "utf8") === "new\n", "write 应已执行");
+    const changes = widgets("primus:changes", from).at(-1);
+    check(
+      changes?.available === true &&
+        json(changes.files) ===
+          json([{ path: "a.txt", status: "modified", additions: 1, deletions: 1 }]) &&
+        changes.checkpoints.length === 1,
+      `primus:changes 不符：${json(changes)}`,
+    );
+
+    const diffFrom = await command("/primus-change-diff a.txt");
+    const diff = widgets("primus:change-diff", diffFrom).at(-1);
+    check(
+      diff?.path === "a.txt" && diff.diff.includes("-old") && diff.diff.includes("+new"),
+      `primus:change-diff 不符：${json(diff)}`,
+    );
+
+    const revertFrom = await command("/primus-revert-file a.txt");
+    check(readFileSync(join(workDir, "a.txt"), "utf8") === "old\n", "撤销后应恢复原内容");
+    const after = widgets("primus:changes", revertFrom).at(-1);
+    check(
+      after?.files.length === 0 && after.notice?.type === "info",
+      `撤销后的 primus:changes 不符：${json(after)}`,
+    );
 
     await expectIdleState(core, {});
     checkFauxRequests(faux);

@@ -390,6 +390,50 @@ describe("会话 store：流式消息重建（第 7.4 节）", () => {
     expect(s2.subagents).toEqual([]);
   });
 
+  it("primus:changes 整体替换变更清单；文件撤销后清掉它的 Diff；缺省时清除", () => {
+    const widget = (key: string, data: unknown) =>
+      ({
+        type: "extension_ui_request",
+        id: "w",
+        method: "setWidget",
+        widgetKey: key,
+        widgetLines:
+          data === undefined ? undefined : [JSON.stringify({ v: 1, type: key.slice(7), data })],
+      }) as CoreRecord;
+    const files = [
+      { path: "a.ts", status: "modified", additions: 1, deletions: 0 },
+      { path: "b.ts", status: "added", additions: 2, deletions: 0 },
+      { bad: true },
+    ];
+    const s1 = applyChunks(initialSessionState, [
+      {
+        records: [
+          widget("primus:changes", { available: true, files, checkpoints: [] }),
+          widget("primus:change-diff", { path: "b.ts", diff: "+x\n" }),
+        ],
+        gap: false,
+      },
+    ]);
+    expect(s1.changes?.files.map((f) => f.path)).toEqual(["a.ts", "b.ts"]);
+    expect(s1.changeDiff?.path).toBe("b.ts");
+    const s2 = applyChunks(s1, [
+      {
+        records: [
+          widget("primus:changes", { available: true, files: files.slice(0, 1), checkpoints: [] }),
+        ],
+        gap: false,
+      },
+    ]);
+    expect(s2.changeDiff).toBeUndefined();
+    const s3 = applyChunks(s2, [
+      {
+        records: [widget("primus:changes", undefined), widget("primus:changes", { x: 1 })],
+        gap: false,
+      },
+    ]);
+    expect(s3.changes).toBeUndefined();
+  });
+
   it("记录当前模型、思考强度与可选档位", () => {
     const model = { provider: "p", id: "m", name: "M" };
     const s = applyChunks(initialSessionState, [
