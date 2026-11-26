@@ -1072,6 +1072,8 @@ export const strings = {
       cancelled: "已取消",
       estimate: "估算",
       noMatchingCalls: "没有符合条件的调用记录",
+      /** 子 Agent 的调用（ADR 0025） */
+      subagentCall: "· 子 Agent",
       sessionUnavailable: "暂时无法打开此会话",
       pagination: "调用记录分页",
       callPage: "第 {page} / {pages} 页 · 共 {total} 条",

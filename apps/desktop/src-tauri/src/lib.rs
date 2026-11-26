@@ -155,6 +155,7 @@ pub fn run() {
         .setup({
             let webview_dir = data_paths.webview_dir();
             let sessions_dir = data_paths.sessions_dir();
+            let subagents_dir = subagents::subagents_dir(&data_paths.artifacts_dir());
             let index_db = data_paths.app_dir().join("index.db");
             let window_state_file = data_paths.app_dir().join("window-state.json");
             let market_skills_dir = data_paths.market_skills_dir();
@@ -203,7 +204,9 @@ pub fn run() {
                             eprintln!("会话索引库打不开，改用内存索引：{e}");
                             session_index::SessionIndex::open_in_memory(&sessions_dir)
                         })
-                        .map_err(|e| format!("无法创建会话索引：{e}"))?,
+                        .map_err(|e| format!("无法创建会话索引：{e}"))?
+                        // 子 Agent 的子会话也入索引（只用于用量统计，ADR 0025）
+                        .with_subagents_dir(&subagents_dir),
                 );
                 let index_notifier = Arc::new(fs_watch::IndexNotifier::default());
                 app.manage(session_index.clone());

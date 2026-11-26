@@ -8,6 +8,8 @@
 //! - 索引是会话文件的派生数据：`schema_version` 不符或数据库损坏时重建；归档标记存在独立的 `archived` 表，
 //!   因版本变化重建时保留。
 //! - 薄壳只索引列表、搜索和用量统计所需字段。
+//! - 子 Agent 的子会话（`artifacts/subagents/<父会话>/*.jsonl`，ADR 0025）也入索引，`kind = 'subagent'`、
+//!   `parent_session_id` 为所在目录名：只参与用量统计，会话列表、搜索与归档只看 `kind = 'main'`。
 
 use std::collections::HashSet;
 use std::fmt;
@@ -27,7 +29,7 @@ pub(crate) const SEARCH_LIMIT: usize = 50;
 /// 已归档会话列表上限。
 pub(crate) const ARCHIVED_LIST_LIMIT: usize = 200;
 /// 索引结构版本；改表结构时加一，旧库整体重建（`archived` 表保留）。
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 /// 列表标题（首条用户消息）最多保留的字符数。
 const TITLE_CHARS: usize = 200;
 /// trigram 分词器能匹配的最短查询（字符数）；更短的查询改为对标题做子串匹配。
@@ -129,6 +131,8 @@ impl Change {
 pub(crate) struct SessionIndex {
     conn: Mutex<Connection>,
     sessions_dir: PathBuf,
+    /// 子 Agent 子会话所在目录 `artifacts/subagents`（ADR 0025）；没有时只索引主会话
+    subagents_dir: Option<PathBuf>,
 }
 
 impl SessionIndex {
@@ -145,7 +149,33 @@ impl SessionIndex {
         Ok(Self {
             conn: Mutex::new(conn),
             sessions_dir: sessions_dir.to_path_buf(),
+            subagents_dir: None,
         })
+    }
+
+    /// 同时索引子 Agent 的子会话目录（`artifacts/subagents`，ADR 0025）。
+    pub(crate) fn with_subagents_dir(mut self, dir: &Path) -> Self {
+        self.subagents_dir = Some(dir.to_path_buf());
+        self
+    }
+
+    pub(crate) fn subagents_dir(&self) -> Option<&Path> {
+        self.subagents_dir.as_deref()
+    }
+
+    /// 文件属于哪类会话：子 Agent 子会话目录下的为 `subagent`（带父会话目录名），其余为 `main`。
+    fn kind_of(&self, path: &Path) -> (&'static str, Option<String>) {
+        let parent = self
+            .subagents_dir
+            .as_deref()
+            .and_then(|dir| path.strip_prefix(dir).ok())
+            .and_then(|rel| rel.components().next())
+            .and_then(|c| c.as_os_str().to_str())
+            .map(str::to_owned);
+        match parent {
+            Some(p) => ("subagent", Some(p)),
+            None => ("main", None),
+        }
     }
 
     /// 内存库：测试用；索引库文件打不开时也用它兜底（本次运行内列表可用，下次启动再试文件）。
@@ -155,6 +185,7 @@ impl SessionIndex {
         Ok(Self {
             conn: Mutex::new(conn),
             sessions_dir: sessions_dir.to_path_buf(),
+            subagents_dir: None,
         })
     }
 
@@ -186,7 +217,10 @@ impl SessionIndex {
     }
 
     fn sync_all_into(&self, changed: &mut bool) -> Result<(), IndexError> {
-        let files = session_files(&self.sessions_dir)?;
+        let mut files = session_files(&self.sessions_dir)?;
+        if let Some(dir) = &self.subagents_dir {
+            files.extend(session_files(dir)?);
+        }
         let mut seen = HashSet::with_capacity(files.len());
         for file in files {
             let Some(key) = file.to_str().map(str::to_owned) else {
@@ -304,6 +338,7 @@ impl SessionIndex {
             tx.execute("DELETE FROM session_text WHERE path = ?1", [key])?;
             tx.execute("DELETE FROM usage_events WHERE path = ?1", [key])?;
         }
+        let (kind, parent_session_id) = self.kind_of(path);
         upsert(
             &tx,
             key,
@@ -313,6 +348,8 @@ impl SessionIndex {
                 mtime,
                 parsed_offset: parsed,
                 fingerprint,
+                kind,
+                parent_session_id,
             },
         )?;
         if !texts.is_empty() {
@@ -366,6 +403,28 @@ impl SessionIndex {
         Ok(n > 0)
     }
 
+    /// 删除一个主会话的全部子 Agent 子会话的索引（`parent_session_id` 为其目录名）：删除会话时连带删除，用量随之去掉，
+    /// 与删除主会话的行为一致。返回删掉的条数。
+    pub(crate) fn remove_subagents_of(&self, parent_dir_name: &str) -> Result<usize, IndexError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let sub = "SELECT path FROM sessions WHERE kind = 'subagent' AND parent_session_id = ?1";
+        tx.execute(
+            &format!("DELETE FROM session_text WHERE path IN ({sub})"),
+            [parent_dir_name],
+        )?;
+        tx.execute(
+            &format!("DELETE FROM usage_events WHERE path IN ({sub})"),
+            [parent_dir_name],
+        )?;
+        let n = tx.execute(
+            "DELETE FROM sessions WHERE kind = 'subagent' AND parent_session_id = ?1",
+            [parent_dir_name],
+        )?;
+        tx.commit()?;
+        Ok(n)
+    }
+
     /// 会话 ID（删除前判断会话是否打开中用）；不在索引中时为 None。
     pub(crate) fn session_id(&self, path: &str) -> Result<Option<String>, IndexError> {
         Ok(self
@@ -407,7 +466,8 @@ impl SessionIndex {
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT {SUMMARY_COLUMNS} FROM sessions s
-             WHERE NOT EXISTS (SELECT 1 FROM archived a WHERE a.path = s.path)
+             WHERE s.kind = 'main'
+               AND NOT EXISTS (SELECT 1 FROM archived a WHERE a.path = s.path)
                AND (?1 IS NULL OR s.workspace_key = ?1)
                AND (?2 OR s.updated_at < ?3 OR (s.updated_at = ?3 AND s.path < ?4))
              ORDER BY s.updated_at DESC, s.path DESC
@@ -441,7 +501,8 @@ impl SessionIndex {
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT {SUMMARY_COLUMNS} FROM sessions s
-             WHERE EXISTS (SELECT 1 FROM archived a WHERE a.path = s.path)
+             WHERE s.kind = 'main'
+               AND EXISTS (SELECT 1 FROM archived a WHERE a.path = s.path)
                AND (?1 IS NULL OR s.workspace_key = ?1)
              ORDER BY s.updated_at DESC, s.path DESC
              LIMIT ?2"
@@ -470,7 +531,7 @@ impl SessionIndex {
         let rows = if query.chars().count() >= TRIGRAM_MIN_CHARS {
             let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {SUMMARY_COLUMNS} FROM sessions s
-                 WHERE (?1 IS NULL OR s.workspace_key = ?1)
+                 WHERE s.kind = 'main' AND (?1 IS NULL OR s.workspace_key = ?1)
                    AND (s.path IN (SELECT path FROM session_text WHERE session_text MATCH ?2)
                         OR s.name LIKE ?3 ESCAPE '\\' OR s.first_message LIKE ?3 ESCAPE '\\')
                  ORDER BY s.updated_at DESC, s.path DESC
@@ -484,7 +545,7 @@ impl SessionIndex {
         } else {
             let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {SUMMARY_COLUMNS} FROM sessions s
-                 WHERE (?1 IS NULL OR s.workspace_key = ?1)
+                 WHERE s.kind = 'main' AND (?1 IS NULL OR s.workspace_key = ?1)
                    AND (s.name LIKE ?2 ESCAPE '\\' OR s.first_message LIKE ?2 ESCAPE '\\')
                  ORDER BY s.updated_at DESC, s.path DESC
                  LIMIT ?3"
@@ -808,21 +869,26 @@ struct RowFile {
     mtime: i64,
     parsed_offset: i64,
     fingerprint: i64,
+    /// `main` 或 `subagent`（ADR 0025）
+    kind: &'static str,
+    /// 子 Agent 子会话所属主会话的目录名
+    parent_session_id: Option<String>,
 }
 
 fn upsert(tx: &Transaction<'_>, path: &str, m: &SessionMeta, f: &RowFile) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT INTO sessions (path, id, workspace, workspace_key, name, first_message, created_at,
                                updated_at, message_count, parent_path, file_size, file_mtime, parsed_offset,
-                               fingerprint)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                               fingerprint, kind, parent_session_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT (path) DO UPDATE SET
            id = excluded.id, workspace = excluded.workspace, workspace_key = excluded.workspace_key,
            name = excluded.name, first_message = excluded.first_message, created_at = excluded.created_at,
            updated_at = excluded.updated_at, message_count = excluded.message_count,
            parent_path = excluded.parent_path, file_size = excluded.file_size,
            file_mtime = excluded.file_mtime, parsed_offset = excluded.parsed_offset,
-           fingerprint = excluded.fingerprint",
+           fingerprint = excluded.fingerprint, kind = excluded.kind,
+           parent_session_id = excluded.parent_session_id",
         params![
             path,
             m.id,
@@ -837,7 +903,9 @@ fn upsert(tx: &Transaction<'_>, path: &str, m: &SessionMeta, f: &RowFile) -> rus
             f.size,
             f.mtime,
             f.parsed_offset,
-            f.fingerprint
+            f.fingerprint,
+            f.kind,
+            f.parent_session_id
         ],
     )?;
     Ok(())
@@ -885,10 +953,13 @@ fn init_schema(conn: &Connection) -> Result<(), IndexError> {
                file_size INTEGER NOT NULL,
                file_mtime INTEGER NOT NULL,
                parsed_offset INTEGER NOT NULL,
-               fingerprint INTEGER NOT NULL
+               fingerprint INTEGER NOT NULL,
+               kind TEXT NOT NULL DEFAULT 'main',
+               parent_session_id TEXT
              );
              CREATE INDEX sessions_recent ON sessions (updated_at DESC, path DESC);
              CREATE INDEX sessions_workspace ON sessions (workspace_key, updated_at DESC, path DESC);
+             CREATE INDEX sessions_parent ON sessions (parent_session_id) WHERE kind = 'subagent';
              CREATE VIRTUAL TABLE session_text USING fts5 (path UNINDEXED, body, tokenize = 'trigram');
              CREATE TABLE usage_events (
                path TEXT NOT NULL,
@@ -1394,6 +1465,68 @@ mod tests {
         let items = index.list(None, None).unwrap().items;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "b");
+    }
+
+    #[test]
+    fn subagent_sessions_are_indexed_for_usage_but_not_listed() {
+        let tmp = TempDir::new();
+        let sessions = tmp.0.join("sessions");
+        let subagents = tmp.0.join("artifacts").join("subagents");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(subagents.join("p1")).unwrap();
+        let index = SessionIndex::open_in_memory(&sessions)
+            .unwrap()
+            .with_subagents_dir(&subagents);
+        let main = sessions.join("p1.jsonl");
+        write_lines(&main, &[header("p1", "/w", TS), user("主会话问题", 1)]);
+        let child = subagents.join("p1").join("toolu_1.jsonl");
+        write_lines(
+            &child,
+            &[
+                header("c1", "/w", TS),
+                user("子任务说明", 2),
+                assistant("子结论", 3),
+            ],
+        );
+        assert!(index.sync_all().unwrap());
+        let items = index.list(None, None).unwrap().items;
+        assert_eq!(items.len(), 1, "子会话不进会话列表");
+        assert_eq!(items[0].id, "p1");
+        assert!(
+            index.search(None, "子任务说明").unwrap().is_empty(),
+            "子会话不进搜索"
+        );
+        let kind = |path: &Path| -> (String, Option<String>) {
+            index
+                .with_connection(|c| {
+                    c.query_row(
+                        "SELECT kind, parent_session_id FROM sessions WHERE path = ?1",
+                        [key(path)],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                })
+                .unwrap()
+        };
+        assert_eq!(kind(&main), ("main".into(), None));
+        assert_eq!(kind(&child), ("subagent".into(), Some("p1".into())));
+        // 单文件更新（监听事件）同样按目录判断
+        append(&child, &format!("{}\n", user("追加", 4)));
+        bump_mtime(&child, 5);
+        assert!(index.update_file(&child).unwrap().changed());
+        assert_eq!(kind(&child).0, "subagent");
+        // 删除主会话时连带删除子会话索引
+        assert_eq!(index.remove_subagents_of("p1").unwrap(), 1);
+        assert_eq!(
+            index
+                .with_connection(|c| c.query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE kind = 'subagent'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                ))
+                .unwrap(),
+            0
+        );
+        assert_eq!(index.list(None, None).unwrap().items.len(), 1);
     }
 
     #[test]

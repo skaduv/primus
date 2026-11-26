@@ -1,4 +1,4 @@
-//! 会话目录监听（第 10.2 节、ADR 0006）：notify 监听 `core/sessions/`，按路径合并事件后交给会话索引增量更新，
+//! 会话目录监听（第 10.2 节、ADR 0006）：notify 监听 `core/sessions/`（以及子 Agent 的 `artifacts/subagents/`，ADR 0025），按路径合并事件后交给会话索引增量更新，
 //! 索引有变化时经 `session_watch` 注册的 Channel 通知前端（只推“变了”的信号与序号，不推内容）。
 //!
 //! - 启动后先开始监听、再全量扫描一次，扫描期间写入的文件不会漏掉。
@@ -87,9 +87,21 @@ pub(crate) fn start(index: Arc<SessionIndex>, notifier: Arc<IndexNotifier>) -> J
             if let Err(e) = std::fs::create_dir_all(index.sessions_dir()) {
                 eprintln!("无法创建会话目录：{e}");
             }
+            // 子 Agent 的子会话目录（ADR 0025）也监听：用量统计要包含子 Agent 的调用
+            if let Some(dir) = index.subagents_dir()
+                && let Err(e) = std::fs::create_dir_all(dir)
+            {
+                eprintln!("无法创建子 Agent 子会话目录：{e}");
+            }
             let rescan_tx = tx.clone();
             let watcher = notify::recommended_watcher(tx).and_then(|mut w| {
                 w.watch(index.sessions_dir(), RecursiveMode::Recursive)?;
+                if let Some(dir) = index.subagents_dir()
+                    && let Err(e) = w.watch(dir, RecursiveMode::Recursive)
+                {
+                    // 子会话目录监听不了不影响会话列表；全量扫描时仍会索引
+                    eprintln!("子 Agent 子会话目录监听启动失败：{e}");
+                }
                 Ok(w)
             });
             match &watcher {

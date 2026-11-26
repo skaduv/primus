@@ -160,6 +160,7 @@ export function UsageCallTable({
                     className="mt-0.5 block text-2xs text-muted"
                   >
                     {dateTimeFmt.format(call.timestamp)}
+                    {call.subagent && <span className="ml-1.5">{t.subagentCall}</span>}
                   </time>
                 </td>
                 <CallCell label={t.input} numeric>

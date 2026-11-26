@@ -651,6 +651,11 @@ pub(crate) fn session_delete(
     )?;
     // 会话的 Core 已在 delete_session 里结束：连带删除 artifacts/subagents/<会话>/ 与检查点引用（尽力而为）
     if let Some(id) = id {
+        if let Some(name) = crate::subagents::subagent_dir_name(&id)
+            && let Err(e) = index.remove_subagents_of(&name)
+        {
+            eprintln!("删除会话 {id} 的子 Agent 索引失败：{e}");
+        }
         for e in crate::subagents::remove_session_data(
             &paths.artifacts_dir(),
             &paths.checkpoints_dir(),
