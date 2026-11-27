@@ -984,6 +984,15 @@ pub(crate) struct SshConnectResult {
     pub(crate) message: String,
 }
 
+/// 独立判断保险库中是否存在指定 SSH 服务器的已存密码（不以本次是否加载旧密码推断）。
+fn ssh_has_saved_password(
+    vault: &crate::vault::Vault,
+    secret_id: &str,
+    loaded: Option<&String>,
+) -> bool {
+    loaded.is_some() || vault.get(secret_id).ok().flatten().is_some()
+}
+
 /// 测试 SSH 连通性、核对/信任主机指纹，并在密码认证成功后经 DPAPI 保险库加密保存密码（附录 B `ssh_connect`）。
 #[tauri::command(async)]
 pub(crate) fn ssh_connect(
@@ -1026,7 +1035,11 @@ pub(crate) fn ssh_connect(
             fingerprint: None,
             host_key_algorithm: None,
             expected_fingerprint: None,
-            has_password: Some(saved_password.is_some()),
+            has_password: Some(ssh_has_saved_password(
+                &vault,
+                &secret_id,
+                saved_password.as_ref(),
+            )),
             message: "连接远程主机超时，请检查网络、地址和端口".to_owned(),
         });
     }
@@ -1062,8 +1075,8 @@ pub(crate) fn ssh_connect(
                 return Err(format!("连接成功，但保存密码到保险库失败：{e}"));
             }
         }
-    } else if !has_password {
-        has_password = vault.get(&secret_id).ok().flatten().is_some();
+    } else {
+        has_password = ssh_has_saved_password(&vault, &secret_id, saved_password.as_ref());
     }
     result.has_password = Some(has_password);
     Ok(result)
@@ -1140,6 +1153,25 @@ mod tests {
         ] {
             assert!(check_external_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn ssh_has_saved_password_checks_vault_independently() {
+        let dir = crate::supervisor::tests::TempDir::new();
+        let vault = crate::vault::Vault::new(&dir.0);
+        let secret_id = crate::vault::ssh_secret_id("550E8400-e29b-41d4-a716-446655440000")
+            .expect("大写 ASCII UUID 应被接受并规范化");
+        assert_eq!(crate::vault::ssh_secret_id("Key"), None, "拒绝非 ASCII ID");
+        assert!(
+            !super::ssh_has_saved_password(&vault, &secret_id, None),
+            "保险库无密码时应返回 false"
+        );
+        vault.set(&secret_id, "old-secret").unwrap();
+        // 模拟用户输入新密码导致未预加载 saved_password（loaded = None），但连接超时
+        assert!(
+            super::ssh_has_saved_password(&vault, &secret_id, None),
+            "未预加载旧密码但保险库已有密码时仍应返回 true"
+        );
     }
 
     use super::*;

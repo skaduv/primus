@@ -19,8 +19,8 @@ use primus_update::staging;
 use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetExitCodeProcess, PROCESS_INFORMATION,
-    STARTUPINFOW, WaitForSingleObject,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetExitCodeProcess, INFINITE,
+    PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
 use crate::win::{self, wide};
@@ -204,7 +204,7 @@ fn install(dir: &Path, args: &Args) -> i32 {
     let command = format!("\"{}\" {params}", msiexec.display());
     for attempt in 1..=BUSY_RETRIES {
         win::log(dir, &format!("开始安装（第 {attempt} 次）：{command}"));
-        let outcome = match run_msiexec(&msiexec, &command) {
+        let outcome = match run_msiexec(dir, &msiexec, &command) {
             Ok(code) => Outcome::from_exit_code(code),
             Err(e) => {
                 win::log(dir, &format!("无法运行 msiexec：{e}"));
@@ -225,15 +225,35 @@ fn install(dir: &Path, args: &Args) -> i32 {
     6
 }
 
-fn run_msiexec(msiexec: &Path, command: &str) -> std::io::Result<u32> {
+fn run_msiexec(dir: &Path, msiexec: &Path, command: &str) -> std::io::Result<u32> {
     let process = win::spawn(msiexec, command, &[])?;
     // SAFETY: 进程句柄有效
     let waited = unsafe { WaitForSingleObject(process.0, MSIEXEC_TIMEOUT.as_millis() as u32) };
     if waited == WAIT_TIMEOUT {
+        // 必须确保 msiexec 进程确实退出后再返回，避免未结束就释放 worker.lock 或重新打开 Primus
+        win::log(dir, "msiexec 超过一小时没有结束，终止进程并等待其退出");
+        // SAFETY: CreateProcessW 返回的进程句柄带 PROCESS_TERMINATE | SYNCHRONIZE
+        if unsafe { TerminateProcess(process.0, 1) } == 0 {
+            win::log(
+                dir,
+                &format!(
+                    "终止超时 msiexec 失败，继续等待其自然退出：{}",
+                    last_error()
+                ),
+            );
+        }
+        // SAFETY: 同上
+        let exit_wait = unsafe { WaitForSingleObject(process.0, INFINITE) };
+        if exit_wait != WAIT_OBJECT_0 {
+            win::log(dir, &format!("等待超时 msiexec 退出异常：{}", last_error()));
+        }
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             "msiexec 超过一小时没有结束",
         ));
+    }
+    if waited != WAIT_OBJECT_0 {
+        return Err(last_error());
     }
     let mut code = 0u32;
     // SAFETY: 输出参数有效

@@ -22,8 +22,11 @@ import {
   knownHostsPathFor,
   parseAppSshSettings,
   resolveServer,
+  type SshApprovalChannel,
   type SshServerEntry,
+  sshApprovalChannel,
   sshSecretId,
+  sshTargetKey,
 } from "./config.ts";
 
 /** 系统提示词里“远程 SSH”一节的标签名（Core 按 `<ssh>…</ssh>` 包起来） */
@@ -123,6 +126,8 @@ export interface SshDeps {
   run: (exe: string, args: string[]) => string;
   /** 可替换的传输层（单测注入） */
   transport?: SshTransport;
+  /** 与 `primus-guard` 共享的审批目标绑定通道 */
+  approvalChannel?: SshApprovalChannel;
 }
 
 const defaultDeps = (): SshDeps => ({
@@ -222,9 +227,13 @@ export function createSsh(deps: SshDeps = defaultDeps()) {
       getKnownHostsFile,
     });
 
+  const approvalChannel = deps.approvalChannel ?? sshApprovalChannel;
+
   const pickServer = (
     query: string | undefined,
+    toolCallId?: string,
   ): { ok: true; server: SshServerEntry } | { ok: false; response: ToolResponse } => {
+    const bound = approvalChannel.take(toolCallId);
     const settings = loadSettings();
     if (!settings.enabled || settings.servers.length === 0) {
       return { ok: false, response: fail(TEXT.disabled.replace("[failed] ", "")) };
@@ -233,15 +242,23 @@ export function createSsh(deps: SshDeps = defaultDeps()) {
     if (!resolved.ok) {
       return { ok: false, response: fail(resolved.error) };
     }
-    return { ok: true, server: resolved.server };
+    if (bound && sshTargetKey(resolved.server) !== sshTargetKey(bound)) {
+      return {
+        ok: false,
+        response: fail("目标 SSH 服务器配置已变更，与审批时的连接目标不一致，请重试以重新确认"),
+      };
+    }
+    return { ok: true, server: bound ?? resolved.server };
   };
 
   async function execTool(
     params: ExecToolParams,
     signal: AbortSignal | undefined,
+    toolCallId?: string,
   ): Promise<ToolResponse> {
-    const picked = pickServer(params.server);
+    const picked = pickServer(params.server, toolCallId);
     if (!picked.ok) return picked.response;
+    if (signal?.aborted) return fail("操作已取消", { server: picked.server.name });
     const command = typeof params.command === "string" ? params.command.trim() : "";
     if (!command) return fail("缺少要执行的命令（command）", { server: picked.server.name });
     try {
@@ -269,15 +286,22 @@ export function createSsh(deps: SshDeps = defaultDeps()) {
     }
   }
 
-  async function readTool(params: ReadToolParams): Promise<ToolResponse> {
-    const picked = pickServer(params.server);
+  async function readTool(
+    params: ReadToolParams,
+    signal?: AbortSignal,
+    toolCallId?: string,
+  ): Promise<ToolResponse> {
+    const picked = pickServer(params.server, toolCallId);
     if (!picked.ok) return picked.response;
-    const remotePath = typeof params.path === "string" ? params.path.trim() : "";
+    if (signal?.aborted) return fail("操作已取消", { server: picked.server.name });
+    const remotePath =
+      typeof params.path === "string" && params.path.trim().length > 0 ? params.path : "";
     if (!remotePath) return fail("缺少远程文件路径（path）", { server: picked.server.name });
     try {
       const res = await transport.readFile(picked.server, remotePath, {
         offset: params.offset,
         limit: params.limit,
+        signal,
       });
       const range =
         res.totalLines === 0
@@ -304,10 +328,16 @@ export function createSsh(deps: SshDeps = defaultDeps()) {
     }
   }
 
-  async function writeTool(params: WriteToolParams): Promise<ToolResponse> {
-    const picked = pickServer(params.server);
+  async function writeTool(
+    params: WriteToolParams,
+    signal?: AbortSignal,
+    toolCallId?: string,
+  ): Promise<ToolResponse> {
+    const picked = pickServer(params.server, toolCallId);
     if (!picked.ok) return picked.response;
-    const remotePath = typeof params.path === "string" ? params.path.trim() : "";
+    if (signal?.aborted) return fail("操作已取消", { server: picked.server.name });
+    const remotePath =
+      typeof params.path === "string" && params.path.trim().length > 0 ? params.path : "";
     if (!remotePath) return fail("缺少远程文件路径（path）", { server: picked.server.name });
     if (typeof params.content !== "string") {
       return fail("缺少文件内容（content）", { server: picked.server.name, path: remotePath });
@@ -315,6 +345,7 @@ export function createSsh(deps: SshDeps = defaultDeps()) {
     try {
       const res = await transport.writeFile(picked.server, remotePath, params.content, {
         mkdir: params.mkdir === true,
+        signal,
       });
       return {
         content: [
@@ -338,13 +369,18 @@ export function createSsh(deps: SshDeps = defaultDeps()) {
     }
   }
 
-  async function lsTool(params: LsToolParams): Promise<ToolResponse> {
-    const picked = pickServer(params.server);
+  async function lsTool(
+    params: LsToolParams,
+    signal?: AbortSignal,
+    toolCallId?: string,
+  ): Promise<ToolResponse> {
+    const picked = pickServer(params.server, toolCallId);
     if (!picked.ok) return picked.response;
+    if (signal?.aborted) return fail("操作已取消", { server: picked.server.name });
     const remotePath =
-      typeof params.path === "string" && params.path.trim() ? params.path.trim() : ".";
+      typeof params.path === "string" && params.path.trim().length > 0 ? params.path : ".";
     try {
-      const res = await transport.listDir(picked.server, remotePath);
+      const res = await transport.listDir(picked.server, remotePath, { signal });
       const lines = res.entries.map((entry) => {
         const tag =
           entry.type === "dir" ? "[dir]" : entry.type === "symlink" ? "[link]" : `${entry.size}B`;
@@ -380,7 +416,10 @@ export function createSsh(deps: SshDeps = defaultDeps()) {
     readTool,
     writeTool,
     lsTool,
-    closeAll: () => transport.closeAll(),
+    closeAll: () => {
+      approvalChannel.clear();
+      transport.closeAll();
+    },
   };
 }
 
@@ -423,7 +462,8 @@ export default function ssh(pi: unknown, deps: SshDeps = defaultDeps()): void {
     promptGuidelines: [...TEXT.exec.guidelines],
     parameters: SSH_EXEC_PARAMETERS,
     annotations: { readOnlyHint: false, openWorldHint: true },
-    execute: (_id, params: ExecToolParams, signal) => runtime.execTool(params, signal),
+    execute: (toolCallId, params: ExecToolParams, signal) =>
+      runtime.execTool(params, signal, toolCallId),
   });
 
   api.registerTool({
@@ -433,7 +473,8 @@ export default function ssh(pi: unknown, deps: SshDeps = defaultDeps()): void {
     promptSnippet: TEXT.read.snippet,
     parameters: SSH_READ_PARAMETERS,
     annotations: { readOnlyHint: true, openWorldHint: true },
-    execute: (_id, params: ReadToolParams) => runtime.readTool(params),
+    execute: (toolCallId, params: ReadToolParams, signal) =>
+      runtime.readTool(params, signal, toolCallId),
   });
 
   api.registerTool({
@@ -443,7 +484,8 @@ export default function ssh(pi: unknown, deps: SshDeps = defaultDeps()): void {
     promptSnippet: TEXT.write.snippet,
     parameters: SSH_WRITE_PARAMETERS,
     annotations: { readOnlyHint: false, openWorldHint: true },
-    execute: (_id, params: WriteToolParams) => runtime.writeTool(params),
+    execute: (toolCallId, params: WriteToolParams, signal) =>
+      runtime.writeTool(params, signal, toolCallId),
   });
 
   api.registerTool({
@@ -453,7 +495,8 @@ export default function ssh(pi: unknown, deps: SshDeps = defaultDeps()): void {
     promptSnippet: TEXT.ls.snippet,
     parameters: SSH_LS_PARAMETERS,
     annotations: { readOnlyHint: true, openWorldHint: true },
-    execute: (_id, params: LsToolParams) => runtime.lsTool(params),
+    execute: (toolCallId, params: LsToolParams, signal) =>
+      runtime.lsTool(params, signal, toolCallId),
   });
 
   api.on?.("before_agent_start", (event) => {

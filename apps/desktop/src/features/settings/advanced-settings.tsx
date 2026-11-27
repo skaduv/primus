@@ -37,14 +37,24 @@ interface PendingHostKey {
   expectedFingerprint?: string;
 }
 
-const SAFE_HOST_PATTERN = /^[A-Za-z0-9._:[\]-]+$/;
+const SAFE_HOST_PATTERN = /^[A-Za-z0-9._:-]+$/;
 const SAFE_USER_PATTERN = /^[A-Za-z0-9._@+-]+$/;
+
+function isValidHostAddress(address: string): boolean {
+  if (!address || address.length > 255 || address.startsWith("-")) return false;
+  if (address.includes("[") || address.includes("]")) {
+    if (!address.startsWith("[") || !address.endsWith("]")) return false;
+    const inner = address.slice(1, -1);
+    return inner.includes(":") && /^[0-9A-Fa-f:.]+$/.test(inner);
+  }
+  return SAFE_HOST_PATTERN.test(address);
+}
 
 function validateEndpoint(
   draft: Pick<ServerDraft, "address" | "port" | "username">,
 ): { ok: true; address: string; port: string; username: string } | { ok: false; error: string } {
   const address = draft.address.trim();
-  if (!address || address.startsWith("-") || !SAFE_HOST_PATTERN.test(address)) {
+  if (!isValidHostAddress(address)) {
     return { ok: false, error: t.invalidAddress };
   }
   const portText = draft.port.trim();
@@ -88,7 +98,8 @@ function formatEndpoint(address: string, port: string): string {
 }
 
 function buildSshCommand(username: string, address: string, port: string): string {
-  return port === "22" ? `ssh ${username}@${address}` : `ssh -p ${port} ${username}@${address}`;
+  const host = address.startsWith("[") && address.endsWith("]") ? address.slice(1, -1) : address;
+  return port === "22" ? `ssh ${username}@${host}` : `ssh -p ${port} ${username}@${host}`;
 }
 
 export function AdvancedSettings({ enabled }: { enabled: boolean }) {
@@ -107,9 +118,15 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
   const [savedPasswords, setSavedPasswords] = useState<Record<string, boolean>>({});
   const [pendingHostKey, setPendingHostKey] = useState<PendingHostKey | null>(null);
   const dialogSessionRef = useRef(0);
+  // 按服务器区分的密码状态版本号：防止滞后的 sshCredentialStatus 查询覆盖用户刚完成的清除或保存操作
+  const passwordVersionRef = useRef<Record<string, number>>({});
   const creating = selected === "new";
   const editingServer = selected && selected !== "new" ? selected : null;
   const busy = submitting || connecting;
+
+  function bumpPasswordVersion(serverId: string) {
+    passwordVersionRef.current[serverId] = (passwordVersionRef.current[serverId] ?? 0) + 1;
+  }
 
   // 查询保险库中各服务器是否已存密码（只返回布尔值，绝不返回密码）
   const serverIdsKey = servers.map((s) => s.id).join(",");
@@ -117,10 +134,24 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
     if (!enabled || !serverIdsKey) return;
     let cancelled = false;
     const ids = serverIdsKey.split(",").filter(Boolean);
+    const snapshotVersions = Object.fromEntries(
+      ids.map((id) => [id, passwordVersionRef.current[id] ?? 0]),
+    );
     void getPlatform()
       .then((platform) => platform.sshCredentialStatus?.(ids))
       .then((map) => {
-        if (!cancelled && map) setSavedPasswords(map);
+        if (cancelled || !map) return;
+        setSavedPasswords((prev) => {
+          const next: Record<string, boolean> = {};
+          for (const id of ids) {
+            if ((passwordVersionRef.current[id] ?? 0) !== snapshotVersions[id]) {
+              if (id in prev) next[id] = Boolean(prev[id]);
+            } else if (id in map) {
+              next[id] = Boolean(map[id]);
+            }
+          }
+          return next;
+        });
       })
       .catch(() => {});
     return () => {
@@ -219,6 +250,7 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
       if (session !== dialogSessionRef.current) return;
       if (typeof result.hasPassword === "boolean") {
         const hasPwd = result.hasPassword;
+        bumpPasswordVersion(server.id);
         setSavedPasswords((prev) => ({ ...prev, [server.id]: hasPwd }));
       }
       if (result.status === "connected") {
@@ -288,16 +320,56 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
 
   async function handleClearPassword() {
     if (!editingServer || busy) return;
+    const clearingId = editingServer.id;
     const session = dialogSessionRef.current;
     setSubmitting(true);
     try {
       const platform = await getPlatform();
-      await platform.sshClearSecret(editingServer.id);
+      await platform.sshClearSecret(clearingId);
+      bumpPasswordVersion(clearingId);
+      setSavedPasswords((prev) => ({ ...prev, [clearingId]: false }));
       if (session === dialogSessionRef.current) {
-        setSavedPasswords((prev) => ({ ...prev, [editingServer.id]: false }));
         setPassword("");
         setNotice(t.clearedPassword);
       }
+    } catch (err) {
+      if (session === dialogSessionRef.current) {
+        setNotice(err instanceof Error && err.message ? err.message : "清除密码失败");
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleDeleteServer() {
+    if (!enabled || !editingServer || busy) return;
+    const deletingId = editingServer.id;
+    const session = dialogSessionRef.current;
+    setSubmitting(true);
+    setNotice("");
+    try {
+      const platform = await getPlatform();
+      if (platform.sshClearSecret) {
+        await platform.sshClearSecret(deletingId);
+        bumpPasswordVersion(deletingId);
+        setSavedPasswords((prev) => ({ ...prev, [deletingId]: false }));
+      }
+      const ok = await patchSettings({
+        sshServers: servers.filter((s) => s.id !== deletingId),
+      });
+      if (!ok) return;
+      bumpPasswordVersion(deletingId);
+      setSavedPasswords((prev) => {
+        const next = { ...prev };
+        delete next[deletingId];
+        return next;
+      });
+      setConnectedIds((prev) => {
+        const next = { ...prev };
+        delete next[deletingId];
+        return next;
+      });
+      if (session === dialogSessionRef.current) close();
     } catch (err) {
       if (session === dialogSessionRef.current) {
         setNotice(err instanceof Error && err.message ? err.message : "清除密码失败");
@@ -522,26 +594,7 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
                           disabled={busy}
                           className={settingsDangerButtonClass}
                           onClick={() => {
-                            const deletingId = editingServer.id;
-                            void saveServers(servers.filter((s) => s.id !== deletingId)).then(
-                              async (ok) => {
-                                if (!ok) return;
-                                try {
-                                  await (await getPlatform()).sshClearSecret?.(deletingId);
-                                } catch {}
-                                setSavedPasswords((prev) => {
-                                  const next = { ...prev };
-                                  delete next[deletingId];
-                                  return next;
-                                });
-                                setConnectedIds((prev) => {
-                                  const next = { ...prev };
-                                  delete next[deletingId];
-                                  return next;
-                                });
-                                close();
-                              },
-                            );
+                            void handleDeleteServer();
                           }}
                         >
                           <Icon name="trash" size="xs" />

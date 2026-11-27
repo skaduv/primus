@@ -1,24 +1,37 @@
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Writable } from "node:stream";
 import { SSH_EXEC_TOOL, SSH_LS_TOOL, SSH_READ_TOOL, SSH_WRITE_TOOL } from "@primus/protocol";
 import { Server as SshServer } from "ssh2";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { approvalKey, decide, decidePlan, describeCall } from "../guard/index.ts";
+import {
+  approvalKey,
+  CHOICES,
+  createGuard,
+  decide,
+  decidePlan,
+  describeCall,
+} from "../guard/index.ts";
 import { probeSshConnection, SshPool, type SshTransport } from "./client.ts";
 import {
   checkHostKey,
+  createSshApprovalChannel,
   fingerprintSha256,
   hostKeyId,
+  isValidHost,
+  normalizeHost,
+  normalizeServerId,
   parseAppSshSettings,
   parseHostKeyAlgorithm,
   readKnownHosts,
   resolveServer,
+  trustKnownHost,
 } from "./config.ts";
-import ssh, { SSH_PROMPT_SECTION } from "./index.ts";
-import { runSshProbe } from "./probe.ts";
+import ssh, { createSsh, SSH_PROMPT_SECTION } from "./index.ts";
+import { runSshProbe, writeProbeResult } from "./probe.ts";
 
 const tempDirs: string[] = [];
 function makeTempDir(): string {
@@ -123,6 +136,90 @@ describe("primus-ssh 配置解析与主机指纹（TOFU）", () => {
       fingerprint: fingerprintSha256(key2),
       expectedFingerprint: fingerprintSha256(key1),
     });
+  });
+
+  it("拒绝非 ASCII 服务器 ID、支持大写 ASCII UUID，并规范化带方括号 IPv6 地址", () => {
+    expect(normalizeServerId("Key")).toBeUndefined();
+    expect(normalizeServerId("550E8400-e29b-41d4-a716-446655440000")).toBe(
+      "550e8400-e29b-41d4-a716-446655440000",
+    );
+    expect(isValidHost("[::1]")).toBe(true);
+    expect(isValidHost("::1")).toBe(true);
+    expect(isValidHost("[not-ipv6]")).toBe(false);
+    expect(isValidHost("[::1")).toBe(false);
+    expect(normalizeHost("[::1]")).toBe("::1");
+    expect(hostKeyId("[::1]", 22)).toBe("[::1]:22");
+
+    const parsed = parseAppSshSettings(
+      JSON.stringify({
+        advancedEnabled: true,
+        sshServers: [
+          { id: "Key", name: "非ASCII", address: "10.0.0.1", port: "22", username: "ops" },
+          {
+            id: "550E8400-E29B-41D4-A716-446655440000",
+            name: "IPv6主机",
+            address: "[::1]",
+            port: "2222",
+            username: "ops",
+          },
+        ],
+      }),
+    );
+    expect(parsed.servers).toEqual([
+      {
+        id: "550e8400-e29b-41d4-a716-446655440000",
+        name: "IPv6主机",
+        address: "::1",
+        port: 2222,
+        username: "ops",
+      },
+    ]);
+  });
+
+  it("trustKnownHost 在临界区内合并多个主机且不遗留锁文件", () => {
+    const dir = makeTempDir();
+    const known = join(dir, "ssh-known-hosts.json");
+    const algo = Buffer.from("ssh-ed25519", "ascii");
+    const k1 = Buffer.concat([Buffer.from([0, 0, 0, algo.length]), algo, Buffer.from("host-a")]);
+    const k2 = Buffer.concat([Buffer.from([0, 0, 0, algo.length]), algo, Buffer.from("host-b")]);
+    trustKnownHost(known, "10.0.0.1", 22, k1);
+    trustKnownHost(known, "[::1]", 2222, k2);
+    const store = readKnownHosts(known);
+    expect(Object.keys(store.hosts).sort()).toEqual(["10.0.0.1:22", "[::1]:2222"]);
+    expect(existsSync(`${known}.lock`)).toBe(false);
+  });
+
+  it("writeProbeResult 等待异步 stdout 写入完成后再退出，并处理写入错误", async () => {
+    const written: string[] = [];
+    const exitCodes: number[] = [];
+    const asyncOut = new Writable({
+      write(chunk, _enc, cb) {
+        setTimeout(() => {
+          written.push(chunk.toString("utf8"));
+          cb();
+        }, 15);
+      },
+    });
+    const code = await writeProbeResult({ status: "connected", message: "ok" }, asyncOut, (c) =>
+      exitCodes.push(c),
+    );
+    expect(code).toBe(0);
+    expect(exitCodes).toEqual([0]);
+    expect(JSON.parse(written.join(""))).toEqual({ status: "connected", message: "ok" });
+
+    const errCodes: number[] = [];
+    const failOut = new Writable({
+      write(_chunk, _enc, cb) {
+        cb(new Error("broken pipe"));
+      },
+    });
+    const failCode = await writeProbeResult(
+      { status: "connect_failed", message: "too large" },
+      failOut,
+      (c) => errCodes.push(c),
+    );
+    expect(failCode).toBe(1);
+    expect(errCodes).toEqual([1]);
   });
 });
 
@@ -275,6 +372,166 @@ describe("primus-ssh 扩展工具注册、开关联动与 guard 审批", () => {
     expect(
       describeCall({ toolName: SSH_EXEC_TOOL, input: { server: "prod", command: "uptime" } }, "/"),
     ).toContain("prod");
+  });
+
+  it("SSH 文件工具保留路径原始尾随空格，并透传 AbortSignal 拒绝已取消调用", async () => {
+    const readFile = vi.fn(async () => ({
+      content: "ok",
+      totalLines: 1,
+      startLine: 1,
+      endLine: 1,
+      truncated: false,
+      sizeBytes: 2,
+    }));
+    const writeFile = vi.fn(async () => ({ bytesWritten: 3 }));
+    const listDir = vi.fn(async () => ({ entries: [], total: 0, truncated: false }));
+    const mockTransport: SshTransport = {
+      exec: vi.fn(async () => ({ exitCode: 0, output: "", truncated: false })),
+      readFile,
+      writeFile,
+      listDir,
+      closeAll: vi.fn(),
+    };
+    const settingsText = JSON.stringify({
+      advancedEnabled: true,
+      sshServers: [
+        { id: "srv-1", name: "测试机", address: "10.0.0.1", port: "22", username: "ops" },
+      ],
+    });
+    const tools = new Map<
+      string,
+      { execute: (id: string, params: unknown, signal?: AbortSignal) => Promise<unknown> }
+    >();
+    ssh(
+      {
+        registerTool: (tool: {
+          name: string;
+          execute: (id: string, params: unknown, signal?: AbortSignal) => Promise<unknown>;
+        }) => {
+          tools.set(tool.name, tool);
+        },
+      },
+      {
+        env: { PRIMUS_APP_SETTINGS: "/fake/settings.json" },
+        readSettings: () => settingsText,
+        run: () => "",
+        transport: mockTransport,
+      },
+    );
+
+    const ac = new AbortController();
+    await tools
+      .get(SSH_WRITE_TOOL)
+      ?.execute("w1", { path: "/srv/report.txt ", content: "abc" }, ac.signal);
+    expect(writeFile).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "srv-1" }),
+      "/srv/report.txt ",
+      "abc",
+      { mkdir: false, signal: ac.signal },
+    );
+
+    await tools.get(SSH_READ_TOOL)?.execute("r1", { path: "/srv/report.txt " }, ac.signal);
+    expect(readFile).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "srv-1" }),
+      "/srv/report.txt ",
+      { offset: undefined, limit: undefined, signal: ac.signal },
+    );
+
+    await tools.get(SSH_LS_TOOL)?.execute("l1", { path: "/srv/dir " }, ac.signal);
+    expect(listDir).toHaveBeenCalledWith(expect.objectContaining({ id: "srv-1" }), "/srv/dir ", {
+      signal: ac.signal,
+    });
+
+    // 已取消的 signal 不应执行任何写入
+    const aborted = new AbortController();
+    aborted.abort();
+    const res = (await tools
+      .get(SSH_WRITE_TOOL)
+      ?.execute("w2", { path: "/srv/x.txt", content: "no" }, aborted.signal)) as {
+      isError?: boolean;
+      content: { text: string }[];
+    };
+    expect(res.isError).toBe(true);
+    expect(res.content[0]?.text).toContain("取消");
+    expect(writeFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("SSH 审批键绑定解析后的服务器身份与连接目标：配置变更后不复用旧“始终允许”且执行核验目标一致", async () => {
+    const channel = createSshApprovalChannel();
+    let settings = {
+      enabled: true,
+      servers: [{ id: "dev-1", name: "开发机", address: "10.0.0.1", port: 22, username: "dev" }],
+    };
+    let toolCallHandler: ((event: unknown, ctx: unknown) => Promise<unknown>) | undefined;
+    const { guard } = createGuard("ask", undefined, undefined, false, {
+      loadSshSettings: () => ({ configured: true, settings }),
+      sshChannel: channel,
+    });
+    guard({
+      registerCommand: () => {},
+      on: (event: string, handler: (e: unknown, c: unknown) => Promise<unknown>) => {
+        if (event === "tool_call") toolCallHandler = handler;
+      },
+      getAllTools: () => [{ name: SSH_EXEC_TOOL, annotations: { openWorldHint: true } }],
+    });
+
+    const select = vi.fn(async () => CHOICES.always);
+    const ctx = { hasUI: true, cwd: "/work", ui: { select } };
+
+    // 1. 省略 server 对开发机选“始终允许”
+    const firstDecision = await toolCallHandler?.(
+      { toolCallId: "tc-1", toolName: SSH_EXEC_TOOL, input: { command: "uname" } },
+      ctx,
+    );
+    expect(firstDecision).toBeUndefined();
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(select.mock.calls[0]?.[0]).toContain("dev@10.0.0.1:22");
+
+    // 2. 配置未变，再次省略 server 命中缓存，无需再次弹窗
+    const secondDecision = await toolCallHandler?.(
+      { toolCallId: "tc-2", toolName: SSH_EXEC_TOOL, input: { command: "uname" } },
+      ctx,
+    );
+    expect(secondDecision).toBeUndefined();
+    expect(select).toHaveBeenCalledTimes(1);
+
+    // 3. 把唯一服务器换成生产机（即使沿用同一 id 但改了地址/端口/用户名），旧审批不得复用
+    settings = {
+      enabled: true,
+      servers: [{ id: "dev-1", name: "生产机", address: "10.0.0.9", port: 2222, username: "root" }],
+    };
+    select.mockResolvedValueOnce(CHOICES.deny);
+    const thirdDecision = await toolCallHandler?.(
+      { toolCallId: "tc-3", toolName: SSH_EXEC_TOOL, input: { command: "uname" } },
+      ctx,
+    );
+    expect(select).toHaveBeenCalledTimes(2);
+    expect(select.mock.calls[1]?.[0]).toContain("root@10.0.0.9:2222");
+    expect(thirdDecision).toMatchObject({ block: true });
+
+    // 4. 审批通过（绑定 tc-2 对应开发机），但在执行前配置已变更为生产机 → 执行阶段拒绝发送给新目标
+    const execMock = vi.fn(async () => ({ exitCode: 0, output: "ok", truncated: false }));
+    const runtime = createSsh({
+      env: { PRIMUS_APP_SETTINGS: "/fake/settings.json" },
+      readSettings: () =>
+        JSON.stringify({
+          advancedEnabled: true,
+          sshServers: settings.servers.map((s) => ({ ...s, port: String(s.port) })),
+        }),
+      run: () => "",
+      approvalChannel: channel,
+      transport: {
+        exec: execMock,
+        readFile: vi.fn(),
+        writeFile: vi.fn(),
+        listDir: vi.fn(),
+        closeAll: vi.fn(),
+      },
+    });
+    const execRes = await runtime.execTool({ command: "uname" }, undefined, "tc-2");
+    expect(execRes.isError).toBe(true);
+    expect(execRes.content[0]?.text).toContain("配置已变更");
+    expect(execMock).not.toHaveBeenCalled();
   });
 });
 
@@ -438,6 +695,320 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
       } finally {
         pool.closeAll();
       }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("覆盖 Agent 不可用回退、加密私钥跳过、空行读取、大目录分批 Top-K、SFTP 通道关闭重开、空闲回收、exec/write 取消超时与 closeAll 竞态", async () => {
+    const dir = makeTempDir();
+    const knownHostsFile = join(dir, "ssh-known-hosts.json");
+    const hostKey = generateTestHostKeyPem();
+
+    // 生成一把带口令的 id_ed25519（应跳过）和一把无口令的 id_rsa（应成功认证）
+    const sshDir = join(dir, ".ssh");
+    mkdirSync(sshDir, { recursive: true });
+    const encryptedEd = generateKeyPairSync("ed25519", {
+      privateKeyEncoding: {
+        type: "pkcs8",
+        format: "pem",
+        cipher: "aes-256-cbc",
+        passphrase: "locked",
+      },
+      publicKeyEncoding: { type: "spki", format: "pem" },
+    });
+    const plainRsa = generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: "pkcs1", format: "pem" },
+      publicKeyEncoding: { type: "spki", format: "pem" },
+    });
+    writeFileSync(join(sshDir, "id_ed25519"), encryptedEd.privateKey, "utf8");
+    writeFileSync(join(sshDir, "id_rsa"), plainRsa.privateKey, "utf8");
+
+    const virtualFiles = new Map<string, Buffer>([
+      ["/empty.txt", Buffer.from("")],
+      ["/one-lf.txt", Buffer.from("\n")],
+      ["/one-crlf.txt", Buffer.from("\r\n")],
+    ]);
+    let sftpOpens = 0;
+    let lastSftpSession: { end: () => void } | undefined;
+    let closedDirHandles = 0;
+    let stallExecAccept = false;
+    let delayedAccept:
+      | (() => { close: () => void; on: (e: string, cb: () => void) => void })
+      | undefined;
+    let delayedStreamClosed = false;
+    let holdExecMs = 0;
+    let delayAuthMs = 0;
+    let openConnections = 0;
+
+    const server = new SshServer({ hostKeys: [hostKey] }, (client) => {
+      openConnections += 1;
+      client.on("close", () => {
+        openConnections = Math.max(0, openConnections - 1);
+      });
+      client.on("error", () => {});
+      client.on("authentication", (ctx) => {
+        const respond = () => {
+          if (ctx.method === "publickey" || (ctx.method === "password" && ctx.password === "pw")) {
+            ctx.accept();
+          } else {
+            ctx.reject(["publickey", "password"]);
+          }
+        };
+        if (delayAuthMs > 0) setTimeout(respond, delayAuthMs);
+        else respond();
+      });
+      client.on("ready", () => {
+        client.on("session", (accept) => {
+          const session = accept();
+          session.on("exec", (acceptExec, _reject, info) => {
+            if (stallExecAccept) {
+              delayedAccept = () => {
+                const stream = acceptExec();
+                stream.resume();
+                session.once("close", () => {
+                  delayedStreamClosed = true;
+                });
+                stream.once("close", () => {
+                  delayedStreamClosed = true;
+                });
+                return stream;
+              };
+              return;
+            }
+            const stream = acceptExec();
+            const finish = () => {
+              stream.write(`ok:${info.command}`);
+              stream.exit(0);
+              stream.end();
+            };
+            if (holdExecMs > 0) setTimeout(finish, holdExecMs);
+            else finish();
+          });
+          session.on("sftp", (acceptSftp) => {
+            sftpOpens += 1;
+            const sftp = acceptSftp();
+            lastSftpSession = sftp;
+            let nextHandle = 1;
+            const handles = new Map<
+              number,
+              { path: string; batch: number; isDir: boolean; chunks?: Buffer[] }
+            >();
+            sftp.on("OPEN", (reqid, filename) => {
+              const id = nextHandle++;
+              handles.set(id, { path: filename, batch: 0, isDir: false, chunks: [] });
+              const buf = Buffer.alloc(4);
+              buf.writeUInt32BE(id, 0);
+              sftp.handle(reqid, buf);
+            });
+            sftp.on("READ", (reqid, handle, offset, len) => {
+              const h = handles.get(handle.readUInt32BE(0));
+              const data = h ? virtualFiles.get(h.path) : undefined;
+              if (!data) {
+                sftp.status(reqid, 2);
+                return;
+              }
+              if (offset >= data.length) {
+                sftp.status(reqid, 1);
+                return;
+              }
+              sftp.data(reqid, data.subarray(offset, offset + len));
+            });
+            sftp.on("WRITE", (reqid, handle, _offset, data) => {
+              const h = handles.get(handle.readUInt32BE(0));
+              if (h?.chunks) h.chunks.push(Buffer.from(data));
+              sftp.status(reqid, 0);
+            });
+            sftp.on("CLOSE", (reqid, handle) => {
+              const id = handle.readUInt32BE(0);
+              const h = handles.get(id);
+              if (h?.isDir) closedDirHandles += 1;
+              if (h?.chunks && h.chunks.length > 0) {
+                virtualFiles.set(h.path, Buffer.concat(h.chunks));
+              }
+              handles.delete(id);
+              sftp.status(reqid, 0);
+            });
+            sftp.on("OPENDIR", (reqid, path) => {
+              const id = nextHandle++;
+              handles.set(id, { path, batch: 0, isDir: true });
+              const buf = Buffer.alloc(4);
+              buf.writeUInt32BE(id, 0);
+              sftp.handle(reqid, buf);
+            });
+            sftp.on("READDIR", (reqid, handle) => {
+              const h = handles.get(handle.readUInt32BE(0));
+              if (!h) {
+                sftp.status(reqid, 4);
+                return;
+              }
+              if (h.path === "/err-dir") {
+                sftp.status(reqid, 4);
+                return;
+              }
+              // 分 5 批共返回 250 项（含 3 个目录和 247 个文件）
+              if (h.batch >= 5) {
+                sftp.status(reqid, 1);
+                return;
+              }
+              const batchIndex = h.batch++;
+              const list = [];
+              for (let i = 0; i < 50; i++) {
+                const idx = batchIndex * 50 + i;
+                const isDir = idx >= 247;
+                const filename = isDir
+                  ? `dir-${String(250 - idx).padStart(3, "0")}`
+                  : `file-${String(250 - idx).padStart(3, "0")}.txt`;
+                list.push({
+                  filename,
+                  longname: `${isDir ? "d" : "-"}rw-r--r-- 1 a a 1 Jan 1 00:00 ${filename}`,
+                  attrs: {
+                    mode: isDir ? 0o040755 : 0o100644,
+                    uid: 0,
+                    gid: 0,
+                    size: 1,
+                    atime: 0,
+                    mtime: 0,
+                  },
+                });
+              }
+              sftp.name(reqid, list);
+            });
+          });
+        });
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+
+    try {
+      // 1. 信任主机指纹；模拟不可用的本地 Agent（指向不可连接的假路径）+ 加密 id_ed25519 → 不崩溃且自动回退到无口令 id_rsa
+      const fakeAgentPath = join(dir, "broken-agent.sock");
+      writeFileSync(fakeAgentPath, "", "utf8");
+      const first = await probeSshConnection(
+        { address: "127.0.0.1", port, username: "alice" },
+        { password: "pw", knownHostsFile, home: dir },
+      );
+      expect(first.status).toBe("host_key_unknown");
+
+      const byKeyFallback = await probeSshConnection(
+        { address: "127.0.0.1", port, username: "alice" },
+        {
+          knownHostsFile,
+          acceptFingerprint: first.fingerprint,
+          platform: "linux",
+          env: { SSH_AUTH_SOCK: fakeAgentPath },
+          home: dir,
+        },
+      );
+      expect(byKeyFallback.status).toBe("connected");
+      expect(byKeyFallback.authMethod).toBe("key");
+
+      // 2. SshPool：空行读取、大目录 Top-K + 句柄关闭（成功与失败）、SFTP 通道关闭自动重建
+      const pool = new SshPool({
+        getPassword: () => "pw",
+        getKnownHostsFile: () => knownHostsFile,
+        idleCloseMs: 120,
+      });
+      const target = {
+        id: "srv-a",
+        name: "测试机",
+        address: "127.0.0.1",
+        port,
+        username: "alice",
+      };
+      try {
+        expect((await pool.readFile(target, "/empty.txt")).totalLines).toBe(0);
+        expect((await pool.readFile(target, "/one-lf.txt")).totalLines).toBe(1);
+        expect((await pool.readFile(target, "/one-crlf.txt")).totalLines).toBe(1);
+
+        const big = await pool.listDir(target, "/big");
+        expect(big.total).toBe(250);
+        expect(big.truncated).toBe(true);
+        expect(big.entries.length).toBe(200);
+        expect(big.entries.slice(0, 3).map((e) => e.name)).toEqual([
+          "dir-001",
+          "dir-002",
+          "dir-003",
+        ]);
+        expect(big.entries[3]?.name).toBe("file-004.txt");
+        expect(closedDirHandles).toBe(1);
+
+        await expect(pool.listDir(target, "/err-dir")).rejects.toThrow();
+        expect(closedDirHandles).toBe(2);
+
+        // 远端关闭 SFTP 通道后，下一次读取应自动重开通道而非卡死
+        const opensBefore = sftpOpens;
+        lastSftpSession?.end();
+        await new Promise((r) => setTimeout(r, 30));
+        expect((await pool.readFile(target, "/one-lf.txt")).totalLines).toBe(1);
+        expect(sftpOpens).toBeGreaterThan(opensBefore);
+
+        // 3. 进行中的命令耗时超过 idleCloseMs(120ms) 时不得被空闲计时器切断
+        holdExecMs = 260;
+        const longRes = await pool.exec(target, "long-op");
+        holdExecMs = 0;
+        expect(longRes.output).toBe("ok:long-op");
+
+        // 4. 远端迟迟不确认 exec 时，取消监听器与超时计时器已提前生效，迟到交付的通道会被立即关闭
+        stallExecAccept = true;
+        delayedAccept = undefined;
+        delayedStreamClosed = false;
+        const cancelAc = new AbortController();
+        const cancelledExec = pool.exec(target, "stall-cancel", {
+          timeoutSec: 5,
+          signal: cancelAc.signal,
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        cancelAc.abort();
+        await expect(cancelledExec).rejects.toThrow("取消");
+        delayedAccept?.();
+        await new Promise((r) => setTimeout(r, 30));
+        expect(delayedStreamClosed).toBe(true);
+
+        delayedAccept = undefined;
+        delayedStreamClosed = false;
+        await expect(pool.exec(target, "stall-timeout", { timeoutSec: 1 })).rejects.toThrow("超时");
+        delayedAccept?.();
+        await new Promise((r) => setTimeout(r, 30));
+        expect(delayedStreamClosed).toBe(true);
+        stallExecAccept = false;
+      } finally {
+        pool.closeAll();
+      }
+
+      // 5. writeFile 在连接建立期间取消：握手完成后绝不写入远程文件
+      delayAuthMs = 120;
+      const writePool = new SshPool({
+        getPassword: () => "pw",
+        getKnownHostsFile: () => knownHostsFile,
+      });
+      try {
+        const writeAc = new AbortController();
+        const pendingWrite = writePool.writeFile(target, "/never-written.txt", "secret", {
+          signal: writeAc.signal,
+        });
+        setTimeout(() => writeAc.abort(), 30);
+        await expect(pendingWrite).rejects.toThrow("取消");
+        await new Promise((r) => setTimeout(r, 180));
+        expect(virtualFiles.has("/never-written.txt")).toBe(false);
+      } finally {
+        writePool.closeAll();
+      }
+
+      // 6. closeAll() 在握手进行中调用：握手完成后新连接立即关闭，不进入池中
+      const closePool = new SshPool({
+        getPassword: () => "pw",
+        getKnownHostsFile: () => knownHostsFile,
+      });
+      const pendingExec = closePool.exec(target, "after-close");
+      setTimeout(() => closePool.closeAll(), 30);
+      await expect(pendingExec).rejects.toThrow("关闭");
+      await new Promise((r) => setTimeout(r, 180));
+      expect(openConnections).toBe(0);
+      delayAuthMs = 0;
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

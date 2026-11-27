@@ -3,7 +3,17 @@
 // 主机公钥指纹（TOFU）单独保存在同目录的 ssh-known-hosts.json，绝不保存密码。
 
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { isIPv6 } from "node:net";
 import { dirname, join } from "node:path";
 
 export interface SshServerEntry {
@@ -31,21 +41,44 @@ export interface KnownHostsFile {
   hosts: Record<string, KnownHostEntry>;
 }
 
+const SAFE_ASCII_ID_PATTERN = /^[A-Za-z0-9-]{1,48}$/;
 const SAFE_ID_PATTERN = /^[a-z0-9-]{1,48}$/;
-const SAFE_HOST_PATTERN = /^[A-Za-z0-9._:[\]-]+$/;
+const SAFE_HOST_PATTERN = /^[A-Za-z0-9._:-]+$/;
 const SAFE_USER_PATTERN = /^[A-Za-z0-9._@+-]+$/;
 
 export function isValidServerId(id: string): boolean {
   return SAFE_ID_PATTERN.test(id);
 }
 
+/** 先拒绝非 ASCII 字符再转小写（与 Rust `vault::ssh_secret_id` 保持完全一致），支持大写 ASCII UUID */
+export function normalizeServerId(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!SAFE_ASCII_ID_PATTERN.test(trimmed)) return undefined;
+  return trimmed.toLowerCase();
+}
+
+/** 规范化主机地址：去掉合法 IPv6 字面量外层的方括号，供 ssh2 连接与配置统一使用 */
+export function normalizeHost(address: string): string {
+  const trimmed = address.trim();
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    const inner = trimmed.slice(1, -1);
+    if (isIPv6(inner)) return inner;
+  }
+  return trimmed;
+}
+
 export function isValidHost(address: string): boolean {
-  return (
-    address.length > 0 &&
-    address.length <= 255 &&
-    !address.startsWith("-") &&
-    SAFE_HOST_PATTERN.test(address)
-  );
+  const trimmed = address.trim();
+  if (!trimmed || trimmed.length > 255 || trimmed.startsWith("-")) return false;
+  if (trimmed.includes("[") || trimmed.includes("]")) {
+    if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return false;
+    const inner = trimmed.slice(1, -1);
+    return inner.length > 0 && inner.length <= 253 && isIPv6(inner);
+  }
+  if (trimmed.includes(":")) {
+    return isIPv6(trimmed);
+  }
+  return SAFE_HOST_PATTERN.test(trimmed);
 }
 
 export function isValidUsername(username: string): boolean {
@@ -86,16 +119,17 @@ export function parseAppSshSettings(rawText: string | undefined): AppSshSettings
     if (!item || typeof item !== "object") continue;
     const r = item as Record<string, unknown>;
     if (r.example === true) continue;
-    const id = typeof r.id === "string" ? r.id.trim().toLowerCase() : "";
+    const id = typeof r.id === "string" ? normalizeServerId(r.id) : undefined;
     const name = typeof r.name === "string" ? r.name.trim() : "";
-    const address = typeof r.address === "string" ? r.address.trim() : "";
+    const rawAddress = typeof r.address === "string" ? r.address.trim() : "";
+    const address = normalizeHost(rawAddress);
     const port = parsePort(r.port);
     const username = typeof r.username === "string" ? r.username.trim() : "";
     if (
-      !isValidServerId(id) ||
+      !id ||
       seen.has(id) ||
       !name ||
-      !isValidHost(address) ||
+      !isValidHost(rawAddress) ||
       port === undefined ||
       !isValidUsername(username)
     ) {
@@ -105,6 +139,73 @@ export function parseAppSshSettings(rawText: string | undefined): AppSshSettings
     servers.push({ id, name, address, port, username });
   }
   return { enabled, servers };
+}
+
+/** 唯一标识一次审批或连接所指向的服务器身份与连接目标（id + 用户名 + 规范化地址 + 端口） */
+export function sshTargetKey(
+  server: Pick<SshServerEntry, "id" | "address" | "port" | "username">,
+): string {
+  return `${server.id}\u0000${server.username}@${normalizeHost(server.address).toLowerCase()}:${server.port}`;
+}
+
+/** 进程内共享通道：在 `primus-guard` 审批通过时绑定本次 `toolCallId` 的已解析目标，供 `primus-ssh` 执行时核验 */
+export interface SshApprovalChannel {
+  bind(toolCallId: string, server: SshServerEntry): void;
+  take(toolCallId: string | undefined): SshServerEntry | undefined;
+  clear(): void;
+}
+
+const MAX_BOUND_TARGETS = 256;
+
+export function createSshApprovalChannel(): SshApprovalChannel {
+  const bound = new Map<string, SshServerEntry>();
+  return {
+    bind(toolCallId, server) {
+      if (!toolCallId) return;
+      if (bound.has(toolCallId)) bound.delete(toolCallId);
+      else if (bound.size >= MAX_BOUND_TARGETS) {
+        const oldest = bound.keys().next().value;
+        if (oldest !== undefined) bound.delete(oldest);
+      }
+      bound.set(toolCallId, { ...server });
+    },
+    take(toolCallId) {
+      if (!toolCallId) return undefined;
+      const target = bound.get(toolCallId);
+      if (target) bound.delete(toolCallId);
+      return target;
+    },
+    clear() {
+      bound.clear();
+    },
+  };
+}
+
+export const sshApprovalChannel = createSshApprovalChannel();
+
+export type SshSettingsLookup =
+  | { configured: false }
+  | { configured: true; settings: AppSshSettings };
+
+/** 读取当前进程环境变量 `PRIMUS_APP_SETTINGS` 指向的 SSH 设置 */
+export function loadAppSshSettings(
+  env: Record<string, string | undefined> = process.env,
+  readSettings: (path: string) => string | undefined = (path) => {
+    try {
+      return readFileSync(path, "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw e;
+    }
+  },
+): SshSettingsLookup {
+  const path = env.PRIMUS_APP_SETTINGS;
+  if (!path) return { configured: false };
+  try {
+    return { configured: true, settings: parseAppSshSettings(readSettings(path)) };
+  } catch {
+    return { configured: true, settings: { enabled: false, servers: [] } };
+  }
 }
 
 /** 按 ID、名称（精确或不区分大小写）或 `user@host` / `host` 解析目标服务器 */
@@ -153,7 +254,9 @@ export function resolveServer(
 
 /** 保险库里的 SSH 密码键名（与薄壳 vault.rs 的 `ssh:` 前缀一致） */
 export function sshSecretId(serverId: string): string {
-  return `ssh:${serverId.trim().toLowerCase()}`;
+  const normalized = normalizeServerId(serverId);
+  if (!normalized) throw new Error(`无效的 SSH 服务器 ID：${serverId}`);
+  return `ssh:${normalized}`;
 }
 
 /** 从 `settings.json` 路径推导同目录下的 `ssh-known-hosts.json` */
@@ -163,8 +266,8 @@ export function knownHostsPathFor(settingsPath: string): string {
 
 /** 规范化 `host:port` 键（IPv6 加方括号，统一小写） */
 export function hostKeyId(address: string, port: number): string {
-  const host = address.trim().toLowerCase();
-  const wrapped = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  const host = normalizeHost(address).toLowerCase();
+  const wrapped = host.includes(":") ? `[${host}]` : host;
   return `${wrapped}:${port}`;
 }
 
@@ -214,6 +317,58 @@ export function readKnownHosts(filePath: string): KnownHostsFile {
   }
 }
 
+const KNOWN_HOSTS_LOCK_TIMEOUT_MS = 5_000;
+const KNOWN_HOSTS_LOCK_STALE_MS = 10_000;
+const KNOWN_HOSTS_LOCK_POLL_MS = 20;
+const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms: number): void {
+  Atomics.wait(sleepBuf, 0, 0, ms);
+}
+
+/** 跨进程文件锁：确保信任库的读取、合并与原子替换在同一临界区内完成，避免并发确认互相覆盖 */
+function withKnownHostsLock<T>(filePath: string, fn: () => T): T {
+  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+  const lockPath = `${filePath}.lock`;
+  const deadline = Date.now() + KNOWN_HOSTS_LOCK_TIMEOUT_MS;
+  let fd: number | undefined;
+
+  for (;;) {
+    try {
+      fd = openSync(lockPath, "wx", 0o600);
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") throw err;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > KNOWN_HOSTS_LOCK_STALE_MS) {
+          rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        // 锁刚被持有者释放，立即重试
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error("等待主机指纹库写入锁超时，请稍后重试");
+      }
+      sleepSync(KNOWN_HOSTS_LOCK_POLL_MS);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {}
+    try {
+      rmSync(lockPath, { force: true });
+    } catch {}
+  }
+}
+
 /** 原子写入 `ssh-known-hosts.json` */
 export function writeKnownHosts(filePath: string, data: KnownHostsFile): void {
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
@@ -229,7 +384,7 @@ export function writeKnownHosts(filePath: string, data: KnownHostsFile): void {
   }
 }
 
-/** 记录或更新某主机的已信任公钥指纹 */
+/** 记录或更新某主机的已信任公钥指纹（跨进程临界区内读-并-写，避免并发丢失记录） */
 export function trustKnownHost(
   filePath: string,
   address: string,
@@ -237,16 +392,18 @@ export function trustKnownHost(
   key: Buffer,
   now = new Date(),
 ): KnownHostEntry {
-  const store = readKnownHosts(filePath);
   const entry: KnownHostEntry = {
     algorithm: parseHostKeyAlgorithm(key),
     keyBase64: key.toString("base64"),
     sha256: fingerprintSha256(key),
     trustedAt: now.toISOString(),
   };
-  store.hosts[hostKeyId(address, port)] = entry;
-  writeKnownHosts(filePath, store);
-  return entry;
+  return withKnownHostsLock(filePath, () => {
+    const store = readKnownHosts(filePath);
+    store.hosts[hostKeyId(address, port)] = entry;
+    writeKnownHosts(filePath, store);
+    return entry;
+  });
 }
 
 export type HostKeyCheckResult =
