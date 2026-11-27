@@ -950,6 +950,172 @@ pub(crate) fn update_install(
     }
 }
 
+/// 远程 SSH 连通性与认证请求（附录 B `ssh_connect`，ADR 0027）。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SshConnectRequest {
+    server_id: String,
+    address: String,
+    port: u16,
+    username: String,
+    /// 本次新输入的密码；留空时复用保险库已存密码或回退到本机私钥 / SSH Agent。
+    #[serde(default)]
+    password: Option<String>,
+    /// 用户确认信任该主机公钥指纹（`SHA256:...`）后重连时传入。
+    #[serde(default)]
+    trust_host_key: Option<String>,
+}
+
+/// 远程 SSH 连通性与认证结果（与 `@primus/protocol` 的 `SshConnectResult` 一致）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SshConnectResult {
+    pub(crate) status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) auth_method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) host_key_algorithm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) has_password: Option<bool>,
+    pub(crate) message: String,
+}
+
+/// 独立判断保险库中是否存在指定 SSH 服务器的已存密码（不以本次是否加载旧密码推断）。
+fn ssh_has_saved_password(
+    vault: &crate::vault::Vault,
+    secret_id: &str,
+    loaded: Option<&String>,
+) -> bool {
+    loaded.is_some() || vault.get(secret_id).ok().flatten().is_some()
+}
+
+/// 测试 SSH 连通性、核对/信任主机指纹，并在密码认证成功后经 DPAPI 保险库加密保存密码（附录 B `ssh_connect`）。
+#[tauri::command(async)]
+pub(crate) fn ssh_connect(
+    paths: State<'_, DataPaths>,
+    supervisor: State<'_, Supervisor>,
+    request: SshConnectRequest,
+) -> Result<SshConnectResult, String> {
+    let secret_id = crate::vault::ssh_secret_id(&request.server_id)
+        .ok_or_else(|| "服务器 ID 格式无效".to_owned())?;
+    if request.port == 0 {
+        return Err("端口必须是 1–65535 的整数".to_owned());
+    }
+    let vault = crate::vault::Vault::new(&paths.vault_dir());
+    let supplied_password = request.password.filter(|p| !p.is_empty());
+    let saved_password = if supplied_password.is_none() {
+        vault.get(&secret_id).ok().flatten()
+    } else {
+        None
+    };
+    let effective_password = supplied_password.as_deref().or(saved_password.as_deref());
+
+    let probe_payload = serde_json::json!({
+        "address": request.address.trim(),
+        "port": request.port,
+        "username": request.username.trim(),
+        "password": effective_password,
+        "knownHostsFile": crate::app_settings::ssh_known_hosts_file(&paths),
+        "acceptFingerprint": request.trust_host_key,
+    });
+    let payload_bytes =
+        serde_json::to_vec(&probe_payload).map_err(|e| format!("序列化 SSH 探测请求失败：{e}"))?;
+
+    let output = supervisor
+        .run_ssh_probe(&payload_bytes, std::time::Duration::from_secs(25))
+        .map_err(|e| format!("无法启动 SSH 连接服务：{e}"))?;
+    if output.timed_out {
+        return Ok(SshConnectResult {
+            status: "connect_failed".to_owned(),
+            auth_method: None,
+            fingerprint: None,
+            host_key_algorithm: None,
+            expected_fingerprint: None,
+            has_password: Some(ssh_has_saved_password(
+                &vault,
+                &secret_id,
+                saved_password.as_ref(),
+            )),
+            message: "连接远程主机超时，请检查网络、地址和端口".to_owned(),
+        });
+    }
+    let line = output
+        .stdout
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .ok_or_else(|| {
+            let err = output.stderr.trim();
+            if err.is_empty() {
+                "SSH 连接探测未返回结果".to_owned()
+            } else {
+                format!("SSH 连接探测失败：{err}")
+            }
+        })?;
+    let mut result: SshConnectResult =
+        serde_json::from_str(line).map_err(|e| format!("无法解析 SSH 连接探测结果：{e}"))?;
+
+    let mut has_password = saved_password.is_some();
+    if result.status == "connected"
+        && result.auth_method.as_deref() == Some("password")
+        && let Some(pwd) = supplied_password.as_deref()
+    {
+        match vault.set(&secret_id, pwd) {
+            Ok(()) => has_password = true,
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                result
+                    .message
+                    .push_str("（当前平台保险库不可用，密码未持久化）");
+            }
+            Err(e) => {
+                return Err(format!("连接成功，但保存密码到保险库失败：{e}"));
+            }
+        }
+    } else {
+        has_password = ssh_has_saved_password(&vault, &secret_id, saved_password.as_ref());
+    }
+    result.has_password = Some(has_password);
+    Ok(result)
+}
+
+/// 查询各 SSH 服务器是否在保险库中已保存密码（只返回布尔值，绝不向前端暴露密码，附录 B `ssh_credential_status`）。
+#[tauri::command]
+pub(crate) fn ssh_credential_status(
+    paths: State<'_, DataPaths>,
+    server_ids: Vec<String>,
+) -> std::collections::BTreeMap<String, bool> {
+    let vault = crate::vault::Vault::new(&paths.vault_dir());
+    let mut map = std::collections::BTreeMap::new();
+    for id in server_ids {
+        let has = crate::vault::ssh_secret_id(&id)
+            .and_then(|key| vault.get(&key).ok().flatten())
+            .is_some();
+        map.insert(id, has);
+    }
+    map
+}
+
+/// 删除保险库中某台 SSH 服务器的已存密码（附录 B `ssh_clear_secret`）。
+#[tauri::command]
+pub(crate) fn ssh_clear_secret(
+    paths: State<'_, DataPaths>,
+    server_id: String,
+) -> Result<(), String> {
+    let Some(secret_id) = crate::vault::ssh_secret_id(&server_id) else {
+        return Ok(());
+    };
+    let vault = crate::vault::Vault::new(&paths.vault_dir());
+    match vault.remove(&secret_id) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(()),
+        Err(e) => Err(format!("清除 SSH 密码失败：{e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::check_external_url;
@@ -987,6 +1153,25 @@ mod tests {
         ] {
             assert!(check_external_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn ssh_has_saved_password_checks_vault_independently() {
+        let dir = crate::supervisor::tests::TempDir::new();
+        let vault = crate::vault::Vault::new(&dir.0);
+        let secret_id = crate::vault::ssh_secret_id("550E8400-e29b-41d4-a716-446655440000")
+            .expect("大写 ASCII UUID 应被接受并规范化");
+        assert_eq!(crate::vault::ssh_secret_id("Key"), None, "拒绝非 ASCII ID");
+        assert!(
+            !super::ssh_has_saved_password(&vault, &secret_id, None),
+            "保险库无密码时应返回 false"
+        );
+        vault.set(&secret_id, "old-secret").unwrap();
+        // 模拟用户输入新密码导致未预加载 saved_password（loaded = None），但连接超时
+        assert!(
+            super::ssh_has_saved_password(&vault, &secret_id, None),
+            "未预加载旧密码但保险库已有密码时仍应返回 true"
+        );
     }
 
     use super::*;

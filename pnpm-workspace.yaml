@@ -23,3 +23,6 @@ allowBuilds:
   # webdriverio 依赖的驱动下载器：E2E 由 tauri-driver + CI 按 WebView2 版本下载的 msedgedriver 驱动，不需要它们的安装脚本
   edgedriver: false
   geckodriver: false
+  # ssh2 走纯 JS + Node 内置 node:crypto，不编译可选的 C++ 加速模块
+  ssh2: false
+  "cpu-features": false

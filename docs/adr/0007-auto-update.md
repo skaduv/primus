@@ -49,18 +49,18 @@
 - 客户端（薄壳）先经 SCM 启动服务并取得服务进程 ID，连上管道后用 `GetNamedPipeServerProcessId` 核对：服务没运行时任何人都能抢先建同名管道，核对不一致就当作服务不可用，不把请求（以及允许对方模拟的身份）交给冒充者。
 - 服务处理一个请求：
   1. 其他 Windows 会话里有映像在安装目录下的进程（另一个用户开着 Primus）时直接应答“忙”：现在装只会等待后放弃，而“立即重启更新”与启动时安装还会重新打开 Primus、再次请求，形成循环。薄壳保留待装包照常运行，下次退出或启动时再试。
-  2. 以客户端身份（`ImpersonateNamedPipeClient`）打开安装包：请求者只能让服务读到他自己能读的文件；需要重开时同时取得请求者的令牌（复制为主令牌；提权的完整令牌换成关联的受限令牌）。随即恢复为 SYSTEM，恢复失败直接终止进程。
-  3. 读入安装包（≤ 512 MB），用编译进服务的公钥按与插件相同的规则验签（含签名绑定的版本），版本须严格高于 `HKLM\Software\Primus\Version`（拒绝降级与重装）。
-  4. 暂存目录 `%ProgramData%\Primus\Update`：MSI 用 `PermissionEx` 设为所有者 SYSTEM、受保护的 DACL（只有 SYSTEM 与 Administrators 完全控制），目录若由普通用户预先建好，所有者与 DACL 都会被替换；服务每次使用前仍以不跟随重解析点的方式打开并复查（不是联接、所有者可信、没有其他主体可写），不安全就拒绝（不去修它）。服务把**已经验签的字节**以 `CREATE_NEW` 写成 `package.msi`（不打开任何已存在的文件或硬链接），再以只共享读的方式重新打开：从验签到 msiexec 读完，安装包不可能被替换（防 TOCTOU；薄壳那边的副本此后与安装无关）。
-  5. 把自身复制为暂存目录里的 `PrimusUpdateWorker.exe` 并启动（只继承暂存安装包、请求者进程与令牌三个句柄），应答 `accepted`。安装进程不在安装目录里运行：msiexec 停止并替换服务、删除安装目录里的文件都不影响它。
-- 安装进程：等请求者退出（最多 2 分钟，否则放弃）→ 等安装目录下的进程全部结束（不算拉起它的服务进程；最多 30 秒，Core 还没退干净或期间有人又打开了 Primus 时放弃本次安装，下次再试）→ `msiexec /i package.msi /quiet /norestart REBOOT=ReallySuppress MSIRESTARTMANAGERCONTROL=Disable /l*v msiexec.log`（另一个安装正在进行（1618）时稍后重试）→ 删除暂存安装包 → 需要重开时以请求者令牌在其会话的默认桌面上打开新的 `Primus.exe`（用户自己的环境变量；安装失败也打开，回到旧版本）。全过程记在 `%ProgramData%\Primus\Update\service.log`（超过 1 MB 重写），完全卸载时整个 `%ProgramData%\Primus` 删除（升级时保留）。
+  2. 暂存目录 `%ProgramData%\Primus\Update`：MSI 用 `PermissionEx` 设为所有者 SYSTEM、受保护的 DACL（只有 SYSTEM 与 Administrators 完全控制），目录若由普通用户预先建好，所有者与 DACL 都会被替换；服务每次使用前仍以不跟随重解析点的方式打开并复查（不是联接、所有者可信、没有其他主体可写），不安全就拒绝（不去修它）。在读取安装包之前，先以独占共享模式（`share_mode(0)`）打开暂存目录中的互斥锁文件 `worker.lock`（遇共享冲突短暂重试最多 2.5 秒，覆盖上次安装收尾瞬间），确实被持有则直接应答“忙”，避免靠删旧安装包判断并发时被杀软扫描或只读属性误伤。
+  3. 拿到锁后再核对 `HKLM\Software\Primus\Version`（拒绝降级与重装，且能立即感知刚完成的上一次升级）；再以客户端身份（`ImpersonateNamedPipeClient`）打开安装包（请求者只能让服务读到他自己能读的文件；需要重开时同时取得请求者的主令牌，提权的完整令牌换成关联的受限令牌），随即恢复为 SYSTEM（恢复失败直接终止进程）。
+  4. 读入安装包（≤ 512 MB），用编译进服务的公钥按与插件相同的规则验签（含签名绑定的版本）。随后清理历史残留文件（含去掉只读位、跳过被外部占用的旧文件），把**已经验签的字节**以 `CREATE_NEW` 写成按次唯一的暂存安装包 `package-<pid>-<ms>-<seq>.msi`（不打开任何已存在的文件或硬链接），再以只共享读的方式重新打开：从验签到 msiexec 读完，安装包不可能被替换（防 TOCTOU；薄壳那边的副本此后与安装无关）。
+  5. 把自身复制为暂存目录里的按次唯一副本 `worker-<pid>-<ms>-<seq>.exe` 并启动（只继承 `worker.lock`、暂存安装包、请求者进程与令牌四个句柄，且校验 `--package-name`），应答 `accepted`。安装进程不在安装目录里运行：msiexec 停止并替换服务、删除安装目录里的文件都不影响它，独立文件名也避免与上一次安装进程退出瞬间冲突。
+- 安装进程：等请求者退出（最多 30 秒，否则放弃）→ 等安装目录下的进程全部结束（不算拉起它的服务进程；最多 30 秒，Core 还没退干净或期间有人又打开了 Primus 时放弃本次安装，下次再试）→ `msiexec /i <暂存安装包> /quiet /norestart REBOOT=ReallySuppress MSIRESTARTMANAGERCONTROL=Disable /l*v msiexec.log`（另一个安装正在进行（1618）时稍后重试）→ 尽力删除暂存安装包并先释放 `worker.lock` → 需要重开时以请求者令牌在其会话的默认桌面上打开新的 `Primus.exe`（用户自己的环境变量；安装失败也打开，回到旧版本）。全过程记在 `%ProgramData%\Primus\Update\service.log`（超过 1 MB 重写），完全卸载时整个 `%ProgramData%\Primus` 删除（升级时保留）。
 - 威胁模型：服务以 SYSTEM 运行，本机任何交互用户都能请求它。它能做的只有“安装一个由发布方私钥签名、版本更高的 Primus MSI”——这正是发布方本来就会让每台机器装上的东西，所以普通用户能达到的最坏结果是**提前**装上一个正式发布过的新版本，或让服务白跑一趟。拿不到私钥就无法让服务安装任何其他内容；降级（用旧版本的合法包配高版本号）被签名绑定的版本与注册表版本双重拒绝；请求者能控制的只有自己可读的文件路径与“装完是否以他自己的身份重开”。剩下的风险集中在服务本身的实现缺陷，所以服务保持很小、只做一件事，并由 CI 的 `update-service-smoke.ps1` 以普通用户身份覆盖拒绝路径。安装目录里的 `PrimusUpdate.exe` 与 `Primus.exe` 一样由 `install-acl.ps1` 纳入程序文件检查（预先建好的目录里放的同名文件不能保留普通用户的写权限，否则就是本地提权）。
 
 ### 何时安装、能否回退到 UAC
 - 三个时机共用 `prepare_install`（重读、核对 SHA-256、验签、加锁）与 `updater::launch`：
   - “立即重启更新”与启动时发现待装包：交给服务，**装完重新打开**；服务不可用（旧版 MSI 没有服务、服务被停用、管道核对失败、路径不便交给服务等）时回退到原来的 UAC 流程（`ShellExecuteExW runas` 拉起 `msiexec /i … /passive /norestart`，见下）。
   - 用户退出 Primus（`RunEvent::Exit`）：自动更新开启、有待装包、没有运行中的 Agent 时，结束 Core 后交给服务静默安装，**不重新打开**；服务不可用时什么都不做（退出时不弹 UAC），留到下次启动。有 Agent 在跑就留到下次。
-- 服务拒绝（签名、版本、格式）时删除待装包；服务正在安装上一个包时返回“稍后再试”，待装包保留。服务接手记一次 `attempts`，3 次后版本仍未变化按原规则放弃该版本。
+- 服务拒绝（签名、版本、格式）时删除待装包；服务正在安装上一个包时返回 `busy`（待装包保留）——若是启动时触发（例如退出后刚在后台安装，用户马上又打开），弹窗提示“正在后台完成更新安装，请稍候片刻后再打开”并立即退出，避免新开的旧版本阻塞正在进行的安装；其他 Windows 用户正在使用 Primus 时当前用户仍可照常打开。服务接手记一次 `attempts`，3 次后版本仍未变化按原规则放弃该版本。
 
 ### 回退：经 UAC 启动安装器与非提权重启
 - 通过校验后用 `ShellExecuteExW`（`runas`、`SEE_MASK_NOCLOSEPROCESS`）启动 `%SystemRoot%\System32\msiexec.exe /i "<file>" /passive /norestart`（安装目录由 `Primus.wxs` 的 `PREVIOUS_INSTALLFOLDER` 沿用，`data` 不受影响）。msiexec 与 PowerShell 的路径取自 `GetSystemDirectoryW`，不经 PATH。

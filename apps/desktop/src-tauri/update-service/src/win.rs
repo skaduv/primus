@@ -47,11 +47,6 @@ use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
 /// 暂存目录（相对 ProgramData）：只有 SYSTEM 与 Administrators 可写，MSI 安装时建好并锁定，服务每次使用前复查。
 pub const STAGING_PARENT: &str = "Primus";
 pub const STAGING_DIR: &str = "Update";
-/// 暂存目录内的固定文件名。
-pub const PACKAGE_FILE: &str = "package.msi";
-pub const WORKER_FILE: &str = "PrimusUpdateWorker.exe";
-pub const LOG_FILE: &str = "service.log";
-pub const MSI_LOG_FILE: &str = "msiexec.log";
 const LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 /// 暂存目录与 MSI 中 UpdateDir 组件相同的安全描述符：所有者 SYSTEM，受保护的 DACL，只有 SYSTEM 与 Administrators（完全控制）。
@@ -137,7 +132,7 @@ pub fn log(dir: &Path, message: &str) {
     if LOG_DIR.get().map(PathBuf::as_path) != Some(dir) {
         return;
     }
-    let path = dir.join(LOG_FILE);
+    let path = dir.join(primus_update::staging::LOG_FILE);
     if fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX_BYTES) {
         let _ = fs::remove_file(&path);
     }

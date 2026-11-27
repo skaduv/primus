@@ -10,6 +10,7 @@ import primus, { childModules, modules } from "./index.ts";
 import narrate from "./narrate/index.ts";
 import plan from "./plan/index.ts";
 import preview from "./preview/index.ts";
+import ssh from "./ssh/index.ts";
 import subagent from "./subagent/index.ts";
 import web from "./web/index.ts";
 
@@ -18,9 +19,9 @@ describe("primus-bundle 扩展入口", () => {
     expect(typeof primus).toBe("function");
   });
 
-  it("注册全部 11 个第一方扩展且不重复", () => {
-    expect(modules).toHaveLength(12);
-    expect(new Set(modules).size).toBe(12);
+  it("注册全部 13 个第一方扩展且不重复", () => {
+    expect(modules).toHaveLength(13);
+    expect(new Set(modules).size).toBe(13);
     for (const ext of modules) expect(typeof ext).toBe("function");
     expect(modules).toEqual(
       expect.arrayContaining([
@@ -35,13 +36,15 @@ describe("primus-bundle 扩展入口", () => {
         preview,
         imagegen,
         web,
+        ssh,
         primusContinue,
       ]),
     );
   });
 
-  it("web 排在 narrate 前：先按设置增减联网工具，narrate 再渲染系统提示词（ADR 0020）", () => {
+  it("web 与 ssh 排在 narrate 前：先按设置增减工具，narrate 再渲染系统提示词（ADR 0020 / 0027）", () => {
     expect(modules.indexOf(web)).toBeLessThan(modules.indexOf(narrate));
+    expect(modules.indexOf(ssh)).toBeLessThan(modules.indexOf(narrate));
   });
 
   it("guard 最先注册，保证其他扩展的工具调用都经过审批（附录 A）", () => {
@@ -52,7 +55,7 @@ describe("primus-bundle 扩展入口", () => {
     expect(() => primus({})).not.toThrow();
   });
 
-  it("子 Agent 进程只注册 guard、auth（分配了联网工具时加 web），不注册 checkpoint 等其他扩展", () => {
+  it("子 Agent 进程只注册 guard、auth（分配了联网工具时加 web），不注册 checkpoint / ssh 等其他扩展", () => {
     expect(childModules({ PRIMUS_SUBAGENT: "1" })).toEqual([guard, auth]);
     expect(childModules({ PRIMUS_SUBAGENT: "1", PRIMUS_SUBAGENT_WEB: "1" })).toEqual([
       guard,
@@ -60,5 +63,6 @@ describe("primus-bundle 扩展入口", () => {
       web,
     ]);
     expect(childModules({ PRIMUS_SUBAGENT: "1" })).not.toContain(checkpoint);
+    expect(childModules({ PRIMUS_SUBAGENT: "1" })).not.toContain(ssh);
   });
 });

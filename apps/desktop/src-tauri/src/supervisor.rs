@@ -328,6 +328,11 @@ fn apply_core_env(
             "PRIMUS_SUBAGENT_SETTINGS",
             crate::subagent_settings::settings_file(paths),
         )
+        // App 设置（含远程 SSH 服务器列表，ADR 0027）：primus-ssh 每轮开始前读取
+        .env(
+            "PRIMUS_APP_SETTINGS",
+            crate::app_settings::settings_file(paths),
+        )
         .env_remove("NODE_OPTIONS");
     match std::env::current_exe() {
         Ok(exe) => cmd.env("PRIMUS_EXE", exe),
@@ -399,7 +404,17 @@ fn read_capped(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<
 
 /// 拉起命令并等待结束，超过 `timeout` 时结束整个作业（含子进程，例如 MCP 服务器）。
 pub(crate) fn run_with_timeout(
+    cmd: Command,
+    timeout: Duration,
+) -> Result<CliOutput, SupervisorError> {
+    run_with_timeout_and_stdin(cmd, None, timeout)
+}
+
+/// 同 [`run_with_timeout`]，可选通过 stdin 传入一次性请求体（随后立即关闭 stdin），
+/// 用于 SSH 连通性探测等需要安全传参的场景（凭据不进命令行与环境变量）。
+pub(crate) fn run_with_timeout_and_stdin(
     mut cmd: Command,
+    stdin_payload: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<CliOutput, SupervisorError> {
     let job = Job::new()?;
@@ -409,6 +424,12 @@ pub(crate) fn run_with_timeout(
         let _ = child.kill();
         let _ = child.wait();
         return Err(e.into());
+    }
+    if let Some(payload) = stdin_payload
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let _ = stdin.write_all(payload);
+        let _ = stdin.flush();
     }
     let out = child.stdout.take().map(read_capped);
     let err = child.stderr.take().map(read_capped);
@@ -990,6 +1011,40 @@ impl Supervisor {
         run_with_timeout(build_cli_command(&self.layout, &self.paths, args), timeout)
     }
 
+    /// 调用第一方扩展 `primus-bundle.js --ssh-probe` 测试远程 SSH 连通性与认证（ADR 0027）。
+    /// 请求体（含可选密码）仅通过 stdin 传递，不进命令行参数或环境变量。
+    pub(crate) fn run_ssh_probe(
+        &self,
+        request_json: &[u8],
+        timeout: Duration,
+    ) -> Result<CliOutput, SupervisorError> {
+        let node_is_bare = self
+            .layout
+            .node
+            .parent()
+            .is_none_or(|p| p.as_os_str().is_empty());
+        if !node_is_bare && !self.layout.node.is_file() {
+            return Err(SupervisorError::NodeNotFound(self.layout.node.clone()));
+        }
+        if !self.layout.extension.is_file() {
+            return Err(SupervisorError::MissingFile(self.layout.extension.clone()));
+        }
+        let mut cmd = Command::new(&self.layout.node);
+        cmd.arg(&self.layout.extension).arg("--ssh-probe");
+        cmd.current_dir(self.paths.core_dir());
+        apply_core_env(&mut cmd, &self.layout, &self.paths, false, false);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        run_with_timeout_and_stdin(cmd, Some(request_json), timeout)
+    }
+
     fn launch(&self, key: &str, opts: &LaunchOptions) -> Result<CoreProcess, SupervisorError> {
         let job = Job::new()?;
         let mut cmd = build_command(&self.layout, &self.paths, opts);
@@ -1423,6 +1478,7 @@ pub(crate) mod tests {
             "PRIMUS_SEARCH_BASE_URL",
             "PRIMUS_WEB_SETTINGS",
             "PRIMUS_SUBAGENT_SETTINGS",
+            "PRIMUS_APP_SETTINGS",
             "PRIMUS_EXE",
             "NODE_OPTIONS",
         ] {

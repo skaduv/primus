@@ -551,6 +551,8 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
     return { providers: providers.map(providerView), models: modelsInfo() };
   };
   let settings: Record<string, unknown> = {};
+  const mockSshSecrets = new Set<string>();
+  const mockSshTrusted = new Set<string>();
   // 自动更新（浏览器预览）：可用、默认自动更新开；有 latestVersion 时检查后模拟下载完成
   let update: UpdateStatus = {
     currentVersion: "0.0.0-mock",
@@ -1376,6 +1378,39 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
     settingsGet: async () => ({ ...settings }),
     settingsSet: async (patch) => {
       settings = { ...settings, ...patch };
+    },
+    sshConnect: async (request) => {
+      const endpoint = `${request.address}:${request.port}`;
+      const fp = `SHA256:mock-${request.address.replace(/[^a-zA-Z0-9]/g, "")}`;
+      if (!mockSshTrusted.has(endpoint)) {
+        if (request.trustHostKey !== fp) {
+          return {
+            status: "host_key_unknown",
+            fingerprint: fp,
+            hostKeyAlgorithm: "ssh-ed25519",
+            hasPassword: mockSshSecrets.has(request.serverId),
+            message: "首次连接该主机，请核对主机指纹后点击信任并连接。",
+          };
+        }
+        mockSshTrusted.add(endpoint);
+      }
+      if (request.password) {
+        mockSshSecrets.add(request.serverId);
+      }
+      const hasPassword = mockSshSecrets.has(request.serverId);
+      return {
+        status: "connected",
+        authMethod: hasPassword ? "password" : "key",
+        fingerprint: fp,
+        hostKeyAlgorithm: "ssh-ed25519",
+        hasPassword,
+        message: hasPassword ? "连接成功（密码认证）" : "连接成功（本机私钥认证）",
+      };
+    },
+    sshCredentialStatus: async (serverIds) =>
+      Object.fromEntries(serverIds.map((id) => [id, mockSshSecrets.has(id)])),
+    sshClearSecret: async (serverId) => {
+      mockSshSecrets.delete(serverId);
     },
     usageStats: async (query) => {
       const demoSession = sortedIndex()[0];

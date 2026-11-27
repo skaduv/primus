@@ -12,6 +12,7 @@
 
 pub mod msiexec;
 pub mod protocol;
+pub mod staging;
 pub mod verify;
 
 #[cfg(windows)]

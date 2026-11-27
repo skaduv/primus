@@ -659,3 +659,40 @@ export interface ChangeDiffData {
 export const CHANGES_MAX_FILES = 500;
 export const CHECKPOINTS_MAX = 200;
 export const CHANGE_DIFF_MAX_BYTES = 256 * 1024;
+
+// ---------- primus-ssh：远程 SSH 工具组（ADR 0027） ----------
+
+export const SSH_EXEC_TOOL = "ssh_exec";
+export const SSH_READ_TOOL = "ssh_read";
+export const SSH_WRITE_TOOL = "ssh_write";
+export const SSH_LS_TOOL = "ssh_ls";
+
+export const SSH_TOOLS = [SSH_EXEC_TOOL, SSH_READ_TOOL, SSH_WRITE_TOOL, SSH_LS_TOOL] as const;
+export type SshToolName = (typeof SSH_TOOLS)[number];
+
+/** 远程 SSH 认证方式 */
+export type SshAuthMethod = "password" | "agent" | "key";
+
+/** 薄壳 `ssh_connect` 与探针 CLI 共用的结果状态 */
+export type SshConnectStatus =
+  | "connected"
+  | "host_key_unknown"
+  | "host_key_changed"
+  | "auth_failed"
+  | "connect_failed";
+
+export interface SshConnectResult {
+  status: SshConnectStatus;
+  /** 连接成功时使用的认证方式 */
+  authMethod?: SshAuthMethod;
+  /** 远程主机公钥的 SHA-256 指纹（`SHA256:...`） */
+  fingerprint?: string;
+  /** 远程主机公钥算法（如 `ssh-ed25519`） */
+  hostKeyAlgorithm?: string;
+  /** `host_key_changed` 时之前信任的 SHA-256 指纹 */
+  expectedFingerprint?: string;
+  /** 本服务器是否在保险库中保存了密码 */
+  hasPassword?: boolean;
+  /** 给用户展示的简短说明或错误信息 */
+  message: string;
+}

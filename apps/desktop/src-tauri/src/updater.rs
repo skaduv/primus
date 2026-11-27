@@ -899,7 +899,13 @@ fn plain_path(path: &Path, ext: Option<&str>) -> Result<String, String> {
     Ok(text.to_owned())
 }
 
+/// 更新服务返回的“后台已有更新正在安装”错误码（与运行中 Agent 的 `busy` 区分）。
+const ERROR_CODE_INSTALLING: &str = "installing";
+/// 启动时检测到后台已有更新正在安装时的提示。
+const STARTUP_INSTALLING_NOTICE: &str = "乾元 Primus 正在后台完成更新安装，请稍候片刻后再打开。";
+
 /// 更新服务的处理结果。
+#[derive(Debug, PartialEq, Eq)]
 enum ServiceOutcome {
     Accepted,
     /// 服务拒绝了请求（签名、版本、格式、正在安装）：不回退到 UAC
@@ -908,9 +914,41 @@ enum ServiceOutcome {
     Unavailable(String),
 }
 
+/// 把更新服务的应答映射为薄壳的后续动作。
+fn map_service_response(
+    updater: &Updater,
+    response: primus_update::protocol::Response,
+) -> ServiceOutcome {
+    use primus_update::protocol::{ResponseCode, is_installing_busy};
+    updater.log(&format!(
+        "更新服务应答 {:?}：{}",
+        response.code, response.message
+    ));
+    match response.code {
+        ResponseCode::Accepted => ServiceOutcome::Accepted,
+        ResponseCode::Unavailable => ServiceOutcome::Unavailable(response.message),
+        // 后台已有更新正在安装：保留待装包；启动时触发可据此提示并退出，避免新开的旧版本阻塞安装进程
+        ResponseCode::Busy if is_installing_busy(&response) => {
+            ServiceOutcome::Rejected(UpdateError::new(ERROR_CODE_INSTALLING, response.message))
+        }
+        // 其他 Windows 用户正开着 Primus：待装包保留，当前用户仍可照常打开使用
+        ResponseCode::Busy => {
+            ServiceOutcome::Rejected(UpdateError::new("failed", response.message))
+        }
+        ResponseCode::Signature | ResponseCode::NotNewer | ResponseCode::Invalid => {
+            // 服务按同一规则复核不通过：这个待装包不能再用
+            updater.discard_pending(&format!("更新服务拒绝：{}", response.message));
+            ServiceOutcome::Rejected(UpdateError::new("invalid", response.message))
+        }
+        ResponseCode::Failed => {
+            ServiceOutcome::Rejected(UpdateError::new("failed", response.message))
+        }
+    }
+}
+
 /// 把已校验的安装包交给更新服务。
 fn request_service(updater: &Updater, package: &VerifiedPackage, relaunch: bool) -> ServiceOutcome {
-    use primus_update::protocol::{InstallRequest, PROTOCOL_VERSION, ResponseCode};
+    use primus_update::protocol::{InstallRequest, PROTOCOL_VERSION};
     let package_path = match plain_path(&package.path, Some("msi")) {
         Ok(p) => p,
         Err(e) => return ServiceOutcome::Unavailable(e),
@@ -937,29 +975,9 @@ fn request_service(updater: &Updater, package: &VerifiedPackage, relaunch: bool)
         let _ = &request;
         Err("更新服务只支持 Windows".to_owned())
     };
-    let response = match response {
-        Ok(r) => r,
-        Err(e) => return ServiceOutcome::Unavailable(e),
-    };
-    updater.log(&format!(
-        "更新服务应答 {:?}：{}",
-        response.code, response.message
-    ));
-    match response.code {
-        ResponseCode::Accepted => ServiceOutcome::Accepted,
-        ResponseCode::Unavailable => ServiceOutcome::Unavailable(response.message),
-        // 上一次更新仍在安装，或其他 Windows 用户正开着 Primus：待装包保留，稍后（下次退出或启动）再试
-        ResponseCode::Busy => {
-            ServiceOutcome::Rejected(UpdateError::new("failed", response.message))
-        }
-        ResponseCode::Signature | ResponseCode::NotNewer | ResponseCode::Invalid => {
-            // 服务按同一规则复核不通过：这个待装包不能再用
-            updater.discard_pending(&format!("更新服务拒绝：{}", response.message));
-            ServiceOutcome::Rejected(UpdateError::new("invalid", response.message))
-        }
-        ResponseCode::Failed => {
-            ServiceOutcome::Rejected(UpdateError::new("failed", response.message))
-        }
+    match response {
+        Ok(r) => map_service_response(updater, r),
+        Err(e) => ServiceOutcome::Unavailable(e),
     }
 }
 
@@ -1038,8 +1056,35 @@ fn launch_elevated(
     }
 }
 
+/// 处理启动时拉起安装的结果：返回 `true` 表示主进程应立即退出。
+/// 若后台已有更新正在安装（例如上次退出后刚触发静默安装，用户立刻重新打开），提示用户稍候并退出，
+/// 避免新启动的旧版本进程占用安装目录、拖慢或打断正在进行的安装。
+fn handle_startup_launch(
+    updater: &Updater,
+    result: Result<LaunchOutcome, UpdateError>,
+    notify: impl FnOnce(&str),
+) -> bool {
+    match result {
+        Ok(LaunchOutcome::Started) => true,
+        Ok(LaunchOutcome::Cancelled | LaunchOutcome::Deferred) => false,
+        Err(e) if e.code == ERROR_CODE_INSTALLING => {
+            updater.log(&format!(
+                "启动时检测到后台正在安装更新，提示后退出：{}",
+                e.message
+            ));
+            notify(STARTUP_INSTALLING_NOTICE);
+            true
+        }
+        Err(e) => {
+            updater.log(&format!("启动时安装更新未完成：{}", e.message));
+            false
+        }
+    }
+}
+
 /// 启动时（数据目录就绪、单实例确认之后，创建窗口与拉起 Core 之前）处理待装包：
-/// 版本更高 → 校验后交给更新服务（或经 UAC 拉起安装器），成功返回 true（调用方立即退出）；已装过或无效 → 清理。
+/// 版本更高 → 校验后交给更新服务（或经 UAC 拉起安装器），成功或后台正在安装时返回 true（调用方立即退出）；
+/// 已装过或无效 → 清理。
 pub(crate) fn install_on_startup(updater: &Updater) -> bool {
     let pending = updater.read_pending();
     match startup_action(pending.as_ref(), updater.current_version()) {
@@ -1058,17 +1103,10 @@ pub(crate) fn install_on_startup(updater: &Updater) -> bool {
             if !updater.available() {
                 return false;
             }
-            match updater
+            let result = updater
                 .prepare_install()
-                .and_then(|p| launch(updater, p, InstallTrigger::Startup))
-            {
-                Ok(LaunchOutcome::Started) => true,
-                Ok(LaunchOutcome::Cancelled | LaunchOutcome::Deferred) => false,
-                Err(e) => {
-                    updater.log(&format!("启动时安装更新未完成：{}", e.message));
-                    false
-                }
-            }
+                .and_then(|p| launch(updater, p, InstallTrigger::Startup));
+            handle_startup_launch(updater, result, crate::platform::show_info)
         }
     }
 }
@@ -1483,5 +1521,93 @@ mod tests {
         u.record_attempt();
         u.record_attempt();
         assert_eq!(u.read_pending().unwrap().attempts, 2);
+    }
+
+    #[test]
+    fn service_response_distinguishes_installing_busy_from_other_user_busy() {
+        use primus_update::protocol::{
+            BUSY_INSTALLING_MESSAGE, BUSY_OTHER_USER_MESSAGE, Response, ResponseCode,
+        };
+        let tmp = TempDir::new();
+        let u = updater(&tmp, "1.0.0", None);
+        u.store_package(&pending("1.2.3"), HELLO).unwrap();
+
+        // 新版与旧版服务的“后台正在安装”应答均映射为 installing，并保留待装包
+        assert_eq!(
+            map_service_response(
+                &u,
+                Response::new(ResponseCode::Busy, BUSY_INSTALLING_MESSAGE)
+            ),
+            ServiceOutcome::Rejected(UpdateError::new(
+                ERROR_CODE_INSTALLING,
+                BUSY_INSTALLING_MESSAGE
+            ))
+        );
+        assert_eq!(
+            map_service_response(&u, Response::new(ResponseCode::Busy, "上一次更新仍在安装")),
+            ServiceOutcome::Rejected(UpdateError::new(
+                ERROR_CODE_INSTALLING,
+                "上一次更新仍在安装"
+            ))
+        );
+        // 其他 Windows 用户正在使用 Primus：映射为普通 failed，不触发启动退出
+        assert_eq!(
+            map_service_response(
+                &u,
+                Response::new(ResponseCode::Busy, BUSY_OTHER_USER_MESSAGE)
+            ),
+            ServiceOutcome::Rejected(UpdateError::new("failed", BUSY_OTHER_USER_MESSAGE))
+        );
+        assert!(u.read_pending().is_some(), "Busy 应答不删除待装包");
+
+        // 版本不再更高时应答 NotNewer，清掉已安装的待装包
+        assert_eq!(
+            map_service_response(&u, Response::new(ResponseCode::NotNewer, "已安装")),
+            ServiceOutcome::Rejected(UpdateError::new("invalid", "已安装"))
+        );
+        assert!(u.read_pending().is_none());
+    }
+
+    #[test]
+    fn startup_launch_exits_with_notice_only_when_background_install_is_running() {
+        use primus_update::protocol::{BUSY_INSTALLING_MESSAGE, BUSY_OTHER_USER_MESSAGE};
+        let tmp = TempDir::new();
+        let u = updater(&tmp, "1.0.0", None);
+
+        let mut shown = None;
+        let should_exit = handle_startup_launch(
+            &u,
+            Err(UpdateError::new(
+                ERROR_CODE_INSTALLING,
+                BUSY_INSTALLING_MESSAGE,
+            )),
+            |msg| shown = Some(msg.to_owned()),
+        );
+        assert!(should_exit);
+        assert_eq!(shown.as_deref(), Some(STARTUP_INSTALLING_NOTICE));
+
+        let mut shown_other = None;
+        let should_exit_other = handle_startup_launch(
+            &u,
+            Err(UpdateError::new("failed", BUSY_OTHER_USER_MESSAGE)),
+            |msg| shown_other = Some(msg.to_owned()),
+        );
+        assert!(!should_exit_other);
+        assert_eq!(shown_other, None);
+
+        assert!(handle_startup_launch(
+            &u,
+            Ok(LaunchOutcome::Started),
+            |_| {
+                panic!("Started 不弹提示");
+            }
+        ));
+        assert!(!handle_startup_launch(
+            &u,
+            Ok(LaunchOutcome::Cancelled),
+            |_| {
+                panic!("Cancelled 不弹提示");
+            }
+        ));
     }
 }

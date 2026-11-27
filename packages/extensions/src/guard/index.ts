@@ -24,6 +24,10 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { fileURLToPath } from "node:url";
 import {
   IMAGEGEN_TOOL,
+  SSH_EXEC_TOOL,
+  SSH_LS_TOOL,
+  SSH_READ_TOOL,
+  SSH_WRITE_TOOL,
   SUBAGENT_COMMAND_TOOLS,
   SUBAGENT_EDIT_TOOLS,
   SUBAGENT_TOOL,
@@ -31,6 +35,15 @@ import {
 } from "@primus/protocol";
 import { type PlanGate, planGate } from "../plan/gate.ts";
 import { classifyCommand, shellWords, splitSegments } from "../plan/readonly.ts";
+import {
+  hostKeyId,
+  loadAppSshSettings,
+  resolveServer,
+  type SshApprovalChannel,
+  type SshServerEntry,
+  sshApprovalChannel,
+  sshTargetKey,
+} from "../ssh/config.ts";
 import { inheritedMode, isSubagentProcess } from "../subagent/env.ts";
 import { type ModeChannel, modeChannel } from "./mode.ts";
 
@@ -340,8 +353,15 @@ export function isAlwaysAskCommand(command: string): boolean {
 }
 
 export interface ToolCall {
+  toolCallId?: string;
   toolName: string;
   input: Record<string, unknown>;
+}
+
+const SSH_TOOL_NAMES = new Set<string>([SSH_EXEC_TOOL, SSH_READ_TOOL, SSH_WRITE_TOOL, SSH_LS_TOOL]);
+
+function isSshTool(toolName: string): boolean {
+  return SSH_TOOL_NAMES.has(toolName);
 }
 
 /** 工具调用涉及的路径（读写类工具）；没有则为 undefined */
@@ -496,6 +516,13 @@ export function decidePlan(
   }
   // 联网搜索与读取网页只读：交给常规规则（放行）
   if (WEB_TOOL_NAMES.has(call.toolName)) return undefined;
+  // 远程 SSH（ADR 0027）：计划模式禁止写远程文件与修改类远程命令；只读远程命令与读/列仍需每次确认
+  if (call.toolName === SSH_WRITE_TOOL) return "deny";
+  if (call.toolName === SSH_EXEC_TOOL) {
+    const command = call.input?.command;
+    if (typeof command !== "string") return "ask";
+    return classifyCommand(command, false) === "write" ? "deny" : "ask";
+  }
   if (call.toolName === "bash" || call.toolName === "powershell") {
     const command = call.input?.command;
     if (typeof command !== "string") return "ask";
@@ -709,13 +736,26 @@ export function needsApproval(
 }
 
 /**
- * “本会话内始终允许”记住的范围：命令类工具按完整命令文本，读写类工具按解析后的绝对路径，其他工具按工具名加参数。
- * 只放行与当时确认的完全相同的操作，不会因为允许过一条命令就放行之后所有命令或其他路径的写入。
+ * “本会话内始终允许”记住的范围：命令类工具按完整命令文本，读写类工具按解析后的绝对路径，
+ * 远程 SSH 工具按解析后的服务器身份与连接目标（id、地址、端口、用户名）+ 操作，其他工具按工具名加参数。
+ * 只放行与当时确认的完全相同的操作，不会因为允许过一条命令就放行之后所有命令或其他路径/服务器的写入。
  */
-export function approvalKey(call: ToolCall, cwd: string): string {
+export function approvalKey(call: ToolCall, cwd: string, sshTarget?: SshServerEntry): string {
   const input = call.input ?? {};
   if (call.toolName === "bash" || call.toolName === "powershell")
     return `${call.toolName}\u0000${String(input.command ?? "")}`;
+  if (call.toolName === SSH_EXEC_TOOL) {
+    const target = sshTarget ? sshTargetKey(sshTarget) : String(input.server ?? "");
+    return `${call.toolName}\u0000${target}\u0000${String(input.cwd ?? "")}\u0000${String(input.command ?? "")}`;
+  }
+  if (
+    call.toolName === SSH_READ_TOOL ||
+    call.toolName === SSH_WRITE_TOOL ||
+    call.toolName === SSH_LS_TOOL
+  ) {
+    const target = sshTarget ? sshTargetKey(sshTarget) : String(input.server ?? "");
+    return `${call.toolName}\u0000${target}\u0000${String(input.path ?? "")}`;
+  }
   const path = targetPath(call);
   if (path) return `${call.toolName}\u0000${resolveToolPath(path, cwd)}`;
   let args = "";
@@ -726,10 +766,15 @@ export function approvalKey(call: ToolCall, cwd: string): string {
 }
 
 /** 询问对话框的标题：说明要做什么 */
-export function describeCall(call: ToolCall, cwd: string): string {
+export function describeCall(call: ToolCall, cwd: string, sshTarget?: SshServerEntry): string {
   const input = call.input ?? {};
   const path = targetPath(call);
   const where = path ? resolveToolPath(path, cwd) : "";
+  const sshServer = sshTarget
+    ? `${sshTarget.name}（${sshTarget.username}@${hostKeyId(sshTarget.address, sshTarget.port)}）`
+    : typeof input.server === "string" && input.server.trim()
+      ? input.server.trim()
+      : "默认服务器";
   switch (call.toolName) {
     case "bash":
     case "powershell":
@@ -743,6 +788,14 @@ export function describeCall(call: ToolCall, cwd: string): string {
     case "find":
     case "ls":
       return `读取工作区以外的内容：${where}`;
+    case SSH_EXEC_TOOL:
+      return `在远程服务器 ${sshServer} 运行命令：${String(input.command ?? "")}`;
+    case SSH_WRITE_TOOL:
+      return `写入远程服务器 ${sshServer} 文件：${String(input.path ?? "")}`;
+    case SSH_READ_TOOL:
+      return `读取远程服务器 ${sshServer} 文件：${String(input.path ?? "")}`;
+    case SSH_LS_TOOL:
+      return `查看远程服务器 ${sshServer} 目录：${String(input.path ?? ".")}`;
     case IMAGEGEN_TOOL: {
       const refs = Array.isArray(input.images)
         ? input.images.map((p) => (typeof p === "string" ? resolveToolPath(p, cwd) : String(p)))
@@ -821,13 +874,23 @@ export function loadedSkillDirs(event: unknown): string[] {
     .filter((d): d is string => typeof d === "string" && d.length > 0);
 }
 
+export interface GuardSshOptions {
+  /** 解析当前生效的 SSH 设置（默认从 `PRIMUS_APP_SETTINGS` 读取） */
+  loadSshSettings?: typeof loadAppSshSettings;
+  /** 与 `primus-ssh` 共享的审批目标绑定通道 */
+  sshChannel?: SshApprovalChannel;
+}
+
 export function createGuard(
   initial: PermissionMode = inheritedMode() ?? "ask",
   gate: PlanGate = planGate,
   channel: ModeChannel = modeChannel,
   subagent: boolean = isSubagentProcess(),
+  sshOpts: GuardSshOptions = {},
 ) {
   const state: GuardState = { mode: initial, alwaysAllowed: new Set(), skillDirs: [] };
+  const readSshSettings = sshOpts.loadSshSettings ?? loadAppSshSettings;
+  const sshChannel = sshOpts.sshChannel ?? sshApprovalChannel;
   channel.set(initial);
   const always = subagent ? SUBAGENT_ALWAYS : CHOICES.always;
   function guard(pi: unknown): void {
@@ -857,13 +920,41 @@ export function createGuard(
       // 计划模式先判断：拒绝与放行直接生效，询问时不提供“始终允许”
       const planDecision = gate.readOnly ? decidePlan(call, annotations, ctx.cwd) : undefined;
       if (planDecision === "deny") return { block: true, reason: PLAN_DENY_REASON };
+      // SSH 工具：先解析出真实目标服务器，使“始终允许”绑定到具体连接目标（id、地址、端口、用户名），
+      // 并将已审批目标经 sshChannel 绑定到本次 toolCallId，保证执行阶段使用同一目标。
+      let sshTarget: SshServerEntry | undefined;
+      if (isSshTool(call.toolName)) {
+        const lookup = readSshSettings();
+        if (lookup.configured) {
+          if (!lookup.settings.enabled || lookup.settings.servers.length === 0) {
+            return {
+              block: true,
+              reason: "用户未在「设置 → 高级 → SSH 远程连接」中开启或配置远程服务器",
+            };
+          }
+          const rawServer = typeof call.input?.server === "string" ? call.input.server : "";
+          const resolved = resolveServer(lookup.settings.servers, rawServer);
+          if (!resolved.ok) {
+            return { block: true, reason: resolved.error };
+          }
+          sshTarget = resolved.server;
+        }
+      }
+      const bindApprovedTarget = () => {
+        if (sshTarget && call.toolCallId) {
+          sshChannel.bind(call.toolCallId, sshTarget);
+        }
+      };
       const decision =
         planDecision ??
         decide(state.mode, call, ctx.cwd, annotations, {
           ...defaultEnv(),
           skillDirs: state.skillDirs,
         });
-      if (decision === "allow") return undefined;
+      if (decision === "allow") {
+        bindApprovedTarget();
+        return undefined;
+      }
       if (decision === "deny")
         return {
           block: true,
@@ -871,13 +962,19 @@ export function createGuard(
         };
       const command = call.input?.command;
       const inPlan = planDecision === "ask";
-      const alwaysAsk = inPlan || (typeof command === "string" && isAlwaysAskCommand(command));
+      // 未能解析到具体 SSH 服务器目标时不允许记住“始终允许”，避免配置缺失时缓存裸选择器
+      const unresolvedSsh = isSshTool(call.toolName) && !sshTarget;
+      const alwaysAsk =
+        inPlan || unresolvedSsh || (typeof command === "string" && isAlwaysAskCommand(command));
       // 用户在本会话内已对完全相同的操作选过“始终允许”（始终询问的命令除外）
-      const key = approvalKey(call, ctx.cwd);
-      if (!alwaysAsk && state.alwaysAllowed.has(key)) return undefined;
+      const key = approvalKey(call, ctx.cwd, sshTarget);
+      if (!alwaysAsk && state.alwaysAllowed.has(key)) {
+        bindApprovedTarget();
+        return undefined;
+      }
       if (!ctx.hasUI) return { block: true, reason: "需要确认，但当前没有可以确认的界面，已拒绝" };
       const choice = await ctx.ui.select(
-        `${inPlan ? PLAN_ASK_PREFIX : ""}${describeCall(call, ctx.cwd)}`,
+        `${inPlan ? PLAN_ASK_PREFIX : ""}${describeCall(call, ctx.cwd, sshTarget)}`,
         alwaysAsk ? [CHOICES.allow, CHOICES.deny] : [CHOICES.allow, always, CHOICES.deny],
         { signal: ctx.signal },
       );
@@ -887,19 +984,27 @@ export function createGuard(
       if (planNow === "deny") return { block: true, reason: PLAN_DENY_REASON };
       if (planNow === "ask" && !inPlan && choice !== CHOICES.deny) {
         const again = await ctx.ui.select(
-          `${PLAN_ASK_PREFIX}${describeCall(call, ctx.cwd)}`,
+          `${PLAN_ASK_PREFIX}${describeCall(call, ctx.cwd, sshTarget)}`,
           [CHOICES.allow, CHOICES.deny],
           { signal: ctx.signal },
         );
         if (gate.readOnly && decidePlan(call, annotations, ctx.cwd) === "deny")
           return { block: true, reason: PLAN_DENY_REASON };
-        return again === CHOICES.allow ? undefined : { block: true, reason: "用户拒绝了这次操作" };
+        if (again === CHOICES.allow) {
+          bindApprovedTarget();
+          return undefined;
+        }
+        return { block: true, reason: "用户拒绝了这次操作" };
       }
-      if (choice === always) {
+      if (choice === always && !alwaysAsk) {
         state.alwaysAllowed.add(key);
+        bindApprovedTarget();
         return undefined;
       }
-      if (choice === CHOICES.allow) return undefined;
+      if (choice === CHOICES.allow) {
+        bindApprovedTarget();
+        return undefined;
+      }
       return { block: true, reason: "用户拒绝了这次操作" };
     });
   }

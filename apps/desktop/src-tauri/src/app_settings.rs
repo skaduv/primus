@@ -12,7 +12,18 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use serde_json::{Map, Value};
 
 const FILE_NAME: &str = "settings.json";
+const SSH_KNOWN_HOSTS_FILE: &str = "ssh-known-hosts.json";
 const MAX_SETTINGS_BYTES: usize = 128 * 1024;
+
+/// App 设置文件路径：`data/users/<SID>/app/settings.json`（同时传给 Core 的 `PRIMUS_APP_SETTINGS`）。
+pub(crate) fn settings_file(paths: &crate::paths::DataPaths) -> PathBuf {
+    paths.app_dir().join(FILE_NAME)
+}
+
+/// 远程 SSH 已信任主机指纹文件：`data/users/<SID>/app/ssh-known-hosts.json`（ADR 0027）。
+pub(crate) fn ssh_known_hosts_file(paths: &crate::paths::DataPaths) -> PathBuf {
+    paths.app_dir().join(SSH_KNOWN_HOSTS_FILE)
+}
 
 pub(crate) struct AppSettings {
     path: PathBuf,

@@ -17,6 +17,8 @@ pub(crate) mod webview_permissions;
 /// 安装包下载页：修复引导中“重新安装到其他目录”打开它。
 pub(crate) const REINSTALL_URL: &str = "https://github.com/skaduv/primus-releases/releases";
 
+/// 一般提示弹窗的标题。
+const APP_TITLE: &str = "乾元 Primus";
 /// 修复引导的标题。
 const GUIDE_TITLE: &str = "乾元 Primus：数据目录不可写";
 
@@ -853,9 +855,9 @@ mod windows_impl {
         }
     }
 
-    /// 无法安排安装后自动重新打开时，退出前告诉用户安装完成后手动打开。
+    /// 无法安排安装后自动重新打开、或后台正在安装更新时，退出前提示用户。
     pub(crate) fn show_info(message: &str) {
-        message_box(message, MB_OK | MB_ICONINFORMATION);
+        message_box(APP_TITLE, message, MB_OK | MB_ICONINFORMATION);
     }
 
     /// 把安装器进程句柄（只给 SYNCHRONIZE）复制成可继承句柄交给隐藏的 PowerShell，由它等待后重新打开 Primus。
@@ -929,9 +931,9 @@ mod windows_impl {
             .map(drop)
     }
 
-    fn message_box(text: &str, style: u32) -> i32 {
+    fn message_box(title: &str, text: &str, style: u32) -> i32 {
         let text = wide(text);
-        let title = wide(GUIDE_TITLE);
+        let title = wide(title);
         // SAFETY: 字符串以 NUL 结尾
         unsafe {
             MessageBoxW(
@@ -946,7 +948,11 @@ mod windows_impl {
     /// 弹出修复引导（原生对话框：此时 WebView 尚未创建）。
     pub(crate) fn show_data_dir_guide(detail: &str, repairable: bool) -> RepairChoice {
         let buttons = if repairable { MB_YESNOCANCEL } else { MB_YESNO };
-        let result = message_box(&guide_text(detail, repairable), buttons | MB_ICONWARNING);
+        let result = message_box(
+            GUIDE_TITLE,
+            &guide_text(detail, repairable),
+            buttons | MB_ICONWARNING,
+        );
         match (repairable, result) {
             (true, IDYES) => RepairChoice::RepairAsAdmin,
             (true, IDNO) | (false, IDYES) => RepairChoice::Reinstall,
@@ -955,7 +961,7 @@ mod windows_impl {
     }
 
     pub(crate) fn show_error(message: &str) {
-        message_box(message, MB_OK | MB_ICONERROR);
+        message_box(GUIDE_TITLE, message, MB_OK | MB_ICONERROR);
     }
 
     /// 以管理员身份（UAC）重新运行自身的修复模式并等待结束。
@@ -1317,7 +1323,7 @@ mod fallback_impl {
     }
 
     pub(crate) fn show_info(message: &str) {
-        eprintln!("{message}");
+        eprintln!("{APP_TITLE}：{message}");
     }
 
     pub(crate) fn show_data_dir_guide(detail: &str, _repairable: bool) -> RepairChoice {

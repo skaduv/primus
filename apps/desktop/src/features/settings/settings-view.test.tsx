@@ -92,8 +92,12 @@ describe("设置页", () => {
       target: { value: "example-password" },
     });
     fireEvent.click(screen.getByRole("button", { name: ssh.login }));
-    await waitFor(() => expect(screen.getByRole("status").textContent).toBe(ssh.unavailable));
+    // 首次连接提示核对主机指纹，点击信任后完成认证并清空密码框
+    const trustButton = await screen.findByRole("button", { name: ssh.trustAndConnect });
+    fireEvent.click(trustButton);
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("连接成功"));
     expect((screen.getByLabelText(ssh.password) as HTMLInputElement).value).toBe("");
+    expect(screen.getByRole("button", { name: ssh.clearPassword })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: ssh.delete }));
     expect(screen.queryByRole("button", { name: ssh.confirmDelete })).toBeTruthy();
@@ -136,6 +140,108 @@ describe("设置页", () => {
     fireEvent.click(form.getByRole("button", { name: ssh.add }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(await screen.findByRole("button", { name: /重试服务器/ })).toBeTruthy();
+  });
+
+  it("SSH 删除服务器时若清除凭据失败则保留配置并可重试，成功后才关闭对话框", async () => {
+    let failClear = true;
+    let storedServers = [
+      { id: "srv-1", name: "测试机", address: "10.0.0.1", port: "22", username: "ops" },
+    ];
+    const sshClearSecret = vi.fn(async () => {
+      if (failClear) {
+        failClear = false;
+        throw new Error("保险库清除失败");
+      }
+    });
+    const settingsSet = vi.fn(async (partial: Record<string, unknown>) => {
+      if (Array.isArray(partial.sshServers)) {
+        storedServers = partial.sshServers as typeof storedServers;
+      }
+    });
+    setPlatformForTesting({
+      settingsGet: async () => ({ advancedEnabled: true, sshServers: storedServers }),
+      settingsSet,
+      sshCredentialStatus: async () => ({ "srv-1": true }),
+      sshClearSecret,
+    } as unknown as Platform);
+    render(<SettingsView />);
+    fireEvent.click(screen.getByRole("button", { name: t.groups.advanced }));
+    const ssh = t.ssh;
+    const row = await screen.findByRole("button", { name: /测试机/ });
+    fireEvent.click(row);
+    fireEvent.click(screen.getByRole("button", { name: ssh.delete }));
+    fireEvent.click(screen.getByRole("button", { name: ssh.confirmDelete }));
+
+    // 清除凭据失败：保留对话框、显示错误且未删除配置
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("保险库清除失败"));
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(settingsSet).not.toHaveBeenCalled();
+
+    // 重试确认删除：清除成功后完成删除并关闭对话框
+    fireEvent.click(screen.getByRole("button", { name: ssh.confirmDelete }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(sshClearSecret).toHaveBeenCalledTimes(2);
+    expect(settingsSet).toHaveBeenCalledWith({ sshServers: [] });
+    expect(await screen.findByText(ssh.emptyTitle)).toBeTruthy();
+  });
+
+  it("滞后返回的 SSH 凭据状态查询不会覆盖刚完成的密码清除状态", async () => {
+    let resolveStatus: ((map: Record<string, boolean>) => void) | undefined;
+    let callCount = 0;
+    const sshCredentialStatus = vi.fn(
+      () =>
+        new Promise<Record<string, boolean>>((resolve) => {
+          callCount += 1;
+          if (callCount === 1) {
+            resolve({ "srv-1": true, "srv-2": true });
+          } else {
+            resolveStatus = resolve;
+          }
+        }),
+    );
+    const sshClearSecret = vi.fn(async () => {});
+    const settingsSet = vi.fn(async () => {});
+    setPlatformForTesting({
+      settingsGet: async () => ({
+        advancedEnabled: true,
+        sshServers: [
+          { id: "srv-1", name: "主机一", address: "10.0.0.1", port: "22", username: "ops" },
+          { id: "srv-2", name: "主机二", address: "10.0.0.2", port: "22", username: "ops" },
+        ],
+      }),
+      settingsSet,
+      sshCredentialStatus,
+      sshClearSecret,
+    } as unknown as Platform);
+
+    render(<SettingsView />);
+    fireEvent.click(screen.getByRole("button", { name: t.groups.advanced }));
+    const ssh = t.ssh;
+
+    // 首次加载完成后，新增一台服务器触发第二次状态查询（保持挂起）
+    await screen.findByRole("button", { name: /主机一/ });
+    await waitFor(() => expect(sshCredentialStatus).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: ssh.create }));
+    const addDialog = within(screen.getByRole("dialog"));
+    fireEvent.change(addDialog.getByLabelText(ssh.name), { target: { value: "主机三" } });
+    fireEvent.change(addDialog.getByLabelText(ssh.address), { target: { value: "10.0.0.3" } });
+    fireEvent.change(addDialog.getByLabelText(ssh.username), { target: { value: "ops" } });
+    fireEvent.click(addDialog.getByRole("button", { name: ssh.add }));
+    await waitFor(() => expect(sshCredentialStatus).toHaveBeenCalledTimes(2));
+
+    // 在第二次状态查询返回前清除主机一的密码
+    fireEvent.click(await screen.findByRole("button", { name: /主机一/ }));
+    const clearBtn = await screen.findByRole("button", { name: ssh.clearPassword });
+    fireEvent.click(clearBtn);
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: ssh.clearPassword })).toBeNull(),
+    );
+
+    // 滞后的旧状态查询返回 srv-1: true，不得覆盖已清除状态
+    resolveStatus?.({ "srv-1": true, "srv-2": true });
+    await waitFor(() => expect(sshClearSecret).toHaveBeenCalledWith("srv-1"));
+    expect(screen.queryByRole("button", { name: ssh.clearPassword })).toBeNull();
   });
   afterEach(() => {
     useAppearanceStore.setState(initialAppearance);
