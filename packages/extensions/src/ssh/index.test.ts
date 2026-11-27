@@ -47,11 +47,11 @@ afterEach(() => {
   }
 });
 
-/** 生成一次性测试用 RSA PEM 私钥（仅内存，不落盘，供本地回环 ssh2.Server 使用） */
+/** 生成一次性测试用 ECDSA P-256 PEM 私钥（仅内存，不落盘，供本地回环 ssh2.Server 使用；毫秒级生成） */
 function generateTestHostKeyPem(): string {
-  const { privateKey } = generateKeyPairSync("rsa", {
-    modulusLength: 2048,
-    privateKeyEncoding: { type: "pkcs1", format: "pem" },
+  const { privateKey } = generateKeyPairSync("ec", {
+    namedCurve: "prime256v1",
+    privateKeyEncoding: { type: "sec1", format: "pem" },
     publicKeyEncoding: { type: "spki", format: "pem" },
   });
   return privateKey;
@@ -700,15 +700,16 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
     }
   });
 
-  it("覆盖 Agent 不可用回退、加密私钥跳过、空行读取、大目录分批 Top-K、SFTP 通道关闭重开、空闲回收、exec/write 取消超时与 closeAll 竞态", async () => {
+  it("Agent 不可用时回退本机私钥，并跳过带口令的默认私钥", async () => {
     const dir = makeTempDir();
     const knownHostsFile = join(dir, "ssh-known-hosts.json");
     const hostKey = generateTestHostKeyPem();
 
-    // 生成一把带口令的 id_ed25519（应跳过）和一把无口令的 id_rsa（应成功认证）
+    // id_ed25519 带口令（应跳过），id_rsa 为无口令合法私钥（应被回退命中）
     const sshDir = join(dir, ".ssh");
     mkdirSync(sshDir, { recursive: true });
-    const encryptedEd = generateKeyPairSync("ed25519", {
+    const encryptedKey = generateKeyPairSync("ec", {
+      namedCurve: "prime256v1",
       privateKeyEncoding: {
         type: "pkcs8",
         format: "pem",
@@ -717,14 +718,53 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
       },
       publicKeyEncoding: { type: "spki", format: "pem" },
     });
-    const plainRsa = generateKeyPairSync("rsa", {
-      modulusLength: 2048,
-      privateKeyEncoding: { type: "pkcs1", format: "pem" },
-      publicKeyEncoding: { type: "spki", format: "pem" },
-    });
-    writeFileSync(join(sshDir, "id_ed25519"), encryptedEd.privateKey, "utf8");
-    writeFileSync(join(sshDir, "id_rsa"), plainRsa.privateKey, "utf8");
+    const plainKey = generateTestHostKeyPem();
+    writeFileSync(join(sshDir, "id_ed25519"), encryptedKey.privateKey, "utf8");
+    writeFileSync(join(sshDir, "id_rsa"), plainKey, "utf8");
 
+    const server = new SshServer({ hostKeys: [hostKey] }, (client) => {
+      client.on("error", () => {});
+      client.on("authentication", (ctx) => {
+        if (ctx.method === "publickey" || (ctx.method === "password" && ctx.password === "pw")) {
+          ctx.accept();
+        } else {
+          ctx.reject(["publickey", "password"]);
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    try {
+      const fakeAgentPath = join(dir, "broken-agent.sock");
+      writeFileSync(fakeAgentPath, "", "utf8");
+      const first = await probeSshConnection(
+        { address: "127.0.0.1", port, username: "alice" },
+        { password: "pw", knownHostsFile, home: dir },
+      );
+      expect(first.status).toBe("host_key_unknown");
+
+      const byKeyFallback = await probeSshConnection(
+        { address: "127.0.0.1", port, username: "alice" },
+        {
+          knownHostsFile,
+          acceptFingerprint: first.fingerprint,
+          platform: "linux",
+          env: { SSH_AUTH_SOCK: fakeAgentPath },
+          home: dir,
+        },
+      );
+      expect(byKeyFallback.status).toBe("connected");
+      expect(byKeyFallback.authMethod).toBe("key");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 15_000);
+
+  it("SFTP 空行读取、大目录分批 Top-K 与句柄关闭、SFTP 通道关闭自动重开及空闲回收保护", async () => {
+    const dir = makeTempDir();
+    const knownHostsFile = join(dir, "ssh-known-hosts.json");
+    const hostKey = generateTestHostKeyPem();
     const virtualFiles = new Map<string, Buffer>([
       ["/empty.txt", Buffer.from("")],
       ["/one-lf.txt", Buffer.from("\n")],
@@ -733,67 +773,18 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
     let sftpOpens = 0;
     let lastSftpEnd: (() => Promise<void>) | undefined;
     let closedDirHandles = 0;
-    let onExecStalled: ((acceptAndWaitClose: () => Promise<void>) => void) | undefined;
     let holdExecMs = 0;
-    let onAuthPaused: ((release: () => void) => void) | undefined;
-    let onClientReady: (() => void) | undefined;
-    let onZeroConnections: (() => void) | undefined;
-    let openConnections = 0;
-
-    const waitZeroConnections = () =>
-      openConnections === 0
-        ? Promise.resolve()
-        : new Promise<void>((resolve) => {
-            onZeroConnections = resolve;
-          });
 
     const server = new SshServer({ hostKeys: [hostKey] }, (client) => {
-      openConnections += 1;
-      client.on("close", () => {
-        openConnections = Math.max(0, openConnections - 1);
-        if (openConnections === 0) {
-          const cb = onZeroConnections;
-          onZeroConnections = undefined;
-          cb?.();
-        }
-      });
       client.on("error", () => {});
       client.on("authentication", (ctx) => {
-        const respond = () => {
-          if (ctx.method === "publickey" || (ctx.method === "password" && ctx.password === "pw")) {
-            ctx.accept();
-          } else {
-            ctx.reject(["publickey", "password"]);
-          }
-        };
-        if (onAuthPaused && ctx.method === "password") {
-          const notify = onAuthPaused;
-          onAuthPaused = undefined;
-          notify(respond);
-        } else {
-          respond();
-        }
+        if (ctx.method === "password" && ctx.password === "pw") ctx.accept();
+        else ctx.reject(["password"]);
       });
       client.on("ready", () => {
-        const readyCb = onClientReady;
-        onClientReady = undefined;
-        readyCb?.();
         client.on("session", (accept) => {
           const session = accept();
           session.on("exec", (acceptExec, _reject, info) => {
-            if (onExecStalled) {
-              const notify = onExecStalled;
-              onExecStalled = undefined;
-              notify(() => {
-                return new Promise<void>((resolve) => {
-                  const stream = acceptExec();
-                  stream.resume();
-                  session.once("close", resolve);
-                  stream.once("close", resolve);
-                });
-              });
-              return;
-            }
             const stream = acceptExec();
             const finish = () => {
               stream.write(`ok:${info.command}`);
@@ -813,13 +804,10 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
                 sftp.end();
               });
             let nextHandle = 1;
-            const handles = new Map<
-              number,
-              { path: string; batch: number; isDir: boolean; chunks?: Buffer[] }
-            >();
+            const handles = new Map<number, { path: string; batch: number; isDir: boolean }>();
             sftp.on("OPEN", (reqid, filename) => {
               const id = nextHandle++;
-              handles.set(id, { path: filename, batch: 0, isDir: false, chunks: [] });
+              handles.set(id, { path: filename, batch: 0, isDir: false });
               const buf = Buffer.alloc(4);
               buf.writeUInt32BE(id, 0);
               sftp.handle(reqid, buf);
@@ -837,18 +825,10 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
               }
               sftp.data(reqid, data.subarray(offset, offset + len));
             });
-            sftp.on("WRITE", (reqid, handle, _offset, data) => {
-              const h = handles.get(handle.readUInt32BE(0));
-              if (h?.chunks) h.chunks.push(Buffer.from(data));
-              sftp.status(reqid, 0);
-            });
             sftp.on("CLOSE", (reqid, handle) => {
               const id = handle.readUInt32BE(0);
               const h = handles.get(id);
               if (h?.isDir) closedDirHandles += 1;
-              if (h?.chunks && h.chunks.length > 0) {
-                virtualFiles.set(h.path, Buffer.concat(h.chunks));
-              }
               handles.delete(id);
               sftp.status(reqid, 0);
             });
@@ -861,15 +841,10 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
             });
             sftp.on("READDIR", (reqid, handle) => {
               const h = handles.get(handle.readUInt32BE(0));
-              if (!h) {
+              if (!h || h.path === "/err-dir") {
                 sftp.status(reqid, 4);
                 return;
               }
-              if (h.path === "/err-dir") {
-                sftp.status(reqid, 4);
-                return;
-              }
-              // 分 5 批共返回 250 项（含 3 个目录和 247 个文件）
               if (h.batch >= 5) {
                 sftp.status(reqid, 1);
                 return;
@@ -904,31 +879,18 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
 
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const port = (server.address() as AddressInfo).port;
-
     try {
-      // 1. 信任主机指纹；模拟不可用的本地 Agent（指向不可连接的假路径）+ 加密 id_ed25519 → 不崩溃且自动回退到无口令 id_rsa
-      const fakeAgentPath = join(dir, "broken-agent.sock");
-      writeFileSync(fakeAgentPath, "", "utf8");
       const first = await probeSshConnection(
         { address: "127.0.0.1", port, username: "alice" },
         { password: "pw", knownHostsFile, home: dir },
       );
       expect(first.status).toBe("host_key_unknown");
-
-      const byKeyFallback = await probeSshConnection(
+      const trusted = await probeSshConnection(
         { address: "127.0.0.1", port, username: "alice" },
-        {
-          knownHostsFile,
-          acceptFingerprint: first.fingerprint,
-          platform: "linux",
-          env: { SSH_AUTH_SOCK: fakeAgentPath },
-          home: dir,
-        },
+        { password: "pw", knownHostsFile, acceptFingerprint: first.fingerprint, home: dir },
       );
-      expect(byKeyFallback.status).toBe("connected");
-      expect(byKeyFallback.authMethod).toBe("key");
+      expect(trusted.status).toBe("connected");
 
-      // 2. SshPool：空行读取、大目录 Top-K + 句柄关闭（成功与失败）、SFTP 通道关闭自动重建
       const pool = new SshPool({
         getPassword: () => "pw",
         getKnownHostsFile: () => knownHostsFile,
@@ -961,15 +923,14 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
         await expect(pool.listDir(target, "/err-dir")).rejects.toThrow();
         expect(closedDirHandles).toBe(2);
 
-        // 远端关闭 SFTP 通道后，下一次读取应自动重开通道而非卡死
+        // 远端关闭 SFTP 通道后，下一次读取自动重开新通道而非卡死
         const opensBefore = sftpOpens;
         await lastSftpEnd?.();
-        // 等待客户端事件循环处理完对端关闭帧
         await new Promise((r) => setTimeout(r, 20));
         expect((await pool.readFile(target, "/one-lf.txt")).totalLines).toBe(1);
         expect(sftpOpens).toBeGreaterThan(opensBefore);
 
-        // 3. 进行中的命令耗时超过 idleCloseMs(120ms) 时不得被空闲计时器切断
+        // 进行中的命令耗时超过 idleCloseMs(120ms) 时不得被空闲计时器切断
         holdExecMs = 260;
         const longRes = await pool.exec(target, "long-op");
         holdExecMs = 0;
@@ -977,8 +938,129 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
       } finally {
         pool.closeAll();
       }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 15_000);
 
-      // 4. 远端迟迟不确认 exec 时，取消监听器与超时计时器已提前生效，迟到交付的通道会被立即关闭
+  it("exec 等待确认时取消/超时并清理迟到通道、writeFile 握手中取消不写入、closeAll 不让进行中握手入池", async () => {
+    const dir = makeTempDir();
+    const knownHostsFile = join(dir, "ssh-known-hosts.json");
+    const hostKey = generateTestHostKeyPem();
+    const virtualFiles = new Map<string, Buffer>();
+    let onExecStalled: ((acceptAndWaitClose: () => Promise<void>) => void) | undefined;
+    let onAuthPaused: ((release: () => void) => void) | undefined;
+    let onClientReady: (() => void) | undefined;
+    let onZeroConnections: (() => void) | undefined;
+    let openConnections = 0;
+
+    const waitZeroConnections = () =>
+      openConnections === 0
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            onZeroConnections = resolve;
+          });
+
+    const server = new SshServer({ hostKeys: [hostKey] }, (client) => {
+      openConnections += 1;
+      client.on("close", () => {
+        openConnections = Math.max(0, openConnections - 1);
+        if (openConnections === 0) {
+          const cb = onZeroConnections;
+          onZeroConnections = undefined;
+          cb?.();
+        }
+      });
+      client.on("error", () => {});
+      client.on("authentication", (ctx) => {
+        const respond = () => {
+          if (ctx.method === "password" && ctx.password === "pw") ctx.accept();
+          else ctx.reject(["password"]);
+        };
+        if (onAuthPaused && ctx.method === "password") {
+          const notify = onAuthPaused;
+          onAuthPaused = undefined;
+          notify(respond);
+        } else {
+          respond();
+        }
+      });
+      client.on("ready", () => {
+        const readyCb = onClientReady;
+        onClientReady = undefined;
+        readyCb?.();
+        client.on("session", (accept) => {
+          const session = accept();
+          session.on("exec", (acceptExec) => {
+            if (onExecStalled) {
+              const notify = onExecStalled;
+              onExecStalled = undefined;
+              notify(() => {
+                return new Promise<void>((resolve) => {
+                  const stream = acceptExec();
+                  stream.resume();
+                  session.once("close", resolve);
+                  stream.once("close", resolve);
+                });
+              });
+              return;
+            }
+            const stream = acceptExec();
+            stream.exit(0);
+            stream.end();
+          });
+          session.on("sftp", (acceptSftp) => {
+            const sftp = acceptSftp();
+            let nextHandle = 1;
+            const handles = new Map<number, { path: string; chunks: Buffer[] }>();
+            sftp.on("OPEN", (reqid, filename) => {
+              const id = nextHandle++;
+              handles.set(id, { path: filename, chunks: [] });
+              const buf = Buffer.alloc(4);
+              buf.writeUInt32BE(id, 0);
+              sftp.handle(reqid, buf);
+            });
+            sftp.on("WRITE", (reqid, handle, _offset, data) => {
+              const h = handles.get(handle.readUInt32BE(0));
+              if (h) h.chunks.push(Buffer.from(data));
+              sftp.status(reqid, 0);
+            });
+            sftp.on("CLOSE", (reqid, handle) => {
+              const id = handle.readUInt32BE(0);
+              const h = handles.get(id);
+              if (h && h.chunks.length > 0) virtualFiles.set(h.path, Buffer.concat(h.chunks));
+              handles.delete(id);
+              sftp.status(reqid, 0);
+            });
+          });
+        });
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    const target = {
+      id: "srv-b",
+      name: "测试机B",
+      address: "127.0.0.1",
+      port,
+      username: "alice",
+    };
+
+    try {
+      const first = await probeSshConnection(
+        { address: "127.0.0.1", port, username: "alice" },
+        { password: "pw", knownHostsFile, home: dir },
+      );
+      expect(first.status).toBe("host_key_unknown");
+      const trusted = await probeSshConnection(
+        { address: "127.0.0.1", port, username: "alice" },
+        { password: "pw", knownHostsFile, acceptFingerprint: first.fingerprint, home: dir },
+      );
+      expect(trusted.status).toBe("connected");
+      await waitZeroConnections();
+
+      // 1. 远端迟迟不确认 exec 时，取消监听器与超时计时器已提前生效，迟到交付的通道会被立即关闭
       const execPool = new SshPool({
         getPassword: () => "pw",
         getKnownHostsFile: () => knownHostsFile,
@@ -1006,9 +1088,10 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
         await acceptTimedOut();
       } finally {
         execPool.closeAll();
+        await waitZeroConnections();
       }
 
-      // 5. writeFile 在连接建立期间取消：握手完成后绝不写入远程文件
+      // 2. writeFile 在连接建立期间取消：握手完成后绝不写入远程文件
       const writePool = new SshPool({
         getPassword: () => "pw",
         getKnownHostsFile: () => knownHostsFile,
@@ -1036,7 +1119,7 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
         await waitZeroConnections();
       }
 
-      // 6. closeAll() 在握手进行中调用：握手完成后新连接立即关闭，不进入池中
+      // 3. closeAll() 在握手进行中调用：握手完成后新连接立即关闭，不进入池中
       const closePool = new SshPool({
         getPassword: () => "pw",
         getKnownHostsFile: () => knownHostsFile,
@@ -1055,5 +1138,5 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
-  });
+  }, 15_000);
 });
