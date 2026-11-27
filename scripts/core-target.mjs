@@ -36,14 +36,14 @@ export function prepareCoreTarget({ dist = false, entry, node, sandbox }) {
       throw new CoreTargetError(
         `✗ dist 模式不能同时指定入口（${entry !== undefined ? "--entry" : "PRIMUS_SMOKE_ENTRY"}=${entryPath}）：dist 固定运行 dist/agent-core/rpc-entry.js`,
       );
-    const distCore = join(repoRoot, "dist/agent-core");
+    const distCore = resolve(repoRoot, process.env.PRIMUS_CORE_DIST_DIR || "dist/agent-core");
     const manifestPath = join(distCore, MANIFEST_FILE);
     if (!existsSync(manifestPath))
       throw new CoreTargetError(`✗ 未找到 ${manifestPath}，请先运行 pnpm build:core`);
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
     const problems = verifyManifest(distCore, manifest, { skip: ["extensions"] });
     if (problems.length)
-      throw new CoreTargetError(`✗ dist/agent-core 与 manifest 不符：\n  ${problems.join("\n  ")}`);
+      throw new CoreTargetError(`✗ ${distCore} 与 manifest 不符：\n  ${problems.join("\n  ")}`);
 
     const resources = join(sandbox, "安装 目录", "resources");
     cpSync(distCore, join(resources, "agent-core"), { recursive: true });

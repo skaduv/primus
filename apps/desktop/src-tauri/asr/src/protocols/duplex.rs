@@ -18,7 +18,7 @@ pub const PATH: &str = "/api-ws/v1/inference";
 
 pub fn run_task(model: &Model, task_id: &str) -> String {
     let mut parameters = json!({"format": "pcm", "sample_rate": model.sample_rate});
-    if hotwords::takes_vocabulary(model.id) {
+    if hotwords::takes_vocabulary(model) {
         parameters["vocabulary"] = hotwords::vocabulary();
     }
     json!({
@@ -226,7 +226,7 @@ mod tests {
         {
             let v: Value = serde_json::from_str(&run_task(m, "abc")).unwrap();
             let vocab = &v["payload"]["parameters"]["vocabulary"];
-            if !crate::hotwords::takes_vocabulary(m.id) {
+            if !crate::hotwords::takes_vocabulary(m) {
                 assert!(vocab.is_null(), "{}", m.id);
             } else {
                 assert_eq!(vocab["乾元"], 5, "{}", m.id);

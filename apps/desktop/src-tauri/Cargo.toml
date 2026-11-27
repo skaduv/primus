@@ -10,12 +10,16 @@ default-run = "primus"
 # 薄壳与更新服务（update-service，ADR 0007）同一个工作区：共用 Cargo.lock 与 target；
 # default-members 含两者，src-tauri 下的 cargo test / clippy / fmt 同时覆盖服务
 [workspace]
-members = [".", "update-service", "asr"]
-default-members = [".", "update-service", "asr"]
+members = [".", "update-service", "asr", "core-loader"]
+default-members = [".", "update-service", "asr", "core-loader"]
 
 [lib]
 name = "primus_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# 仅 CI 的端到端 / 安装矩阵构建开启，允许 tauri-driver / WebView2 远程调试连接；正式发布构建严禁开启
+e2e-webdriver = []
 
 [build-dependencies]
 tauri-build = { version = "=2.7.4", features = [] }
@@ -29,9 +33,20 @@ tauri-plugin-single-instance = "=2.5.4"
 tauri-plugin-dialog = "=2.8.3"
 # 自动更新（第 3.6 节、ADR 0007）：只在 Rust 侧使用（不给 WebView 开插件权限）；只用到 Windows 的 MSI 安装包，不要 zip
 tauri-plugin-updater = { version = "=2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"] }
-# 模型渠道的模型列表获取（providers.rs）：与 updater 插件依赖树中的版本与特性一致（rustls、系统代理），不引入新的 HTTP 栈
-reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
+# 模型渠道的模型列表获取（providers.rs）与内置服务本地代理（local_proxy.rs）：复用已有 HTTP 栈，开启 stream 支持 SSE 转发
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider", "system-proxy", "stream"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+# 本地内置服务反向代理（local_proxy.rs，ADR 0028）：全部复用 Cargo.lock 已有依赖，不引入新栈
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "io-util", "sync", "time"] }
+hyper = { version = "=1.12.0", features = ["server", "http1"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
+http-body-util = "=0.1.5"
+http = "=1.5.0"
+bytes = "=1.12.1"
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+# 密封前端资产解密与解压（sealed_assets.rs，ADR 0028）：复用 Tauri / rustls 已引入的 brotli 与 ring
+brotli = "=9.0.0"
+ring = "=0.17.14"
 # 待装包二次校验（安装前从磁盘重读，按 updater 插件同一套 minisign 规则校验）：与插件依赖树中的版本一致
 minisign-verify = "=0.3.0"
 # 与更新服务共用的协议、验签、版本比较与管道客户端（update-service 的库）
@@ -45,7 +60,7 @@ serde_json = { version = "=1.0.154", features = ["raw_value"] }
 rusqlite = { version = "=0.40.2", features = ["bundled"] }
 # 会话目录监听（fs_watch）
 notify = "=8.2.0"
-# 工作区信任：`.primus/` 内容指纹（第 17.2 节），与 Tauri 依赖树中的版本一致
+# 工作区信任与产物完整性校验，与 Tauri 依赖树中的版本一致
 sha2 = "=0.10.9"
 # 技能压缩包解压（skill_archive.rs，ADR 0017）：只用 raw deflate 与 CRC-32，与 Tauri 依赖树中的版本一致
 flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
@@ -54,7 +69,7 @@ primus-asr = { path = "asr" }
 # 输入框图片附件（attachment_image）：在内存中解码、缩小、重新编码，不写文件（约束 C2）；只开常见格式
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
-# Windows 平台层（第 4.3 节 ACL、第 3.7 节修复引导、第 2.2 节 Job Object）：只用 windows-sys 的原始 FFI，版本见技术方案第 2.4 节
+# Windows 平台层（第 4.3 节 ACL、第 3.7 节修复引导、第 2.2 节 Job Object、ADR 0028 密封密钥命名管道）：只用 windows-sys 的原始 FFI
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = [
   "Win32_Foundation",
@@ -64,7 +79,9 @@ windows-sys = { version = "=0.61.2", features = [
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_IO",
   "Win32_System_JobObjects",
+  "Win32_System_Pipes",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
@@ -74,10 +91,16 @@ windows-sys = { version = "=0.61.2", features = [
 # WebView2 COM 接口用到的 windows::core（platform/webview_permissions.rs），与 Tauri 依赖树中的版本一致；
 # 系统通知（platform/toast.rs，ADR 0023）用 WinRT Toast：只开启同一版本的特性，不引入新依赖
 windows = { version = "=0.62.2", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications"] }
-# 麦克风自动授权（platform/webview_permissions.rs）：WebView2 的 PermissionRequested 与 Profile 权限，与 Tauri 依赖树中的版本一致
+# 麦克风自动授权与 WebView2 加固（platform/webview_permissions.rs），与 Tauri 依赖树中的版本一致
 webview2-com = "=0.39.1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
 [profile.release]
-lto = true
+opt-level = 3
+lto = "fat"
 codegen-units = 1
-strip = true
+strip = "symbols"
+panic = "abort"
+overflow-checks = false

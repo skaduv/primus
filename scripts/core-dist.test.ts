@@ -26,6 +26,7 @@ import {
   safeZipPath,
   selectRuntimeEntries,
   sha256,
+  stripPythonComments,
   verifyManifest,
   // @ts-expect-error 纯 JS 脚本，无类型声明
 } from "./core-dist.mjs";
@@ -333,6 +334,23 @@ describe("内置 Python（ADR 0010）", () => {
     expect(PYTHON_SITECUSTOMIZE).toContain("sys.pycache_prefix =");
     expect(PYTHON_SITECUSTOMIZE).toContain("sys.dont_write_bytecode = True");
     expect(PIP_CMD).toBe('@"%~dp0python.exe" -B -m pip %*\r\n');
+  });
+
+  it("stripPythonComments 去掉整行注释与空行且保留有效语法", () => {
+    const stripped = stripPythonComments(PYTHON_SITECUSTOMIZE);
+    expect(stripped).not.toContain("#");
+    expect(stripped).toContain("def _explicit_flags():");
+    expect(stripped).toContain("def _restore_home(before):");
+    expect(stripped).toContain("def _primus_setup():");
+    expect(stripped).toContain("_primus_setup()");
+    if (spawnSync("python3", ["--version"]).status === 0) {
+      const check = spawnSync("python3", ["-c", "import ast, sys; ast.parse(sys.stdin.read())"], {
+        input: stripped,
+        encoding: "utf8",
+      });
+      expect(check.status).toBe(0);
+      expect(check.stderr).toBe("");
+    }
   });
 
   const python3 = spawnSync("python3", ["--version"]).status === 0;

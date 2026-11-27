@@ -85,6 +85,17 @@ jobs:
         run: node scripts/check-forbidden-sdk.mjs --strict
       - name: 被禁 SDK 检查负向自检（经导入图或 SBOM 引入被禁 SDK 时必须失败）
         run: node scripts/check-forbidden-sdk.mjs --self-test
+      # M3（ADR 0028）：明文审计通过后再做分级 AST 混淆，并用真实 Core 冒烟 + 契约测试（含子 Agent）复验
+      - name: Agent Core 与第一方扩展分级混淆（dist/agent-core-obf）
+        run: node scripts/obfuscate-core.mjs
+      - name: 混淆后 Agent Core RPC 冒烟（dist/agent-core-obf · 当前 node）
+        env:
+          PRIMUS_CORE_DIST_DIR: dist/agent-core-obf
+        run: pnpm smoke:core:dist
+      - name: 混淆后 Agent Core RPC 契约测试（dist/agent-core-obf · 当前 node）
+        env:
+          PRIMUS_CORE_DIST_DIR: dist/agent-core-obf
+        run: pnpm contract:core:dist
       - name: 上传 SBOM
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -274,18 +285,31 @@ jobs:
       - name: 平台边界检查
         run: pnpm check:tauri-imports
 
-      # 第 3.3.1 节：tauri build --no-bundle 编译 Primus.exe、cargo build 编译更新服务 PrimusUpdate.exe → wix build
-      # （WiX 7，-culture zh-CN，bindpath app/core/runtime）生成 MSI。不做 Authenticode 代码签名（ADR 0007）；
-      # updater 签名用一次性密钥（PRIMUS_REQUIRE_UPDATER_SIGNING=1）：tauri signer 生成并校验 .sig，
-      # 两个 exe 内置同一把公钥，后面的更新服务冒烟才能真的验签安装
+      # M3（ADR 0028）：明文审计通过后再做分级 AST 混淆，并在内置 node.exe 上复验冒烟与契约测试（含子 Agent）
+      - name: Agent Core 与第一方扩展分级混淆（dist/agent-core-obf）
+        run: node scripts/obfuscate-core.mjs
+      - name: 混淆后 Agent Core RPC 冒烟（dist/runtime/node.exe + dist/agent-core-obf）
+        env:
+          PRIMUS_CORE_DIST_DIR: dist/agent-core-obf
+        run: pnpm smoke:core:dist
+      - name: 混淆后 Agent Core RPC 契约测试（dist/runtime/node.exe + dist/agent-core-obf）
+        env:
+          PRIMUS_CORE_DIST_DIR: dist/agent-core-obf
+        run: pnpm contract:core:dist
+
+      # 第 3.3.1 节、ADR 0028：混淆密封前端（frontend.pak）与 Core（core.dat）→ tauri build --no-bundle 编译 Primus.exe、
+      # cargo build 编译更新服务 PrimusUpdate.exe → wix build（WiX 7，-culture zh-CN，bindpath app/core/runtime/frontend）。
+      # 不做 Authenticode 代码签名（ADR 0007）；updater 签名用一次性密钥（PRIMUS_REQUIRE_UPDATER_SIGNING=1）。
+      # x64 CI 额外开启编译期开关 --e2e-webdriver 以兼容 tauri-driver / msedgedriver；release.yml 严禁开启，
+      # windows-arm64 不开启以同步验证完整 WebView2 锁死路径。
       - name: 生成一次性 updater 签名密钥
         shell: pwsh
         run: ./scripts/ci-updater-keys.ps1
 
-      - name: 构建 MSI（tauri build --no-bundle → wix build -arch x64）
-        run: node scripts/build-msi.mjs --arch x64
+      - name: 构建 MSI（混淆密封 → tauri build --no-bundle --features e2e-webdriver → wix build -arch x64）
+        run: node scripts/build-msi.mjs --arch x64 --e2e-webdriver
 
-      # 文件名与版本、< 120MB（第 16.5 节）、.sha256、MSI 平台（x64;2052）、ServiceInstall、两个 exe 的 PE 架构；写入 PRIMUS_MSI
+      # 文件名与版本、< 120MB（第 16.5 节）、.sha256、MSI 平台（x64;2052）、ServiceInstall、两个 exe 架构、Windows Defender 扫描；写入 PRIMUS_MSI
       - name: 检查安装包
         shell: pwsh
         run: ./scripts/check-installers.ps1 -Arch x64
@@ -471,14 +495,27 @@ jobs:
       - name: 构建第一方扩展（primus-bundle.js）
         run: pnpm build:extensions
 
+      # M3（ADR 0028）：明文审计通过后再做分级 AST 混淆，并在内置 arm64 node.exe 上复验冒烟与契约测试
+      - name: Agent Core 与第一方扩展分级混淆（dist/agent-core-obf）
+        run: node scripts/obfuscate-core.mjs
+      - name: 混淆后 Agent Core RPC 冒烟（dist/runtime/node.exe + dist/agent-core-obf）
+        env:
+          PRIMUS_CORE_DIST_DIR: dist/agent-core-obf
+        run: pnpm smoke:core:dist
+      - name: 混淆后 Agent Core RPC 契约测试（dist/runtime/node.exe + dist/agent-core-obf）
+        env:
+          PRIMUS_CORE_DIST_DIR: dist/agent-core-obf
+        run: pnpm contract:core:dist
+
       - name: 生成一次性 updater 签名密钥
         shell: pwsh
         run: ./scripts/ci-updater-keys.ps1
 
-      - name: 构建 MSI（tauri build --no-bundle → wix build -arch arm64）
+      # ARM64 构建不传 --e2e-webdriver，验证正式发布路径的完整 WebView2 锁死与密封加载
+      - name: 构建 MSI（混淆密封 → tauri build --no-bundle → wix build -arch arm64）
         run: node scripts/build-msi.mjs --arch arm64
 
-      - name: 检查安装包（MSI 平台 Arm64;2052、Primus.exe 与 PrimusUpdate.exe 为 ARM64）
+      - name: 检查安装包（MSI 平台 Arm64;2052、Primus.exe 与 PrimusUpdate.exe 为 ARM64、Windows Defender 扫描）
         shell: pwsh
         run: ./scripts/check-installers.ps1 -Arch arm64
 

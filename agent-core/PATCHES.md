@@ -99,7 +99,7 @@
 
 ## 三、构建入口
 
-- `scripts/build-coding-agent-bundle.mjs`：去掉 Bedrock 懒加载入口与相关断言，懒加载产物的输出目录改以 OAuth 加载器（`auth/oauth/load.js`）为锚点；懒加载入口只保留 anthropic、openai-chatgpt、image-resize-worker。
+- `scripts/build-coding-agent-bundle.mjs`：去掉 Bedrock 懒加载入口与相关断言，懒加载产物的输出目录改以 OAuth 加载器（`auth/oauth/load.js`）为锚点；懒加载入口只保留 anthropic、openai-chatgpt、image-resize-worker；`commonBuildOptions()` 启用 `minifyIdentifiers: true`（ADR 0028 M3，去除产物中的原始局部变量与函数名）。
 - `packages/coding-agent/src/rpc-entry.ts`：上游自带的 RPC 入口，只做了 1.1 节的品牌改动；桌面端经 `scripts/build-core.mjs` 生成的根目录转发入口启动它。
 - `package.json`（根）：工作区去掉 1.5.2 新增的 `packages/chord/test/examples/61-tutorial`（测试目录不随附，见附录）。
 

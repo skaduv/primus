@@ -29,18 +29,15 @@ use models::{MODELS, Model, Protocol};
 use protocols::{Emit, Out};
 use state::State;
 
-include!(concat!(env!("OUT_DIR"), "/key.rs"));
+pub(crate) mod sealed {
+    include!(concat!(env!("OUT_DIR"), "/sealed_asr.rs"));
+}
 
 /// 构建时注入的密钥；调试构建没有注入时可用运行时环境变量 PRIMUS_ASR_KEY 代替
-fn embedded_key() -> String {
-    let key: Vec<u8> = KEY_DATA
-        .iter()
-        .enumerate()
-        .map(|(i, b)| b ^ KEY_MASK[i % KEY_MASK.len()])
-        .collect();
-    let key = String::from_utf8(key).unwrap_or_default();
+fn embedded_key() -> sealed::ZeroizingSecret {
+    let key = sealed::decode_asr_string(sealed::IDX_ASR_KEY);
     if key.is_empty() && cfg!(debug_assertions) {
-        return std::env::var("PRIMUS_ASR_KEY").unwrap_or_default();
+        return sealed::ZeroizingSecret::new(std::env::var("PRIMUS_ASR_KEY").unwrap_or_default());
     }
     key
 }
@@ -136,7 +133,9 @@ impl Asr {
     /// `state_path`：模型暂停记录的文件（应用数据目录下）
     pub fn new(state_path: Option<PathBuf>) -> Self {
         let key = embedded_key();
-        let net = (!key.is_empty()).then(|| net::Net::new(key).ok()).flatten();
+        let net = (!key.is_empty())
+            .then(|| net::Net::from_secret(key).ok())
+            .flatten();
         match net {
             Some(net) => Self::with_backend(
                 Box::new(Bailian { net }),
@@ -367,6 +366,7 @@ mod tests {
             protocol: Protocol::Duplex,
             sample_rate: 16_000,
             quota,
+            supports_vocabulary: false,
         }
     }
 

@@ -354,6 +354,26 @@ describe("launch", () => {
     killTree(undefined, "linux", run, kill);
     expect(kill).toHaveBeenCalledTimes(1);
   });
+  it("密封模式：只按白名单透传 --import，并过滤掉继承的旧 PRIMUS_CORE_PIPE", () => {
+    const l = buildLaunch({
+      execPath: "/node",
+      argv: ARGV,
+      execArgv: ["--inspect=9229", "--import", "file:///app/boot.mjs", "--max-old-space-size=4096"],
+      env: { PATH: "/bin", PRIMUS_CORE_PIPE: "stale-pipe" },
+      trusted: true,
+      tools: ["read"],
+      systemPrompt: "提示",
+      mode: "ask",
+      planReadOnly: false,
+      web: false,
+      sealedPipeName: "\\\\.\\pipe\\primus-ck-fresh",
+    });
+    if ("error" in l) throw new Error(l.error);
+    expect(l.args.slice(0, 3)).toEqual(["--import", "file:///app/boot.mjs", ARGV[1]]);
+    expect(l.args).not.toContain("--inspect=9229");
+    expect(l.args).not.toContain("--max-old-space-size=4096");
+    expect(l.env.PRIMUS_CORE_PIPE).toBe("\\\\.\\pipe\\primus-ck-fresh");
+  });
 });
 
 describe("rpc-client", () => {

@@ -919,6 +919,7 @@ pub(crate) fn update_install(
     updater: State<'_, Arc<Updater>>,
     sessions: State<'_, AppSessions>,
     supervisor: State<'_, Supervisor>,
+    sealed_assets: State<'_, Option<crate::sealed_assets::SealedAssetsHandle>>,
     force: Option<bool>,
 ) -> Result<(), UpdateError> {
     let hold = sessions
@@ -926,9 +927,13 @@ pub(crate) fn update_install(
         .ok_or_else(|| UpdateError::new("busy", "有正在运行的 Agent，更新会停止它们"))?;
     let package = updater.prepare_install()?;
     updater.set_installing(true);
+    if let Some(handle) = sealed_assets.inner() {
+        handle.release_lock();
+    }
+    supervisor.release_resource_locks();
     match crate::updater::launch(&updater, package, InstallTrigger::RestartNow) {
         Ok(LaunchOutcome::Started) => {
-            // 安装器会替换 resources 下的 node.exe 与 Core 文件：结束全部 Core（含工具子进程）后退出
+            // 安装器会替换 resources 下的 node.exe、frontend.pak 与 Core 文件：结束全部 Core（含工具子进程）后退出
             supervisor.shutdown();
             app.exit(0);
             std::mem::forget(hold);

@@ -278,6 +278,20 @@ _primus_setup()
 del _primus_setup
 `;
 
+/**
+ * 剥离 Python 脚本中的整行注释与空行（保留缩进与字符串字面量，不改写运行语义）。
+ * 按 PEP 3147 要求保留 `sitecustomize.py` 源文件，避免仅发 `.pyc` 触发解释器拒载。
+ */
+export function stripPythonComments(source) {
+  const out = [];
+  for (const line of source.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    out.push(line.replace(/\s+$/, ""));
+  }
+  return `${out.join("\n")}\n`;
+}
+
 /** `pip` / `pip3` 命令（PowerShell 与 cmd 按 PATHEXT 找到 .cmd）；`-B` 不在安装目录写字节码。bash 中用 `python -m pip` */
 export const PIP_CMD = '@"%~dp0python.exe" -B -m pip %*\r\n';
 

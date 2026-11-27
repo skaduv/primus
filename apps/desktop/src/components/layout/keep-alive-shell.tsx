@@ -21,6 +21,7 @@ function useNoNativeContextMenu() {
     const onContextMenu = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest("input, textarea, [contenteditable='true']")) return;
+      if (window.getSelection()?.toString().trim()) return;
       e.preventDefault();
     };
     window.addEventListener("contextmenu", onContextMenu);

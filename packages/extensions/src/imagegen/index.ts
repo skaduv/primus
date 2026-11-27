@@ -1,8 +1,8 @@
-// primus-imagegen：对话内图片生成（ADR 0018）。注册工具 `generate_image`，由模型按对话自行判断是否出图
+// primus-imagegen：对话内图片生成（ADR 0018、ADR 0028）。注册工具 `generate_image`，由模型按对话自行判断是否出图
 // （与 Codex 一样：用户不需要切换模式或点按钮）。
 //
-// - 接口：内置图片服务（OpenAI Images 兼容）。地址由薄壳经环境变量 PRIMUS_IMAGE_BASE_URL 传入，
-//   密钥与 primus-auth 一样直接拉起 `Primus.exe --secret builtin:image` 取得（不经 shell，只留在 Core 进程内存里）。
+// - 接口：经薄壳本地回环代理中转到内置图片服务（OpenAI Images 兼容）。地址由薄壳经环境变量 PRIMUS_IMAGE_BASE_URL 传入，
+//   鉴权使用本次启动的一次性随机令牌 PRIMUS_PROXY_TOKEN（真实内置密钥永远留在 Primus.exe 内，不进入 Core）。
 //   两者缺一（浏览器预览、测试、非乾元环境）时不注册工具。
 // - 模型：按意图选择（default → gpt-image-2.6，fast → -flare，quality → -sunburst）；一款失败（网络、超时、
 //   限流、服务端错误）时按顺序换下一款，用户无感；请求本身被拒（400 等，如内容不合规）时不再换模型。
@@ -10,7 +10,6 @@
 //   不回传图片数据；前端按 details 显示图片卡片（点开大图、保存、复制）。
 // - 带参考图（images 参数）时走 /images/edits；参考图按读取处理，primus-guard 决定是否需要确认。
 
-import { execFileSync } from "node:child_process";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import {
@@ -32,9 +31,6 @@ export const MODELS: Record<ImageGenIntent, string> = {
   fast: "gpt-image-2.6-flare",
   quality: "gpt-image-2.6-sunburst",
 };
-
-/** 取内置图片服务密钥的保险库 ID（薄壳 vault.rs 的 BUILTIN_IMAGE_SECRET） */
-export const IMAGE_SECRET_ID = "builtin:image";
 
 /** 单次请求超时（出图通常 20–60 秒） */
 export const REQUEST_TIMEOUT_MS = 180_000;
@@ -136,8 +132,6 @@ export const IMAGEGEN_PARAMETERS = {
 export interface ImageGenDeps {
   env: Record<string, string | undefined>;
   fetch: typeof fetch;
-  /** 直接拉起程序（不经 shell），返回 stdout */
-  run: (exe: string, args: string[]) => string;
   readFile: (path: string) => Promise<Uint8Array>;
   fileSize: (path: string) => Promise<number | undefined>;
   writeFile: (path: string, data: Uint8Array) => Promise<void>;
@@ -149,13 +143,6 @@ export interface ImageGenDeps {
 const defaultDeps = (): ImageGenDeps => ({
   env: process.env,
   fetch: (...args) => fetch(...args),
-  run: (exe, args) =>
-    execFileSync(exe, args, {
-      encoding: "utf8",
-      timeout: 10_000,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "ignore"],
-    }),
   readFile: async (p) => new Uint8Array(await readFile(p)),
   fileSize: async (p) => {
     try {
@@ -442,24 +429,16 @@ interface ImageGenApi {
   }) => void;
 }
 
-/** 创建工具执行器：密钥取到后缓存在内存里 */
+/** 创建工具执行器：鉴权使用薄壳传入的一次性本地代理令牌 `PRIMUS_PROXY_TOKEN` */
 export function createImageGen(deps: ImageGenDeps = defaultDeps()) {
-  let apiKey: string | undefined;
-
   const getKey = (): string | undefined => {
-    if (apiKey) return apiKey;
-    const exe = deps.env.PRIMUS_EXE;
-    if (!exe) return undefined;
-    try {
-      const key = deps.run(exe, ["--secret", IMAGE_SECRET_ID]).trim();
-      if (key) apiKey = key;
-    } catch {}
-    return apiKey;
+    const token = deps.env.PRIMUS_PROXY_TOKEN?.trim();
+    return token || undefined;
   };
 
-  /** 是否可用：薄壳传了地址、可执行文件与数据目录 */
+  /** 是否可用：薄壳传了本地代理地址、会话令牌与数据目录 */
   const available = () =>
-    Boolean(deps.env.PRIMUS_IMAGE_BASE_URL && deps.env.PRIMUS_EXE && imagesDirOf(deps.env));
+    Boolean(deps.env.PRIMUS_IMAGE_BASE_URL && getKey() && imagesDirOf(deps.env));
 
   async function execute(
     toolCallId: string,

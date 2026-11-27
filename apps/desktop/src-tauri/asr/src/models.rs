@@ -2,6 +2,11 @@
 //!
 //! 排序：90 天有效期的额度先用（过期就作废），每月 1 日重置的 Paraformer 放最后长期兜底；
 //! 同一档里实时识别（边说边出字）在前，整段识别（松开后才出字）在后，8 kHz 电话模型最后。
+//! 模型 ID 在构建期由 `asr/build.rs` 编入流式掩码表，首次使用时惰性还原。
+
+use std::sync::LazyLock;
+
+use crate::sealed::{IDX_ASR_MODELS_BASE, decode_asr_string};
 
 /// 模型走的接口。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,75 +44,46 @@ pub struct Model {
     /// 发给模型的采样率（麦克风音频统一是 16 kHz，8 kHz 模型先降采样）
     pub sample_rate: u32,
     pub quota: Quota,
+    /// 实时 run-task 是否支持 `parameters.vocabulary` 即时热词
+    pub supports_vocabulary: bool,
 }
 
-const fn m(id: &'static str, protocol: Protocol, sample_rate: u32, quota: Quota) -> Model {
+fn leak_model_id(offset: usize) -> &'static str {
+    let decoded = decode_asr_string(IDX_ASR_MODELS_BASE + offset);
+    Box::leak(decoded.as_str().to_owned().into_boxed_str())
+}
+
+fn m(
+    offset: usize,
+    protocol: Protocol,
+    sample_rate: u32,
+    quota: Quota,
+    supports_vocabulary: bool,
+) -> Model {
     Model {
-        id,
+        id: leak_model_id(offset),
         protocol,
         sample_rate,
         quota,
+        supports_vocabulary,
     }
 }
 
 /// 使用顺序（第一款可用的先用，额度用完或出错换下一款）。
-pub const MODELS: [Model; 10] = [
-    m(
-        "qwen3-asr-flash-realtime",
-        Protocol::Realtime,
-        16_000,
-        Quota::OneOff,
-    ),
-    m("fun-asr-realtime", Protocol::Duplex, 16_000, Quota::OneOff),
-    m(
-        "qwen-audio-3.1-asr-flash-streaming",
-        Protocol::Duplex,
-        16_000,
-        Quota::OneOff,
-    ),
-    m(
-        "qwen-audio-3.1-asr-flash-message",
-        Protocol::Duplex,
-        16_000,
-        Quota::OneOff,
-    ),
-    m(
-        "qwen3-asr-flash",
-        Protocol::Compatible,
-        16_000,
-        Quota::OneOff,
-    ),
-    m(
-        "fun-asr-flash-2026-06-15",
-        Protocol::Multimodal,
-        16_000,
-        Quota::OneOff,
-    ),
-    m(
-        "qwen-audio-3.1-asr-flash",
-        Protocol::Multimodal,
-        16_000,
-        Quota::OneOff,
-    ),
-    m(
-        "paraformer-realtime-v2",
-        Protocol::Duplex,
-        16_000,
-        Quota::Monthly,
-    ),
-    m(
-        "fun-asr-flash-8k-realtime",
-        Protocol::Duplex,
-        8_000,
-        Quota::OneOff,
-    ),
-    m(
-        "paraformer-realtime-8k-v2",
-        Protocol::Duplex,
-        8_000,
-        Quota::Monthly,
-    ),
-];
+pub static MODELS: LazyLock<[Model; 10]> = LazyLock::new(|| {
+    [
+        m(0, Protocol::Realtime, 16_000, Quota::OneOff, false),
+        m(1, Protocol::Duplex, 16_000, Quota::OneOff, false),
+        m(2, Protocol::Duplex, 16_000, Quota::OneOff, true),
+        m(3, Protocol::Duplex, 16_000, Quota::OneOff, true),
+        m(4, Protocol::Compatible, 16_000, Quota::OneOff, false),
+        m(5, Protocol::Multimodal, 16_000, Quota::OneOff, true),
+        m(6, Protocol::Multimodal, 16_000, Quota::OneOff, true),
+        m(7, Protocol::Duplex, 16_000, Quota::Monthly, false),
+        m(8, Protocol::Duplex, 8_000, Quota::OneOff, false),
+        m(9, Protocol::Duplex, 8_000, Quota::Monthly, false),
+    ]
+});
 
 /// 整段识别的模型一次最多 5 分钟：留出余量，超过 280 秒的录音跳过这些模型
 pub const BATCH_MAX_SECONDS: usize = 280;

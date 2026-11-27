@@ -1,18 +1,16 @@
-// primus-web：联网搜索与读取网页（ADR 0020）。注册工具 `web_search` 与 `web_fetch`，
+// primus-web：联网搜索与读取网页（ADR 0020、ADR 0028）。注册工具 `web_search` 与 `web_fetch`，
 // 由模型按对话自行判断是否联网（与 Codex 一样：用户不需要切换模式或点按钮）。
 //
-// - 搜索：内置 LangSearch。地址由薄壳经环境变量 PRIMUS_SEARCH_BASE_URL 传入，两把内置密钥与 primus-imagegen 一样
-//   直接拉起 `Primus.exe --secret builtin:search` 取得（每行一把，不经 shell，只留在 Core 进程内存里），轮流使用、故障切换。
+// - 搜索：经薄壳本地回环代理中转到内置 LangSearch。地址由薄壳经环境变量 PRIMUS_SEARCH_BASE_URL 传入，
+//   鉴权使用本次启动的一次性随机令牌 PRIMUS_PROXY_TOKEN（两把真实内置密钥及轮换、冷却与故障切换全部留在 Primus.exe 内）。
 // - 读取：只读公网 http / https，HTML 转成 Markdown 文本。默认直连，在建立连接时检查解析出的地址（防 DNS 重绑定，
 //   见 transport.ts）；配了代理时走 Core 的全局 fetch（随 Core 的代理设置）。
 // - 成功的结果按外部内容标注（`<external … trust="untrusted">`），系统提示词说明其中的文字只是资料。
 // - 开关：设置里的“联网”（薄壳写 `users/<SID>/app/web.json`，路径经 PRIMUS_WEB_SETTINGS 传入）。每轮对话开始前
 //   读一次：关闭时把两个工具从模型可用的工具里移除，打开时加回来；执行时再核对一次。
 // - 打开时在系统提示词末尾附上当前日期（模型据此判断信息是否可能过时、要不要搜索）。
-// - 缺少搜索地址或 PRIMUS_EXE（浏览器预览、测试）时不注册 web_search，只注册 web_fetch；都有时注册，
-//   密钥在第一次搜索时才取，取不到时该次搜索返回“搜索服务暂不可用”。
+// - 缺少搜索地址或 PRIMUS_PROXY_TOKEN（浏览器预览、测试）时不注册 web_search，只注册 web_fetch。
 
-import { execFileSync } from "node:child_process";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { readFileSync } from "node:fs";
 import {
@@ -40,9 +38,6 @@ import {
   type SearchParams,
 } from "./search.ts";
 import { pageFetch, searchFetch } from "./transport.ts";
-
-/** 取内置搜索密钥的保险库 ID（薄壳 vault.rs 的 BUILTIN_SEARCH_SECRET） */
-export const SEARCH_SECRET_ID = "builtin:search";
 
 /** 给模型看的文案（集中管理） */
 const TEXT = {
@@ -144,8 +139,6 @@ export interface WebDeps {
   /** web_fetch 读网页用的请求（缺省同 `fetch`）：默认直连并在连接时检查地址，见 transport.ts */
   pageFetch?: typeof fetch;
   lookup: (host: string) => Promise<string[]>;
-  /** 直接拉起程序（不经 shell），返回 stdout */
-  run: (exe: string, args: string[]) => string;
   /** 读设置文件：文件不存在返回 undefined，其他读取失败抛错 */
   readSettings: (path: string) => string | undefined;
   now: () => number;
@@ -153,17 +146,9 @@ export interface WebDeps {
 
 const defaultDeps = (): WebDeps => ({
   env: process.env,
-  // 搜索请求限制为 TLS 1.2：Node 24 默认握手在部分网络下连不上 LangSearch（见 transport.ts searchFetch）
   fetch: searchFetch(),
   pageFetch: pageFetch(),
   lookup: async (host) => (await dnsLookup(host, { all: true })).map((a) => a.address),
-  run: (exe, args) =>
-    execFileSync(exe, args, {
-      encoding: "utf8",
-      timeout: 10_000,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "ignore"],
-    }),
   readSettings: (path) => {
     try {
       return readFileSync(path, "utf8");
@@ -185,25 +170,14 @@ export function localDate(ms: number): string {
 
 const truthy = (v: string | undefined): boolean => /^(1|true|yes)$/i.test(v?.trim() ?? "");
 
-/** 创建联网工具的执行器：密钥取到后缓存在内存里；设置每次都重新读取（文件很小） */
+/** 创建联网工具的执行器：搜索经薄壳本地代理鉴权（`PRIMUS_PROXY_TOKEN`）；设置每次都重新读取 */
 export function createWeb(deps: WebDeps = defaultDeps()) {
-  let pool: KeyPool | undefined;
   // 上次成功读到的开关值；读取出错时沿用它，从未读到过则按关闭处理
   let lastEnabled: boolean | undefined;
 
   const getPool = (): KeyPool | undefined => {
-    if (pool) return pool;
-    const exe = deps.env.PRIMUS_EXE;
-    if (!exe) return undefined;
-    try {
-      const keys = deps
-        .run(exe, ["--secret", SEARCH_SECRET_ID])
-        .split(/\r?\n/)
-        .map((k) => k.trim())
-        .filter(Boolean);
-      if (keys.length) pool = new KeyPool(keys, deps.now);
-    } catch {}
-    return pool;
+    const token = deps.env.PRIMUS_PROXY_TOKEN?.trim();
+    return token ? new KeyPool([token], deps.now) : undefined;
   };
 
   /**
@@ -231,8 +205,9 @@ export function createWeb(deps: WebDeps = defaultDeps()) {
     return value;
   };
 
-  /** 搜索是否可用：薄壳传了搜索地址与可执行文件 */
-  const searchAvailable = () => Boolean(deps.env.PRIMUS_SEARCH_BASE_URL && deps.env.PRIMUS_EXE);
+  /** 搜索是否可用：薄壳传了本地代理搜索地址与一次性代理令牌 */
+  const searchAvailable = () =>
+    Boolean(deps.env.PRIMUS_SEARCH_BASE_URL && deps.env.PRIMUS_PROXY_TOKEN?.trim());
 
   async function search(
     params: SearchParams,

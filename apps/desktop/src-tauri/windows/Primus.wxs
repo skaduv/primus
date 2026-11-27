@@ -4,7 +4,7 @@
 
     wix build Primus.wxs -arch x64|arm64 -culture zh-CN -acceptEula wix7
       -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext
-      -bindpath app=<target/release 或 target/<三元组>/release> -bindpath core=dist/agent-core -bindpath runtime=dist/runtime
+      -bindpath app=<target/release 或 target/<三元组>/release> -bindpath core=dist/agent-core-sealed -bindpath runtime=dist/runtime -bindpath frontend=dist/frontend-sealed
       -d ProductVersion=<主.次.修订.构建> -d ShellDir=<apps/desktop/src-tauri>
       -d WebView2Setup=<MicrosoftEdgeWebview2Setup.exe> -d PrimusVersion=<SemVer>
       -includepath <含 primus-scripts.wxi 的目录>
@@ -18,9 +18,10 @@
   安装布局：
     <INSTALLFOLDER>\Primus.exe
     <INSTALLFOLDER>\PrimusUpdate.exe       更新服务 PrimusUpdate（按需启动、LocalSystem，ADR 0007）
+    <INSTALLFOLDER>\resources\frontend.pak 密封前端资产包（ADR 0028，不内嵌进无签名 PE）
     <INSTALLFOLDER>\resources\runtime\      node.exe + LICENSE（保留 OpenJS 官方签名）
     <INSTALLFOLDER>\resources\runtime\python\  CPython 官方 embed 包 + pip（保留 PSF 官方签名，ADR 0010；随 runtime 整目录收集）
-    <INSTALLFOLDER>\resources\agent-core\   dist/agent-core 整目录（含 extensions\primus-bundle.js）
+    <INSTALLFOLDER>\resources\agent-core\   dist/agent-core-sealed 整目录（core.dat + boot.mjs + primus_loader.node + LICENSE，ADR 0028）
     <INSTALLFOLDER>\                        受保护的 DACL：SYSTEM、Administrators 完全控制，Users 只读和执行（装在其他盘也一样）
     <INSTALLFOLDER>\data\                   Users 组可修改，卸载与升级时保留
     %ProgramData%\Primus\Update\          更新服务的暂存目录：只有 SYSTEM 与 Administrators 可写，完全卸载时删除
@@ -114,6 +115,9 @@
           </CreateFolder>
         </Component>
         <Directory Id="RESOURCES" Name="resources">
+          <Component Id="FrontendPak">
+            <File Id="FrontendPakFile" Source="!(bindpath.frontend)\frontend.pak" KeyPath="yes" />
+          </Component>
           <Directory Id="RUNTIMEDIR" Name="runtime" />
           <Directory Id="COREDIR" Name="agent-core" />
         </Directory>
@@ -194,6 +198,7 @@
       <ComponentRef Id="ProgramDataDir" />
       <ComponentRef Id="UpdateStagingDir" />
       <ComponentRef Id="InstallDirAcl" />
+      <ComponentRef Id="FrontendPak" />
       <ComponentRef Id="DataDir" />
       <ComponentRef Id="StartMenuShortcut" />
       <ComponentRef Id="DesktopShortcut" />

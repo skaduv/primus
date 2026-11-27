@@ -48,6 +48,15 @@ pub(crate) fn apply_with(
         .iter()
         .any(|k| inherited(k).is_some_and(|v| !v.trim().is_empty()));
     if user_set {
+        // 用户自带代理变量时保留其 HTTP(S)_PROXY，但始终确保回环地址在 NO_PROXY 中，
+        // 避免内置服务本地代理（127.0.0.1:<随机端口>）被误转发到外部代理
+        let mut no_proxy = LOOPBACK.join(",");
+        for key in ["NO_PROXY", "no_proxy"] {
+            if let Some(v) = inherited(key).filter(|v| !v.trim().is_empty()) {
+                no_proxy = merge_lists(&v, &no_proxy);
+            }
+        }
+        cmd.env("NO_PROXY", no_proxy);
         return;
     }
     let Some(env) = system.as_ref().and_then(proxy_env) else {
@@ -395,14 +404,20 @@ mod tests {
 
     #[test]
     fn user_proxy_env_wins() {
-        let inherited: HashMap<&str, &str> = HashMap::from([("https_proxy", "http://u:1")]);
+        let inherited: HashMap<&str, &str> =
+            HashMap::from([("https_proxy", "http://u:1"), ("no_proxy", "corp.internal")]);
         let mut cmd = Command::new("node");
         apply_with(
             &mut cmd,
             |k| inherited.get(k).map(|v| (*v).to_owned()),
             Some(sys("127.0.0.1:7890", "")),
         );
-        assert_eq!(cmd.get_envs().count(), 0);
+        assert_eq!(env_of(&cmd, "HTTP_PROXY"), None);
+        assert_eq!(env_of(&cmd, "HTTPS_PROXY"), None);
+        assert_eq!(
+            env_of(&cmd, "NO_PROXY"),
+            Some(Some("corp.internal,localhost,127.0.0.1,::1".into()))
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@ import {
   ARCHES,
   archInfo,
   authenticodeEnv,
+  buildReleaseRustflags,
   cargoTarget,
   checkExeStamp,
   checkRuntimePlatform,
@@ -278,11 +279,12 @@ describe("build-msi", () => {
     expect(smoke).toContain("(Get-Acl -LiteralPath $linkTarget).Sddl -eq $linkSddl");
   });
 
-  it("wix build 参数与技术方案第 3.3.1 节一致", () => {
+  it("wix build 参数与技术方案第 3.3.1 节一致（含密封 frontend bindpath）", () => {
     const args = wixBuildArgs({
       appDir: "C:/t/release",
-      coreDir: "C:/r/dist/agent-core",
+      coreDir: "C:/r/dist/agent-core-sealed",
       runtimeDir: "C:/r/dist/runtime",
+      frontendDir: "C:/r/dist/frontend-sealed",
       shellDir: "C:/r/apps/desktop/src-tauri",
       webview2Setup: "C:/r/w/MicrosoftEdgeWebview2Setup.exe",
       productVersion: "1.2.399.0",
@@ -306,9 +308,11 @@ describe("build-msi", () => {
       "-bindpath",
       "app=C:/t/release",
       "-bindpath",
-      "core=C:/r/dist/agent-core",
+      "core=C:/r/dist/agent-core-sealed",
       "-bindpath",
       "runtime=C:/r/dist/runtime",
+      "-bindpath",
+      "frontend=C:/r/dist/frontend-sealed",
       "-d",
       "ProductVersion=1.2.399.0",
       "-d",
@@ -322,6 +326,26 @@ describe("build-msi", () => {
       "-o",
       "C:/r/out/Primus_1.2.3_x64_zh-CN.msi",
     ]);
+  });
+
+  it("buildReleaseRustflags 映射本机路径并在 Windows 上剥离 PDB 路径", () => {
+    const winFlags = buildReleaseRustflags({
+      repoRoot: "C:\\work\\primus",
+      env: { CARGO_HOME: "C:\\cargo", RUSTUP_HOME: "C:\\rustup" },
+      isWindows: true,
+    });
+    expect(winFlags).toContain("--remap-path-prefix=C:\\work\\primus=/");
+    expect(winFlags).toContain("--remap-path-prefix=C:\\cargo=/c");
+    expect(winFlags).toContain("--remap-path-prefix=C:\\rustup=/r");
+    expect(winFlags).toContain("-C link-arg=/DEBUG:NONE");
+
+    const unixFlags = buildReleaseRustflags({
+      repoRoot: "/home/dev/primus",
+      env: { HOME: "/home/dev" },
+      isWindows: false,
+    });
+    expect(unixFlags).toContain("--remap-path-prefix=/home/dev/primus=/");
+    expect(unixFlags).not.toContain("/DEBUG:NONE");
   });
 
   it("只有同时配置证书指纹与时间戳服务器才签名", () => {
@@ -661,31 +685,36 @@ describe("build-msi", () => {
     expect(dry.stdout).toContain("-acceptEula wix7");
     expect(dry.stdout).toContain(`-arch ${HOST_ARCH} `);
     expect(dry.stdout).toContain(`Primus_1.3.0-beta.2_${HOST_ARCH}_zh-CN.msi`);
+    expect(dry.stdout).toContain("seal-frontend.mjs");
+    expect(dry.stdout).toContain("obfuscate-core.mjs");
+    expect(dry.stdout).toContain("seal-core.mjs");
+    expect(dry.stdout).toContain("dist/agent-core-sealed");
+    expect(dry.stdout).toContain("dist/frontend-sealed");
     // 更新服务随后编译（同一 target 目录），版本写进 -d PrimusVersion
     expect(dry.stdout).toMatch(
       /cargo build --release --locked -p primus-update --manifest-path \S+Cargo\.toml/,
     );
     expect(dry.stdout).toContain("PrimusVersion=1.3.0-beta.2 ");
-    // 覆盖版本同步给 tauri build，Primus.exe 与 MSI 同一版本
+    // 密封配置经 --config 同步给 tauri build，且默认严禁开启 e2e-webdriver
     expect(dry.stdout).toMatch(
-      /tauri build --no-bundle --config \S*tauri\.version\.json -- --locked/,
+      /tauri build --no-bundle --config \S*tauri\.sealed\.json -- --locked/,
     );
+    expect(dry.stdout).not.toContain("e2e-webdriver");
   });
 
   it.skipIf(process.platform === "win32")(
-    "--version 与 tauri.conf.json 一致时不加 --config",
+    "--e2e-webdriver 仅显式传入时追加 --features e2e-webdriver，--loader 支持 js 回退",
     () => {
-      const conf = JSON.parse(
-        readFileSync(new URL("../apps/desktop/src-tauri/tauri.conf.json", import.meta.url), "utf8"),
-      );
       const dry = spawnSync(
         process.execPath,
-        [SCRIPT, "--dry-run", "--arch", HOST_ARCH, "--version", conf.version],
+        [SCRIPT, "--dry-run", "--arch", HOST_ARCH, "--e2e-webdriver", "--loader", "js"],
         { encoding: "utf8" },
       );
       expect(dry.status).toBe(0);
-      expect(dry.stdout).toContain("tauri build --no-bundle -- --locked");
-      expect(dry.stdout).not.toContain("--config");
+      expect(dry.stdout).toContain("--loader js");
+      expect(dry.stdout).toMatch(
+        /tauri build --no-bundle --config \S*tauri\.sealed\.json --features e2e-webdriver -- --locked/,
+      );
     },
   );
 
@@ -698,7 +727,12 @@ describe("build-msi", () => {
         encoding: "utf8",
       });
       expect(dry.status).toBe(0);
-      expect(dry.stdout).toContain(`tauri build --no-bundle --target ${triple} -- --locked`);
+      expect(dry.stdout).toMatch(
+        new RegExp(
+          `tauri build --no-bundle --target ${triple} --config \\S*tauri\\.sealed\\.json -- --locked`,
+        ),
+      );
+      expect(dry.stdout).toContain(`--target ${triple}`);
       expect(dry.stdout).toMatch(
         new RegExp(`-p primus-update --manifest-path \\S+ --target ${triple}`),
       );
@@ -841,5 +875,28 @@ describe("build-msi", () => {
     expect(checkExeStamp(legacy, "1.2.3", stat)).toBeNull();
     // 这次不签 .sig：不论 exe 是否内置公钥都可复用
     expect(checkExeStamp(withA, "1.2.3", stat)).toBeNull();
+  });
+
+  it("正式发布工作流严禁启用 --e2e-webdriver，CI 仅 x64 开启且 ARM64 保持完整 WebView2 锁死", () => {
+    const release = readFileSync(
+      new URL("../.github/workflows/release.yml", import.meta.url),
+      "utf8",
+    );
+    const releaseRunLines = release
+      .split(/\r?\n/)
+      .filter((line) => /^\s*run:/.test(line))
+      .join("\n");
+    expect(releaseRunLines).not.toContain("e2e-webdriver");
+
+    const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
+    const winX64 = ci.slice(ci.indexOf("\n  windows:"), ci.indexOf("\n  windows-arm64:"));
+    const winArm64 = ci.slice(ci.indexOf("\n  windows-arm64:"), ci.indexOf("\n  install-matrix:"));
+    const winArm64RunLines = winArm64
+      .split(/\r?\n/)
+      .filter((line) => /^\s*run:/.test(line))
+      .join("\n");
+    expect(winX64).toContain("node scripts/build-msi.mjs --arch x64 --e2e-webdriver");
+    expect(winArm64RunLines).toContain("node scripts/build-msi.mjs --arch arm64");
+    expect(winArm64RunLines).not.toContain("e2e-webdriver");
   });
 });

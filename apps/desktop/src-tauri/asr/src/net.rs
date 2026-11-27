@@ -12,9 +12,12 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use crate::failure::{Failure, classify};
+use crate::sealed::{IDX_ASR_HOST, ZeroizingSecret, decode_asr_string};
 
-/// 华北 2（北京）公共地址：免费额度只在北京地域
-pub const HOST: &str = "dashscope.aliyuncs.com";
+/// 华北 2（北京）公共地址：免费额度只在北京地域（构建期掩码，运行时还原）
+fn host() -> ZeroizingSecret {
+    decode_asr_string(IDX_ASR_HOST)
+}
 
 pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -41,13 +44,17 @@ pub async fn close(ws: &mut Ws) {
 }
 
 pub struct Net {
-    key: String,
+    key: ZeroizingSecret,
     http: reqwest::Client,
     tls: Arc<rustls::ClientConfig>,
 }
 
 impl Net {
     pub fn new(key: String) -> Result<Self, String> {
+        Self::from_secret(ZeroizingSecret::new(key))
+    }
+
+    pub(crate) fn from_secret(key: ZeroizingSecret) -> Result<Self, String> {
         // 与薄壳其他 rustls 用法一致：没有默认加密实现时装上 ring
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             let _ = rustls::crypto::ring::default_provider().install_default();
@@ -68,8 +75,8 @@ impl Net {
         })
     }
 
-    fn bearer(&self) -> String {
-        format!("Bearer {}", self.key)
+    fn bearer(&self) -> ZeroizingSecret {
+        ZeroizingSecret::new(format!("Bearer {}", self.key.as_str()))
     }
 
     /// POST JSON，返回响应 JSON；非 2xx 按错误码分类
@@ -78,10 +85,12 @@ impl Net {
         path: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, Failure> {
+        let host = host();
+        let auth = self.bearer();
         let res = self
             .http
-            .post(format!("https://{HOST}{path}"))
-            .header("Authorization", self.bearer())
+            .post(format!("https://{}{path}", host.as_str()))
+            .header("Authorization", auth.as_str())
             .header("Content-Type", "application/json")
             .body(serde_json::to_vec(body).unwrap_or_default())
             .send()
@@ -107,11 +116,13 @@ impl Net {
         path: &str,
         extra: &[(&'static str, &'static str)],
     ) -> Result<Ws, Failure> {
-        let mut req = format!("wss://{HOST}{path}")
+        let host = host();
+        let mut req = format!("wss://{}{path}", host.as_str())
             .into_client_request()
             .map_err(|e| Failure::Unusable(e.to_string()))?;
+        let bearer = self.bearer();
         let auth =
-            HeaderValue::from_str(&self.bearer()).map_err(|e| Failure::Unusable(e.to_string()))?;
+            HeaderValue::from_str(bearer.as_str()).map_err(|e| Failure::Unusable(e.to_string()))?;
         req.headers_mut().insert("Authorization", auth);
         for (name, value) in extra {
             req.headers_mut()
@@ -119,7 +130,7 @@ impl Net {
         }
         let connect = async {
             // 直连，不经代理
-            let tcp = TcpStream::connect((HOST, 443))
+            let tcp = TcpStream::connect((host.as_str(), 443))
                 .await
                 .map_err(tokio_tungstenite::tungstenite::Error::Io)?;
             tokio_tungstenite::client_async_tls_with_config(

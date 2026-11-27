@@ -1,4 +1,4 @@
-﻿#requires -Version 7.2
+#requires -Version 7.2
 <#
 .SYNOPSIS
   MSI 静默安装 / 卸载冒烟（技术方案第 3.2、3.3、3.5、23 章）。CI 的 Windows 作业与安装测试虚拟机共用。
@@ -297,39 +297,40 @@ Write-Step "静默安装 $Msi → $InstallDir"
 $installLog = Invoke-Msiexec -Action '/i' -LogName 'install.log' -Properties @("INSTALLFOLDER=`"$InstallDir`"")
 
 # ---- 2. 检查安装布局 ----
-Write-Step '检查安装布局（技术方案第 3.2 节）'
+Write-Step '检查安装布局（技术方案第 3.2 节、ADR 0028 密封分发）'
 $coreDir = Join-Path $InstallDir 'resources\agent-core'
 $nodeExe = Join-Path $InstallDir 'resources\runtime\node.exe'
 $mainExe = Join-Path $InstallDir 'Primus.exe'
+$frontendPak = Join-Path $InstallDir 'resources\frontend.pak'
 foreach ($relative in @(
     'Primus.exe',
     'PrimusUpdate.exe',
+    'resources\frontend.pak',
     'resources\runtime\node.exe',
     'resources\runtime\LICENSE',
     'resources\runtime\python\python.exe',
     'resources\runtime\python\pip.cmd',
     'resources\runtime\python\Lib\site-packages\sitecustomize.py',
-    'resources\agent-core\rpc-entry.js',
-    'resources\agent-core\cli.js',
-    'resources\agent-core\package.json',
-    'resources\agent-core\manifest.json',
-    'resources\agent-core\LICENSE',
-    'resources\agent-core\extensions\primus-bundle.js'
+    'resources\agent-core\core.dat',
+    'resources\agent-core\boot.mjs',
+    'resources\agent-core\LICENSE'
   )) {
   Assert-True (Test-Path -LiteralPath (Join-Path $InstallDir $relative) -PathType Leaf) "存在 $relative"
 }
 
-$manifest = Get-Content -LiteralPath (Join-Path $coreDir 'manifest.json') -Raw | ConvertFrom-Json
-$mismatched = @()
-foreach ($file in $manifest.files) {
-  $path = Join-Path $coreDir ($file.path -replace '/', '\')
-  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $mismatched += "缺少 $($file.path)"; continue }
-  $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
-  if ($hash -ne $file.sha256) { $mismatched += "内容不符 $($file.path)" }
-}
-if ($mismatched.Count -gt 0) { $mismatched | ForEach-Object { Write-Host "  - $_" } }
-Assert-True ($mismatched.Count -eq 0) "resources\agent-core 与 manifest.json 一致（$(@($manifest.files).Count) 个文件）"
-Assert-True (@($manifest.files | Where-Object { $_.path -eq 'LICENSE' }).Count -eq 1) 'manifest.json 收录 Core 的 MIT 许可文件 LICENSE'
+$pakHeader = [IO.File]::ReadAllBytes($frontendPak)[0..3]
+Assert-True ([Text.Encoding]::ASCII.GetString($pakHeader) -eq 'PRFP') 'resources\frontend.pak 为合法 PRFP 密封前端包'
+
+$coreDatPath = Join-Path $coreDir 'core.dat'
+$coreHeader = [IO.File]::ReadAllBytes($coreDatPath)[0..3]
+Assert-True ([Text.Encoding]::ASCII.GetString($coreHeader) -eq 'PRCD') 'resources\agent-core\core.dat 为合法 PRCD 密封内核包'
+
+# 密封分发目录零明文业务 .js、零 manifest.json / package.json
+$leakedPlain = @(Get-ChildItem -LiteralPath $coreDir -Recurse -File | Where-Object {
+    $_.Extension -ieq '.js' -or $_.Name -in @('manifest.json', 'package.json')
+  })
+Assert-True ($leakedPlain.Count -eq 0) "resources\agent-core 不含明文 .js、manifest.json 或 package.json（违规 $($leakedPlain.Count) 个）"
+
 $coreLicense = Get-Content -LiteralPath (Join-Path $coreDir 'LICENSE') -Raw
 Assert-True ($coreLicense -match '^\s*MIT License') 'resources\agent-core\LICENSE 为 Core 上游 MIT 许可'
 
@@ -448,14 +449,23 @@ if ($webView2Before) {
   Assert-True ($null -ne $after) "引导后 WebView2 运行时已安装（$after）"
 }
 
-# ---- 5. 用安装目录中的运行时跑 Core RPC 冒烟 ----
-# 驱动冒烟脚本的 Node.js：显式传入 -Node 时用它，否则直接用安装目录中的 node.exe（不依赖 PATH）
-$smokeNode = if ($Node) { $Node } else { $nodeExe }
-$smokeScript = Join-Path $RepoRoot 'scripts\smoke-core-rpc.mjs'
-if (-not (Test-Path -LiteralPath $smokeScript)) { throw "✗ 未找到 $smokeScript，无法执行 Core RPC 冒烟" }
-Write-Step "Core RPC 冒烟（安装目录中的 node.exe + agent-core；驱动：$smokeNode）"
-& $smokeNode $smokeScript --entry (Join-Path $coreDir 'rpc-entry.js') --node $nodeExe
-Assert-True ($LASTEXITCODE -eq 0) '安装后的 Core 响应 get_state'
+# ---- 5. 密封 Core 安全验收：脱离 Primus.exe 无密钥管道时独立启动必须失败 ----
+Write-Step '密封 Core 独立解包拦截验收（无 Primus.exe 密钥管道必须失败）'
+$bootUrl = ([Uri](Join-Path $coreDir 'boot.mjs')).AbsoluteUri
+$virtualEntry = Join-Path $coreDir 'rpc-entry.js'
+$savedPipe = $env:PRIMUS_CORE_PIPE
+$env:PRIMUS_CORE_PIPE = ''
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+  & $nodeExe --import $bootUrl $virtualEntry 2>&1 | Out-Null
+  $standaloneExit = $LASTEXITCODE
+} finally {
+  $ErrorActionPreference = $prevEap
+  $global:LASTEXITCODE = 0
+  if ($null -eq $savedPipe) { Remove-Item Env:PRIMUS_CORE_PIPE -ErrorAction SilentlyContinue } else { $env:PRIMUS_CORE_PIPE = $savedPipe }
+}
+Assert-True ($standaloneExit -ne 0) "脱离 Primus.exe 无密钥管道时独立启动密封 Core 被拒（退出码 $standaloneExit）"
 
 if ($ExtraChecks) {
   Write-Step "附加检查：$ExtraChecks"
@@ -482,6 +492,7 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $marker) | Out-Nul
 Set-Content -LiteralPath $marker -Value 'keep'
 Invoke-Msiexec -Action '/x' -LogName 'uninstall.log' | Out-Null
 Assert-True (-not (Test-Path -LiteralPath $mainExe)) '已移除 Primus.exe'
+Assert-True (-not (Test-Path -LiteralPath $frontendPak)) '已移除 resources\frontend.pak'
 Assert-True (-not (Test-Path -LiteralPath (Join-Path $InstallDir 'resources\runtime'))) '已移除 resources\runtime'
 Assert-True (-not (Test-Path -LiteralPath $coreDir)) '已移除 resources\agent-core'
 Assert-True (-not (Test-Path -LiteralPath $ShortcutPath)) '已移除开始菜单快捷方式'

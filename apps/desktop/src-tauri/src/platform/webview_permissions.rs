@@ -65,7 +65,7 @@ pub(crate) fn is_app_origin(uri: &str, dev: bool) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) use windows_impl::grant_microphone;
+pub(crate) use windows_impl::{grant_microphone, harden_webview};
 
 #[cfg(windows)]
 mod windows_impl {
@@ -125,6 +125,52 @@ mod windows_impl {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// 生产构建加固 WebView2（ADR 0028）：
+    /// - 非 `e2e-webdriver` 发布构建锁死 DevTools、状态栏、内置错误页与浏览器快捷键（不禁用默认右键菜单，保留文本复制/粘贴）；
+    /// - 所有发布构建启动时异步清理磁盘 HTTP 缓存与 CacheStorage，不影响 LocalStorage / IndexedDB。
+    pub(crate) fn harden_webview(
+        controller: &ICoreWebView2Controller,
+    ) -> windows::core::Result<()> {
+        #[cfg(not(debug_assertions))]
+        unsafe {
+            use webview2_com::ClearBrowsingDataCompletedHandler;
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE,
+                COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE, ICoreWebView2Profile2,
+            };
+
+            let webview = controller.CoreWebView2()?;
+
+            #[cfg(not(feature = "e2e-webdriver"))]
+            {
+                use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+                let settings = webview.Settings()?;
+                let _ = settings.SetAreDevToolsEnabled(false);
+                let _ = settings.SetIsStatusBarEnabled(false);
+                let _ = settings.SetIsBuiltInErrorPageEnabled(false);
+                if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+                    let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
+                }
+            }
+
+            if let Ok(profile2) = webview
+                .cast::<ICoreWebView2_13>()
+                .and_then(|w| w.Profile())
+                .and_then(|p| p.cast::<ICoreWebView2Profile2>())
+            {
+                let handler = ClearBrowsingDataCompletedHandler::create(Box::new(|_| Ok(())));
+                let _ = profile2.ClearBrowsingData(
+                    COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE
+                        | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE,
+                    &handler,
+                );
+            }
+        }
+        #[cfg(debug_assertions)]
+        let _ = controller;
         Ok(())
     }
 }

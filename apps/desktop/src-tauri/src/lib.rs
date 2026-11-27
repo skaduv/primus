@@ -15,6 +15,7 @@ mod fs_watch;
 mod git;
 mod images;
 mod job;
+mod local_proxy;
 mod market;
 mod mcp_config;
 mod model_catalog;
@@ -26,6 +27,8 @@ mod preview;
 mod preview_protocol;
 mod providers;
 mod rpc_bridge;
+mod sealed_assets;
+mod sealed_pipe;
 mod session_index;
 mod sessions;
 mod shell_detect;
@@ -76,15 +79,26 @@ pub fn run() {
     // 系统通知与任务栏归属本应用（ADR 0023）：不是从开始菜单快捷方式启动时也一样
     platform::toast::set_app_user_model_id();
 
+    // 本地回环代理（ADR 0028）：隔离三组内置服务密钥，真实密钥永远不离开 Primus.exe
+    let local_proxy = match local_proxy::LocalProxy::start() {
+        Ok(proxy) => Some(Arc::new(proxy)),
+        Err(e) => {
+            eprintln!("[local_proxy] 启动内置服务本地代理失败：{e}");
+            None
+        }
+    };
+    let proxy_endpoint = local_proxy.as_ref().map(|p| p.endpoint());
+
     // 模型配置状态；写入（refresh）放到 setup 中，等单实例插件放行本进程之后再做，
     // 避免被转发后退出的第二个实例改写主实例正在使用的保险库与 models.json
     let model_config = core_config::ModelConfigState::new(
         data_paths.core_dir(),
         data_paths.vault_dir(),
         &data_paths.app_dir(),
-    );
+    )
+    .with_proxy(proxy_endpoint.clone());
 
-    // Core 进程监管：所有 Core 进程放进同一个 Job Object，主进程被强杀时由系统统一回收（第 2.2 节）
+    // Core 进程监管：生产模式只用内置官方签名 node.exe（ADR 0028），所有 Core 放进独立作业对象（第 2.2 节）
     let supervisor = paths::exe_dir()
         .map_err(|e| e.to_string())
         .and_then(|exe_dir| {
@@ -92,9 +106,9 @@ pub fn run() {
                 cfg!(debug_assertions),
                 &exe_dir,
                 &paths::repo_root(),
-            )
-            .prefer_system_node();
+            );
             supervisor::Supervisor::new(layout, data_paths.clone())
+                .map(|s| s.with_proxy(proxy_endpoint))
                 .map_err(|e| format!("无法创建内核进程作业对象：{e}"))
         });
     let supervisor = match supervisor {
@@ -129,6 +143,42 @@ pub fn run() {
                 .then(|| data_paths.root().to_path_buf()),
         ),
     );
+
+    #[cfg_attr(not(primus_sealed_frontend), allow(unused_mut))]
+    let mut context = tauri::generate_context!();
+    #[cfg(primus_sealed_frontend)]
+    let sealed_assets_handle: Option<sealed_assets::SealedAssetsHandle> = {
+        let exe_dir = match paths::exe_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                platform::show_error(&format!("无法确定程序目录：{e}"));
+                std::process::exit(1);
+            }
+        };
+        let pak_path = exe_dir.join("resources").join("frontend.pak");
+        let key_bytes = builtin::sealed_frontend_key();
+        let sha_bytes = builtin::sealed_frontend_sha256();
+        let key: [u8; 32] = key_bytes
+            .as_slice()
+            .try_into()
+            .expect("sealed frontend key 32 bytes");
+        let sha: [u8; 32] = sha_bytes
+            .as_slice()
+            .try_into()
+            .expect("sealed frontend sha256 32 bytes");
+        match sealed_assets::SealedAssets::open(&pak_path, &key, &sha) {
+            Ok((assets, handle)) => {
+                context.set_assets(Box::new(assets));
+                Some(handle)
+            }
+            Err(message) => {
+                platform::show_error(&message);
+                std::process::exit(1);
+            }
+        }
+    };
+    #[cfg(not(primus_sealed_frontend))]
+    let sealed_assets_handle: Option<sealed_assets::SealedAssetsHandle> = None;
 
     tauri::Builder::default()
         // 单实例必须最先注册：第二个实例启动时把已有主窗口带到前台（第 2.2 节）
@@ -165,6 +215,13 @@ pub fn run() {
                 // 与拉起 Core 之前处理。版本更高时校验后经 UAC 拉起安装器并立即退出（安装器结束后以普通权限重新打开）；
                 // 已装过或无效的待装包清理掉；用户取消 UAC 时照常启动，前端再次提示
                 let updater = app.state::<Arc<updater::Updater>>().inner().clone();
+                if let Some(h) = app
+                    .try_state::<Option<sealed_assets::SealedAssetsHandle>>()
+                    .and_then(|s| s.inner().as_ref().cloned())
+                {
+                    h.release_lock();
+                }
+                app.state::<supervisor::Supervisor>().release_resource_locks();
                 if updater::install_on_startup(&updater) {
                     std::process::exit(0);
                 }
@@ -231,9 +288,30 @@ pub fn run() {
                 let visible = config.visible;
                 config.center = false;
                 config.visible = false;
-                let window = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
-                    .data_directory(webview_dir)
-                    .build()?;
+                // 开发构建保持 DevTools 可用；正式构建由 tauri.conf.json 与 COM 设置共同锁死
+                #[cfg(debug_assertions)]
+                {
+                    config.devtools = Some(true);
+                }
+                #[cfg(all(not(debug_assertions), not(feature = "e2e-webdriver")))]
+                {
+                    config.devtools = Some(false);
+                }
+                let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
+                    .data_directory(webview_dir);
+                // 发布构建禁止 WebView2 把静态前端资产落入磁盘 HTTP 缓存（ADR 0028）
+                #[cfg(not(debug_assertions))]
+                let builder = builder.on_web_resource_request(|_req, resp| {
+                    resp.headers_mut().insert(
+                        http::header::CACHE_CONTROL,
+                        http::HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+                    );
+                    resp.headers_mut().insert(
+                        http::header::PRAGMA,
+                        http::HeaderValue::from_static("no-cache"),
+                    );
+                });
+                let window = builder.build()?;
                 let state_file = window_state_file;
                 let saved = window_placement::load(&state_file);
                 let restored = saved.filter(|s| restore_main_window(app.handle(), &window, s, min));
@@ -279,6 +357,8 @@ pub fn run() {
                 });
                 // App 自己的页面直接授予麦克风权限（语音输入的波形），不弹 WebView2 权限框
                 platform::auto_grant_microphone(&window);
+                // 发布构建加固 WebView2 COM 设置并清理磁盘缓存（ADR 0028）
+                platform::harden_webview(&window);
                 if visible {
                     window.show()?;
                 }
@@ -293,6 +373,8 @@ pub fn run() {
             }
         })
         .manage(data_paths)
+        .manage(local_proxy)
+        .manage(sealed_assets_handle)
         .manage(supervisor)
         .manage(sessions::AppSessions::default())
         .manage(preview_protocol::PreviewRoots::default())
@@ -390,7 +472,7 @@ pub fn run() {
             commands::speech_audio,
             commands::speech_stop,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to build Primus")
         .run(|app, event| {
             // 正常退出时主动结束 Core；异常退出由 Job Object 兜底
@@ -408,6 +490,18 @@ pub fn run() {
                     None
                 };
                 app.state::<supervisor::Supervisor>().shutdown();
+                if let Some(h) = app
+                    .try_state::<Option<sealed_assets::SealedAssetsHandle>>()
+                    .and_then(|s| s.inner().as_ref().cloned())
+                {
+                    h.release_lock();
+                }
+                if let Some(proxy) = app
+                    .try_state::<Option<Arc<local_proxy::LocalProxy>>>()
+                    .and_then(|s| s.inner().as_ref().cloned())
+                {
+                    proxy.shutdown();
+                }
                 if let Some(hold) = hold {
                     updater::install_on_exit(&updater);
                     // 进程随即退出：不放开“安装中”标记，不再接受新的 prompt
