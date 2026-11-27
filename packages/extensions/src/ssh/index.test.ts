@@ -731,21 +731,31 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
       ["/one-crlf.txt", Buffer.from("\r\n")],
     ]);
     let sftpOpens = 0;
-    let lastSftpSession: { end: () => void } | undefined;
+    let lastSftpEnd: (() => Promise<void>) | undefined;
     let closedDirHandles = 0;
-    let stallExecAccept = false;
-    let delayedAccept:
-      | (() => { close: () => void; on: (e: string, cb: () => void) => void })
-      | undefined;
-    let delayedStreamClosed = false;
+    let onExecStalled: ((acceptAndWaitClose: () => Promise<void>) => void) | undefined;
     let holdExecMs = 0;
-    let delayAuthMs = 0;
+    let onAuthPaused: ((release: () => void) => void) | undefined;
+    let onClientReady: (() => void) | undefined;
+    let onZeroConnections: (() => void) | undefined;
     let openConnections = 0;
+
+    const waitZeroConnections = () =>
+      openConnections === 0
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            onZeroConnections = resolve;
+          });
 
     const server = new SshServer({ hostKeys: [hostKey] }, (client) => {
       openConnections += 1;
       client.on("close", () => {
         openConnections = Math.max(0, openConnections - 1);
+        if (openConnections === 0) {
+          const cb = onZeroConnections;
+          onZeroConnections = undefined;
+          cb?.();
+        }
       });
       client.on("error", () => {});
       client.on("authentication", (ctx) => {
@@ -756,25 +766,32 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
             ctx.reject(["publickey", "password"]);
           }
         };
-        if (delayAuthMs > 0) setTimeout(respond, delayAuthMs);
-        else respond();
+        if (onAuthPaused && ctx.method === "password") {
+          const notify = onAuthPaused;
+          onAuthPaused = undefined;
+          notify(respond);
+        } else {
+          respond();
+        }
       });
       client.on("ready", () => {
+        const readyCb = onClientReady;
+        onClientReady = undefined;
+        readyCb?.();
         client.on("session", (accept) => {
           const session = accept();
           session.on("exec", (acceptExec, _reject, info) => {
-            if (stallExecAccept) {
-              delayedAccept = () => {
-                const stream = acceptExec();
-                stream.resume();
-                session.once("close", () => {
-                  delayedStreamClosed = true;
+            if (onExecStalled) {
+              const notify = onExecStalled;
+              onExecStalled = undefined;
+              notify(() => {
+                return new Promise<void>((resolve) => {
+                  const stream = acceptExec();
+                  stream.resume();
+                  session.once("close", resolve);
+                  stream.once("close", resolve);
                 });
-                stream.once("close", () => {
-                  delayedStreamClosed = true;
-                });
-                return stream;
-              };
+              });
               return;
             }
             const stream = acceptExec();
@@ -789,7 +806,12 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
           session.on("sftp", (acceptSftp) => {
             sftpOpens += 1;
             const sftp = acceptSftp();
-            lastSftpSession = sftp;
+            lastSftpEnd = () =>
+              new Promise<void>((resolve) => {
+                session.once("close", resolve);
+                sftp.once("close", resolve);
+                sftp.end();
+              });
             let nextHandle = 1;
             const handles = new Map<
               number,
@@ -941,8 +963,9 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
 
         // 远端关闭 SFTP 通道后，下一次读取应自动重开通道而非卡死
         const opensBefore = sftpOpens;
-        lastSftpSession?.end();
-        await new Promise((r) => setTimeout(r, 30));
+        await lastSftpEnd?.();
+        // 等待客户端事件循环处理完对端关闭帧
+        await new Promise((r) => setTimeout(r, 20));
         expect((await pool.readFile(target, "/one-lf.txt")).totalLines).toBe(1);
         expect(sftpOpens).toBeGreaterThan(opensBefore);
 
@@ -951,51 +974,66 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
         const longRes = await pool.exec(target, "long-op");
         holdExecMs = 0;
         expect(longRes.output).toBe("ok:long-op");
-
-        // 4. 远端迟迟不确认 exec 时，取消监听器与超时计时器已提前生效，迟到交付的通道会被立即关闭
-        stallExecAccept = true;
-        delayedAccept = undefined;
-        delayedStreamClosed = false;
-        const cancelAc = new AbortController();
-        const cancelledExec = pool.exec(target, "stall-cancel", {
-          timeoutSec: 5,
-          signal: cancelAc.signal,
-        });
-        await new Promise((r) => setTimeout(r, 40));
-        cancelAc.abort();
-        await expect(cancelledExec).rejects.toThrow("取消");
-        delayedAccept?.();
-        await new Promise((r) => setTimeout(r, 30));
-        expect(delayedStreamClosed).toBe(true);
-
-        delayedAccept = undefined;
-        delayedStreamClosed = false;
-        await expect(pool.exec(target, "stall-timeout", { timeoutSec: 1 })).rejects.toThrow("超时");
-        delayedAccept?.();
-        await new Promise((r) => setTimeout(r, 30));
-        expect(delayedStreamClosed).toBe(true);
-        stallExecAccept = false;
       } finally {
         pool.closeAll();
       }
 
+      // 4. 远端迟迟不确认 exec 时，取消监听器与超时计时器已提前生效，迟到交付的通道会被立即关闭
+      const execPool = new SshPool({
+        getPassword: () => "pw",
+        getKnownHostsFile: () => knownHostsFile,
+      });
+      try {
+        const cancelArrived = new Promise<() => Promise<void>>((resolve) => {
+          onExecStalled = resolve;
+        });
+        const cancelAc = new AbortController();
+        const cancelledExec = execPool.exec(target, "stall-cancel", {
+          timeoutSec: 5,
+          signal: cancelAc.signal,
+        });
+        const acceptCancelled = await cancelArrived;
+        cancelAc.abort();
+        await expect(cancelledExec).rejects.toThrow("取消");
+        await acceptCancelled();
+
+        const timeoutArrived = new Promise<() => Promise<void>>((resolve) => {
+          onExecStalled = resolve;
+        });
+        const timedOutExec = execPool.exec(target, "stall-timeout", { timeoutSec: 1 });
+        const acceptTimedOut = await timeoutArrived;
+        await expect(timedOutExec).rejects.toThrow("超时");
+        await acceptTimedOut();
+      } finally {
+        execPool.closeAll();
+      }
+
       // 5. writeFile 在连接建立期间取消：握手完成后绝不写入远程文件
-      delayAuthMs = 120;
       const writePool = new SshPool({
         getPassword: () => "pw",
         getKnownHostsFile: () => knownHostsFile,
       });
       try {
+        const writeAuthReached = new Promise<() => void>((resolve) => {
+          onAuthPaused = resolve;
+        });
+        const writeReady = new Promise<void>((resolve) => {
+          onClientReady = resolve;
+        });
         const writeAc = new AbortController();
         const pendingWrite = writePool.writeFile(target, "/never-written.txt", "secret", {
           signal: writeAc.signal,
         });
-        setTimeout(() => writeAc.abort(), 30);
+        const releaseWriteAuth = await writeAuthReached;
+        writeAc.abort();
         await expect(pendingWrite).rejects.toThrow("取消");
-        await new Promise((r) => setTimeout(r, 180));
+        releaseWriteAuth();
+        await writeReady;
+        await new Promise((r) => setTimeout(r, 30));
         expect(virtualFiles.has("/never-written.txt")).toBe(false);
       } finally {
         writePool.closeAll();
+        await waitZeroConnections();
       }
 
       // 6. closeAll() 在握手进行中调用：握手完成后新连接立即关闭，不进入池中
@@ -1003,12 +1041,17 @@ describe("primus-ssh 本地回环 ssh2.Server 真实握手与执行", () => {
         getPassword: () => "pw",
         getKnownHostsFile: () => knownHostsFile,
       });
+      const closeAuthReached = new Promise<() => void>((resolve) => {
+        onAuthPaused = resolve;
+      });
       const pendingExec = closePool.exec(target, "after-close");
-      setTimeout(() => closePool.closeAll(), 30);
+      const releaseCloseAuth = await closeAuthReached;
+      const zeroAfterClose = waitZeroConnections();
+      closePool.closeAll();
+      releaseCloseAuth();
       await expect(pendingExec).rejects.toThrow("关闭");
-      await new Promise((r) => setTimeout(r, 180));
+      await zeroAfterClose;
       expect(openConnections).toBe(0);
-      delayAuthMs = 0;
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
