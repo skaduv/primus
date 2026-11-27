@@ -29,7 +29,7 @@ const BROWSER_OBFUSCATE_OPTIONS = {
   stringArrayIndexShift: true,
   stringArrayRotate: true,
   stringArrayShuffle: true,
-  stringArrayThreshold: 0.75,
+  stringArrayThreshold: 1,
   stringArrayWrappersCount: 1,
   stringArrayWrappersType: "variable",
   target: "browser",
