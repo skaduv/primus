@@ -60,6 +60,13 @@ pub(crate) fn spawn_builtin_models_fetch(handle: tauri::AppHandle) {
     });
 }
 
+/// 安装冒烟正向验收标志：不收任何外部输入，仅通过薄壳正常密钥管道对安装后的 Core 执行一次只读 `get_state` 握手即退出。
+const VERIFY_CORE_ARG: &str = "--verify-installed-core";
+
+fn has_verify_core_arg(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    args.into_iter().any(|a| a == VERIFY_CORE_ARG)
+}
+
 pub fn run() {
     // Core 经 models.json 的取令牌命令拉起的子进程：不初始化 Tauri、不触发单实例转发，输出令牌后立即退出（第 9.4 节）
     if let Some(id) = vault::parse_secret_arg(std::env::args_os().skip(1)) {
@@ -71,6 +78,8 @@ pub fn run() {
         std::process::exit(paths::run_repair_mode());
     }
 
+    let verify_core_only = has_verify_core_arg(std::env::args_os().skip(1));
+
     // 数据目录必须在任何其他模块之前就绪；不可写时只引导修复，绝不回退到 AppData（约束 C2）
     let Some(data_paths) = paths::prepare_or_guide() else {
         std::process::exit(1);
@@ -79,8 +88,30 @@ pub fn run() {
     // 系统通知与任务栏归属本应用（ADR 0023）：不是从开始菜单快捷方式启动时也一样
     platform::toast::set_app_user_model_id();
 
+    let resolved_layout = paths::exe_dir().map_err(|e| e.to_string()).map(|exe_dir| {
+        supervisor::CoreLayout::resolve(cfg!(debug_assertions), &exe_dir, &paths::repo_root())
+    });
+
+    #[cfg(primus_sealed_core)]
+    let sealed_ipc_cfg = resolved_layout.as_ref().ok().and_then(|layout| {
+        let key_bytes = builtin::sealed_core_key();
+        let key: [u8; 32] = key_bytes.as_slice().try_into().ok()?;
+        let expected_node_exe = layout
+            .node
+            .parent()
+            .is_some_and(|p| !p.as_os_str().is_empty())
+            .then(|| layout.node.clone());
+        Some(local_proxy::SealedPipeIpcConfig {
+            core_key: sealed_pipe::ZeroizingKey::new(key),
+            tmp_dir: data_paths.tmp_dir(),
+            expected_node_exe,
+        })
+    });
+    #[cfg(not(primus_sealed_core))]
+    let sealed_ipc_cfg: Option<local_proxy::SealedPipeIpcConfig> = None;
+
     // 本地回环代理（ADR 0028）：隔离三组内置服务密钥，真实密钥永远不离开 Primus.exe
-    let local_proxy = match local_proxy::LocalProxy::start() {
+    let local_proxy = match local_proxy::LocalProxy::start(sealed_ipc_cfg) {
         Ok(proxy) => Some(Arc::new(proxy)),
         Err(e) => {
             eprintln!("[local_proxy] 启动内置服务本地代理失败：{e}");
@@ -99,22 +130,19 @@ pub fn run() {
     .with_proxy(proxy_endpoint.clone());
 
     // Core 进程监管：生产模式只用内置官方签名 node.exe（ADR 0028），所有 Core 放进独立作业对象（第 2.2 节）
-    let supervisor = paths::exe_dir()
-        .map_err(|e| e.to_string())
-        .and_then(|exe_dir| {
-            let layout = supervisor::CoreLayout::resolve(
-                cfg!(debug_assertions),
-                &exe_dir,
-                &paths::repo_root(),
-            );
-            supervisor::Supervisor::new(layout, data_paths.clone())
-                .map(|s| s.with_proxy(proxy_endpoint))
-                .map_err(|e| format!("无法创建内核进程作业对象：{e}"))
-        });
+    let supervisor = resolved_layout.and_then(|layout| {
+        supervisor::Supervisor::new(layout, data_paths.clone())
+            .map(|s| s.with_proxy(proxy_endpoint))
+            .map_err(|e| format!("无法创建内核进程作业对象：{e}"))
+    });
     let supervisor = match supervisor {
         Ok(supervisor) => supervisor,
         Err(message) => {
-            platform::show_error(&message);
+            if verify_core_only {
+                eprintln!("[verify-core] {message}");
+            } else {
+                platform::show_error(&message);
+            }
             std::process::exit(1);
         }
     };
@@ -147,38 +175,66 @@ pub fn run() {
     #[cfg_attr(not(primus_sealed_frontend), allow(unused_mut))]
     let mut context = tauri::generate_context!();
     #[cfg(primus_sealed_frontend)]
-    let sealed_assets_handle: Option<sealed_assets::SealedAssetsHandle> = {
-        let exe_dir = match paths::exe_dir() {
-            Ok(dir) => dir,
-            Err(e) => {
-                platform::show_error(&format!("无法确定程序目录：{e}"));
-                std::process::exit(1);
+    let (sealed_assets_handle, sealed_assets_error): (
+        Option<sealed_assets::SealedAssetsHandle>,
+        Option<String>,
+    ) = match paths::exe_dir() {
+        Ok(exe_dir) => {
+            let pak_path = exe_dir.join("resources").join("frontend.pak");
+            let key_bytes = builtin::sealed_frontend_key();
+            let sha_bytes = builtin::sealed_frontend_sha256();
+            let key: [u8; 32] = key_bytes
+                .as_slice()
+                .try_into()
+                .expect("sealed frontend key 32 bytes");
+            let sha: [u8; 32] = sha_bytes
+                .as_slice()
+                .try_into()
+                .expect("sealed frontend sha256 32 bytes");
+            match sealed_assets::SealedAssets::open(&pak_path, &key, &sha) {
+                Ok((assets, handle)) => {
+                    context.set_assets(Box::new(assets));
+                    (Some(handle), None)
+                }
+                Err(message) => {
+                    // 挂载空资产阻断任何明文前端回退；延迟到 setup 执行完待装更新检查后再报错退出，
+                    // 确保已下载的有效更新包不会因当前 frontend.pak 损坏而无法安装。
+                    context.set_assets(Box::new(sealed_assets::EmptyBlockedAssets));
+                    (None, Some(message))
+                }
             }
-        };
-        let pak_path = exe_dir.join("resources").join("frontend.pak");
-        let key_bytes = builtin::sealed_frontend_key();
-        let sha_bytes = builtin::sealed_frontend_sha256();
-        let key: [u8; 32] = key_bytes
-            .as_slice()
-            .try_into()
-            .expect("sealed frontend key 32 bytes");
-        let sha: [u8; 32] = sha_bytes
-            .as_slice()
-            .try_into()
-            .expect("sealed frontend sha256 32 bytes");
-        match sealed_assets::SealedAssets::open(&pak_path, &key, &sha) {
-            Ok((assets, handle)) => {
-                context.set_assets(Box::new(assets));
-                Some(handle)
-            }
-            Err(message) => {
-                platform::show_error(&message);
-                std::process::exit(1);
-            }
+        }
+        Err(e) => {
+            context.set_assets(Box::new(sealed_assets::EmptyBlockedAssets));
+            (None, Some(format!("无法确定程序目录：{e}")))
         }
     };
     #[cfg(not(primus_sealed_frontend))]
-    let sealed_assets_handle: Option<sealed_assets::SealedAssetsHandle> = None;
+    let (sealed_assets_handle, sealed_assets_error): (
+        Option<sealed_assets::SealedAssetsHandle>,
+        Option<String>,
+    ) = (None, None);
+
+    if verify_core_only {
+        if let Some(err) = sealed_assets_error {
+            eprintln!("[verify-core] {err}");
+            std::process::exit(1);
+        }
+        let code = match supervisor.verify_installed_core_rpc(std::time::Duration::from_secs(25)) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("[verify-core] {err}");
+                1
+            }
+        };
+        if let Some(h) = sealed_assets_handle {
+            h.release_lock();
+        }
+        if let Some(p) = local_proxy {
+            p.shutdown();
+        }
+        std::process::exit(code);
+    }
 
     tauri::Builder::default()
         // 单实例必须最先注册：第二个实例启动时把已有主窗口带到前台（第 2.2 节）
@@ -224,6 +280,10 @@ pub fn run() {
                 app.state::<supervisor::Supervisor>().release_resource_locks();
                 if updater::install_on_startup(&updater) {
                     std::process::exit(0);
+                }
+                if let Some(ref message) = sealed_assets_error {
+                    platform::show_error(message);
+                    std::process::exit(1);
                 }
                 // 模型配置：确保内置渠道与密钥就绪，删除旧版内置令牌，再按 providers.json 生成
                 // Core 的 models.json 与默认模型。

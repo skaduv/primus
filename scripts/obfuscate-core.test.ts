@@ -27,14 +27,32 @@ describe("obfuscate-core", () => {
     expect(CORE_CHUNK_OBFUSCATE_OPTIONS.disableConsoleOutput).toBe(false);
   });
 
-  it("verifyCodemodeWorker 拦截 import.meta 与非内置导入", () => {
+  it("verifyCodemodeWorker 拦截 import.meta 与非内置导入（含紧凑无空格语法与再导出）", () => {
     expect(() =>
       verifyCodemodeWorker(
-        'import fs from "node:fs"; import path from "path"; export const ok = 1;',
+        'import fs from "node:fs";import{join}from"path";import*as url from"node:url";export{sep}from"node:path";export const ok = 1;',
       ),
     ).not.toThrow();
     expect(() => verifyCodemodeWorker("const u = import.meta.url;")).toThrow(/import\.meta/);
     expect(() => verifyCodemodeWorker('import x from "lodash";')).toThrow(/lodash/);
+    expect(() => verifyCodemodeWorker('import{a}from"./local.js";')).toThrow(/\.\/local\.js/);
+    expect(() => verifyCodemodeWorker('import*as ns from"pkg-a";')).toThrow(/pkg-a/);
+    expect(() => verifyCodemodeWorker('import"side-effect-pkg";')).toThrow(/side-effect-pkg/);
+    expect(() => verifyCodemodeWorker('export{x}from"./reexport.js";')).toThrow(/\.\/reexport\.js/);
+    expect(() => verifyCodemodeWorker('export*from"ext-pkg";')).toThrow(/ext-pkg/);
+  });
+
+  it("拒绝相同或互为祖先/后代的 inDir 与 outDir，防止误删明文输入目录", () => {
+    const work = mkdtempSync(join(tmpdir(), "primus-obf-overlap-"));
+    tempDirs.push(work);
+    const inDir = join(work, "plain");
+    mkdirSync(inDir, { recursive: true });
+    writeFileSync(join(inDir, "rpc-entry.js"), "export const keep = 1;\n");
+
+    expect(() => obfuscateCore({ inDir, outDir: inDir })).toThrow(/祖先\/后代/);
+    expect(() => obfuscateCore({ inDir, outDir: join(inDir, "sub") })).toThrow(/祖先\/后代/);
+    expect(() => obfuscateCore({ inDir, outDir: work })).toThrow(/祖先\/后代/);
+    expect(readFileSync(join(inDir, "rpc-entry.js"), "utf8")).toBe("export const keep = 1;\n");
   });
 
   it("混淆第一方扩展与自研提示词分片后 ESM 可正常加载，且 manifest 与原目录均一致", async () => {

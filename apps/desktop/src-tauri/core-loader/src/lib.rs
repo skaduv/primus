@@ -3,7 +3,8 @@
 //! - 导出 `napi_register_module_v1`（Context-Aware，不在全局保存 `napi_env` / `napi_value`）；
 //! - 进程级全局 `OnceLock<Arc<SealedCoreVfs>>`：主线程通过一次性 PID 校验命名管道接收 32 字节密钥并初始化
 //!   `core.dat` 索引，后续所有 `worker_threads` 直接复用，既不重复访问管道，也不将主密钥暴露给 JS 堆；
-//! - 子 Agent 派发也通过本加载器的 `createChildPipe` / `armChildPipe` / `cancelChildPipe` 在原生层完成。
+//! - 子 Agent 管道能力（`pipeCtl`）**不挂在模块 `exports`**，仅在主进程首次 `init()`（`reused == false`）时
+//!   一次性返回给 `boot.mjs` 闭包内的受信任启动器，且原生层通过内核进程句柄校验父子关系与映像路径。
 
 mod archive;
 mod napi;
@@ -59,8 +60,7 @@ unsafe extern "C" fn js_init(env: napi_env, info: napi_callback_info) -> napi_va
                 Ok(v) => Arc::new(v),
                 Err(e) => return napi::throw(env, &e),
             };
-            let _ = VFS.set(vfs);
-            false
+            VFS.set(vfs).is_err()
         };
 
         let vfs = match get_vfs() {
@@ -76,6 +76,16 @@ unsafe extern "C" fn js_init(env: napi_env, info: napi_callback_info) -> napi_va
         let obj = napi::make_object(env);
         napi::set_prop(env, obj, c"reused", napi::make_bool(env, reused));
         napi::set_prop(env, obj, c"vfsCode", napi::make_buffer(env, &runtime_bytes));
+        if !reused {
+            let pipe_ctl = napi::make_object(env);
+            let ctl_props = [
+                prop(c"createChildPipe", js_create_child_pipe),
+                prop(c"bindVerifiedChild", js_bind_verified_child),
+                prop(c"cancelChildPipe", js_cancel_child_pipe),
+            ];
+            (napi::fns().define_properties)(env, pipe_ctl, ctl_props.len(), ctl_props.as_ptr());
+            napi::set_prop(env, obj, c"pipeCtl", pipe_ctl);
+        }
         obj
     }
 }
@@ -179,7 +189,7 @@ unsafe extern "C" fn js_read(env: napi_env, info: napi_callback_info) -> napi_va
         };
         if argc < 1 {
             return napi::throw(env, "read 需要相对路径参数");
-        }
+        };
         let rel = match napi::read_string(env, argv[0]) {
             Ok(s) => s,
             Err(e) => return napi::throw(env, &e),
@@ -196,13 +206,22 @@ unsafe extern "C" fn js_read(env: napi_env, info: napi_callback_info) -> napi_va
     }
 }
 
-unsafe extern "C" fn js_create_child_pipe(env: napi_env, _info: napi_callback_info) -> napi_value {
+unsafe extern "C" fn js_create_child_pipe(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         let vfs = match get_vfs() {
             Ok(v) => v,
             Err(e) => return napi::throw(env, &e),
         };
-        match pipe::create_child_pipe(vfs.key_copy()) {
+        let tmp_dir = if let Ok((argv, argc)) = napi::get_args::<1>(env, info)
+            && argc >= 1
+        {
+            napi::read_string(env, argv[0])
+                .ok()
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        match pipe::create_child_pipe(vfs.key_copy(), tmp_dir.as_deref().map(Path::new)) {
             Ok((id, pipe_name)) => {
                 let obj = napi::make_object(env);
                 napi::set_prop(env, obj, c"id", napi::make_f64(env, id as f64));
@@ -214,7 +233,7 @@ unsafe extern "C" fn js_create_child_pipe(env: napi_env, _info: napi_callback_in
     }
 }
 
-unsafe extern "C" fn js_arm_child_pipe(env: napi_env, info: napi_callback_info) -> napi_value {
+unsafe extern "C" fn js_bind_verified_child(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         let Ok((argv, argc)) = napi::get_args::<2>(env, info) else {
             return napi::make_bool(env, false);
@@ -225,7 +244,7 @@ unsafe extern "C" fn js_arm_child_pipe(env: napi_env, info: napi_callback_info) 
         let (Ok(id), Ok(pid)) = (napi::read_u64(env, argv[0]), napi::read_u32(env, argv[1])) else {
             return napi::make_bool(env, false);
         };
-        napi::make_bool(env, pipe::arm_child_pipe(id, pid))
+        napi::make_bool(env, pipe::bind_verified_child_pipe(id, pid))
     }
 }
 
@@ -267,9 +286,6 @@ pub unsafe extern "C" fn napi_register_module_v1(env: napi_env, exports: napi_va
         prop(c"stat", js_stat),
         prop(c"readdir", js_readdir),
         prop(c"read", js_read),
-        prop(c"createChildPipe", js_create_child_pipe),
-        prop(c"armChildPipe", js_arm_child_pipe),
-        prop(c"cancelChildPipe", js_cancel_child_pipe),
     ];
     unsafe {
         (napi::fns().define_properties)(env, exports, props.len(), props.as_ptr());

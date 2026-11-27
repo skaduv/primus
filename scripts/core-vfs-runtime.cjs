@@ -2,23 +2,34 @@
 // 本文件由 scripts/seal-core.mjs 密封进 core.dat（路径为 __primus_vfs__.cjs），
 // 不以明文形式出现在安装目录，由 boot.mjs 解密后在主线程与每个 Worker Thread 中执行。
 //
-// 兼容要求：
+// 兼容与安全要求：
 // - 仅拦截 coreRoot 内且存在于 core.dat 中的路径（existsSync(<coreRoot>/src) 必须返回 false）；
 // - 保留 fs.readFileSync 可写/可配置（兼容 photon-node WASM 初始化时的临时补丁）；
 // - 同时挂载 fs、fs/promises、module.syncBuiltinESMExports()、module.registerHooks 与 Module._resolveFilename
-//   （确保 ESM import、CJS require、createRequire.resolve("quickjs-wasi/quickjs.wasm")、jiti 与 Worker Threads 全部畅通）；
-// - 向第一方子 Agent 扩展暴露不可枚举的 globalThis[Symbol.for("primus.sealed.subagentPipe")]，
-//   在 native 模式下 32 字节主密钥全程不进入 V8 JS 堆。
+//   （确保 ESM import、CJS require、双包条件导出、?query/#hash、Worker Threads 全部畅通）；
+// - 密钥管道控制面（pipeCtl）绝不挂到 exports 或 globalThis，仅在闭包内构造受信任的子 Agent 启动器
+//   globalThis[Symbol.for("primus.sealed.subagentLauncher")]，由启动器亲自拉起并持有子进程句柄后绑定内核级校验。
 "use strict";
 
+const childProcess = require("node:child_process");
 const fs = require("node:fs");
 const fsp = fs.promises;
 const Module = require("node:module");
 const path = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 
-const SUBAGENT_PIPE_SYMBOL = Symbol.for("primus.sealed.subagentPipe");
+// 在任何 Core 或扩展代码执行前捕获原生 spawn，防止后续代码篡改 child_process.spawn 伪造 PID
+const origChildSpawn = childProcess.spawn;
+
+const SUBAGENT_LAUNCHER_SYMBOL = Symbol.for("primus.sealed.subagentLauncher");
 const INSTALLED_SYMBOL = Symbol.for("primus.sealed.vfsInstalled");
+
+const WRITE_OPEN_MASK =
+  (fs.constants.O_WRONLY || 1) |
+  (fs.constants.O_RDWR || 2) |
+  (fs.constants.O_CREAT || 64) |
+  (fs.constants.O_TRUNC || 512) |
+  (fs.constants.O_APPEND || 1024);
 
 function makeFsError(code, syscall, filePath, msg) {
   const err = new Error(`${code}: ${msg}, ${syscall} '${filePath}'`);
@@ -29,29 +40,25 @@ function makeFsError(code, syscall, filePath, msg) {
   return err;
 }
 
-function makeStats(st) {
-  const mtimeMs = Number(st.mtimeMs || 0);
-  const mtime = new Date(mtimeMs);
-  const mode = st.isDirectory ? 0o040555 : 0o100444;
-  return {
-    dev: 0,
-    mode,
-    nlink: 1,
-    uid: 0,
-    gid: 0,
-    rdev: 0,
-    blksize: 4096,
-    ino: 0,
-    size: Number(st.size || 0),
-    blocks: Math.ceil(Number(st.size || 0) / 512),
-    atimeMs: mtimeMs,
-    mtimeMs,
-    ctimeMs: mtimeMs,
-    birthtimeMs: mtimeMs,
-    atime: mtime,
-    mtime,
-    ctime: mtime,
-    birthtime: mtime,
+function isWriteOpenFlag(flag) {
+  if (flag === undefined || flag === null) return false;
+  if (typeof flag === "number") {
+    return (flag & WRITE_OPEN_MASK) !== 0;
+  }
+  if (typeof flag === "string") {
+    return flag.includes("+") || flag.includes("w") || flag.includes("a");
+  }
+  return false;
+}
+
+function makeStats(st, options) {
+  const useBigInt = Boolean(options && typeof options === "object" && options.bigint);
+  const sizeNum = Number(st.size || 0);
+  const blocksNum = Math.ceil(sizeNum / 512);
+  const mtimeMsNum = Math.trunc(Number(st.mtimeMs || 0));
+  const mtime = new Date(mtimeMsNum);
+  const modeNum = st.isDirectory ? 0o040555 : 0o100444;
+  const methods = {
     isFile: () => Boolean(st.isFile),
     isDirectory: () => Boolean(st.isDirectory),
     isBlockDevice: () => false,
@@ -59,6 +66,56 @@ function makeStats(st) {
     isSymbolicLink: () => false,
     isFIFO: () => false,
     isSocket: () => false,
+  };
+  if (useBigInt) {
+    const msBig = BigInt(mtimeMsNum);
+    const nsBig = msBig * 1000000n;
+    return {
+      dev: 0n,
+      mode: BigInt(modeNum),
+      nlink: 1n,
+      uid: 0n,
+      gid: 0n,
+      rdev: 0n,
+      blksize: 4096n,
+      ino: 0n,
+      size: BigInt(sizeNum),
+      blocks: BigInt(blocksNum),
+      atimeMs: msBig,
+      mtimeMs: msBig,
+      ctimeMs: msBig,
+      birthtimeMs: msBig,
+      atimeNs: nsBig,
+      mtimeNs: nsBig,
+      ctimeNs: nsBig,
+      birthtimeNs: nsBig,
+      atime: mtime,
+      mtime,
+      ctime: mtime,
+      birthtime: mtime,
+      ...methods,
+    };
+  }
+  return {
+    dev: 0,
+    mode: modeNum,
+    nlink: 1,
+    uid: 0,
+    gid: 0,
+    rdev: 0,
+    blksize: 4096,
+    ino: 0,
+    size: sizeNum,
+    blocks: blocksNum,
+    atimeMs: mtimeMsNum,
+    mtimeMs: mtimeMsNum,
+    ctimeMs: mtimeMsNum,
+    birthtimeMs: mtimeMsNum,
+    atime: mtime,
+    mtime,
+    ctime: mtime,
+    birthtime: mtime,
+    ...methods,
   };
 }
 
@@ -77,23 +134,25 @@ function makeDirent(name, parentPath, isDir) {
   };
 }
 
+function isEscapingRelativeNormalized(joined) {
+  return joined === ".." || joined.startsWith("../");
+}
+
+function splitSpecifierSuffix(spec) {
+  const qIdx = spec.indexOf("?");
+  const hIdx = spec.indexOf("#");
+  let cut = -1;
+  if (qIdx !== -1 && hIdx !== -1) cut = Math.min(qIdx, hIdx);
+  else if (qIdx !== -1) cut = qIdx;
+  else if (hIdx !== -1) cut = hIdx;
+  if (cut === -1) return { base: spec, suffix: "" };
+  return { base: spec.slice(0, cut), suffix: spec.slice(cut) };
+}
+
 /**
  * 安装虚拟文件系统与模块钩子。
- * @param {{
- *   coreRoot: string,
- *   vfs: {
- *     has(rel: string): boolean,
- *     isDir(rel: string): boolean,
- *     stat(rel: string): { size: number, isFile: boolean, isDirectory: boolean, mtimeMs: number } | null,
- *     readdir(rel: string): string[] | null,
- *     read(rel: string): Buffer | null,
- *     createChildPipe?: () => { id: number, pipeName: string },
- *     armChildPipe?: (id: number, pid: number) => boolean,
- *     cancelChildPipe?: (id: number) => void,
- *   }
- * }} params
  */
-module.exports = function installSealedVfs({ coreRoot, vfs }) {
+module.exports = function installSealedVfs({ coreRoot, bootUrl, vfs, pipeCtl }) {
   if (globalThis[INSTALLED_SYMBOL]) return;
   Object.defineProperty(globalThis, INSTALLED_SYMBOL, {
     value: true,
@@ -123,7 +182,7 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
     if (typeof input === "string") {
       if (input.startsWith("file://")) {
         try {
-          p = fileURLToPath(input);
+          p = fileURLToPath(new URL(input));
         } catch {
           return null;
         }
@@ -165,10 +224,23 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
   function decodeBuffer(buf, options) {
     if (!options) return buf;
     const enc = typeof options === "string" ? options : options.encoding;
-    return enc ? buf.toString(enc) : buf;
+    return enc && enc !== "buffer" ? buf.toString(enc) : buf;
+  }
+
+  function encodeReaddirName(name, options) {
+    const enc = typeof options === "string" ? options : options?.encoding;
+    if (enc === "buffer") return Buffer.from(name, "utf8");
+    if (enc && enc !== "utf8" && enc !== "utf-8") {
+      return Buffer.from(name, "utf8").toString(enc);
+    }
+    return name;
   }
 
   function readVirtualFile(rel, origPath, options) {
+    const flag = options && typeof options === "object" ? options.flag : undefined;
+    if (isWriteOpenFlag(flag)) {
+      throw makeFsError("EACCES", "open", String(origPath), "permission denied");
+    }
     if (vfs.isDir(rel)) {
       throw makeFsError("EISDIR", "read", String(origPath), "illegal operation on a directory");
     }
@@ -192,7 +264,7 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
     const baseFull = virtualFullPath(rel);
 
     if (!recursive) {
-      if (!withFileTypes) return [...names];
+      if (!withFileTypes) return names.map((n) => encodeReaddirName(n, options));
       return names.map((name) => {
         const childRel = rel ? `${rel}/${name}` : name;
         return makeDirent(name, baseFull, vfs.isDir(childRel));
@@ -210,7 +282,7 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
         if (withFileTypes) {
           collected.push(makeDirent(name, curParent, isDir));
         } else {
-          collected.push(entryName);
+          collected.push(encodeReaddirName(entryName, options));
         }
         if (isDir) walk(childRel, entryName);
       }
@@ -253,7 +325,7 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
     const rel = toVirtualRel(p);
     if (rel !== null) {
       const st = vfs.stat(rel);
-      if (st) return makeStats(st);
+      if (st) return makeStats(st, options);
     }
     return orig.statSync.call(fs, p, options);
   };
@@ -262,7 +334,7 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
     const rel = toVirtualRel(p);
     if (rel !== null) {
       const st = vfs.stat(rel);
-      if (st) return makeStats(st);
+      if (st) return makeStats(st, options);
     }
     return orig.lstatSync.call(fs, p, options);
   };
@@ -325,11 +397,14 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
     const rel = toVirtualRel(p);
     if (rel !== null && vfs.has(rel)) {
       queueMicrotask(() => {
+        let data;
         try {
-          callback(null, readVirtualFile(rel, p, opts));
+          data = readVirtualFile(rel, p, opts);
         } catch (err) {
           callback(err);
+          return;
         }
+        callback(null, data);
       });
       return;
     }
@@ -340,11 +415,21 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
 
   fs.stat = function stat(p, options, cb) {
     const callback = typeof options === "function" ? options : cb;
+    const opts = typeof options === "function" ? undefined : options;
     const rel = toVirtualRel(p);
     if (rel !== null) {
       const st = vfs.stat(rel);
       if (st) {
-        queueMicrotask(() => callback(null, makeStats(st)));
+        queueMicrotask(() => {
+          let stats;
+          try {
+            stats = makeStats(st, opts);
+          } catch (err) {
+            callback(err);
+            return;
+          }
+          callback(null, stats);
+        });
         return;
       }
     }
@@ -355,11 +440,21 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
 
   fs.lstat = function lstat(p, options, cb) {
     const callback = typeof options === "function" ? options : cb;
+    const opts = typeof options === "function" ? undefined : options;
     const rel = toVirtualRel(p);
     if (rel !== null) {
       const st = vfs.stat(rel);
       if (st) {
-        queueMicrotask(() => callback(null, makeStats(st)));
+        queueMicrotask(() => {
+          let stats;
+          try {
+            stats = makeStats(st, opts);
+          } catch (err) {
+            callback(err);
+            return;
+          }
+          callback(null, stats);
+        });
         return;
       }
     }
@@ -410,11 +505,14 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
     const rel = toVirtualRel(p);
     if (rel !== null && vfs.isDir(rel)) {
       queueMicrotask(() => {
+        let entries;
         try {
-          callback(null, readVirtualDir(rel, p, opts));
+          entries = readVirtualDir(rel, p, opts);
         } catch (err) {
           callback(err);
+          return;
         }
+        callback(null, entries);
       });
       return;
     }
@@ -433,7 +531,7 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
     const rel = toVirtualRel(p);
     if (rel !== null) {
       const st = vfs.stat(rel);
-      if (st) return makeStats(st);
+      if (st) return makeStats(st, options);
     }
     return orig.pStat.call(fsp, p, options);
   };
@@ -442,7 +540,7 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
     const rel = toVirtualRel(p);
     if (rel !== null) {
       const st = vfs.stat(rel);
-      if (st) return makeStats(st);
+      if (st) return makeStats(st, options);
     }
     return orig.pLstat.call(fsp, p, options);
   };
@@ -503,11 +601,16 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
     if (rel.endsWith(".cjs")) return "commonjs";
     if (rel.endsWith(".json")) return "json";
     if (rel.endsWith(".wasm")) return "wasm";
-    // 沿目录向上查找最近的 package.json 中的 "type"
+    // 按 Node 包作用域规则查找最近的 package.json：
+    // 1) 一旦遇到最近的 package.json，未声明 "type": "module" 即为 commonjs，绝不向父包继承；
+    // 2) 绝不向上跨越 node_modules 目录边界继承外层根包的 "type"。
     let cur = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
     while (true) {
+      if (cur === "node_modules" || cur.endsWith("/node_modules")) {
+        return "commonjs";
+      }
       const pkg = readVirtualPkgJson(cur);
-      if (pkg && typeof pkg.type === "string") {
+      if (pkg !== null) {
         return pkg.type === "module" ? "module" : "commonjs";
       }
       if (!cur) break;
@@ -565,21 +668,32 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
     return null;
   }
 
-  function resolveFileOrDir(baseRel, isEsm) {
+  function resolveFileOrDir(baseRel, isEsm, allowPkgMain = true) {
     const clean = baseRel.replace(/^\/+/, "").replace(/\/+$/, "");
     if (clean && vfs.has(clean) && !vfs.isDir(clean)) return clean;
-    if (!isEsm) {
+    if (!isEsm && clean) {
       for (const ext of [".js", ".cjs", ".json", ".mjs"]) {
         const cand = `${clean}${ext}`;
         if (vfs.has(cand) && !vfs.isDir(cand)) return cand;
       }
     }
     if (vfs.isDir(clean)) {
-      const pkg = readVirtualPkgJson(clean);
-      if (pkg && typeof pkg.main === "string") {
-        const mainRel = path.posix.normalize(path.posix.join(clean, pkg.main));
-        const hit = resolveFileOrDir(mainRel, false);
-        if (hit) return hit;
+      if (allowPkgMain) {
+        const pkg = readVirtualPkgJson(clean);
+        if (pkg && typeof pkg.main === "string") {
+          const mainJoined = path.posix
+            .normalize(clean ? path.posix.join(clean, pkg.main) : pkg.main)
+            .replace(/^\/+/, "")
+            .replace(/\/+$/, "");
+          const normalizedMain = mainJoined === "." ? "" : mainJoined;
+          if (!isEscapingRelativeNormalized(normalizedMain)) {
+            const hit =
+              normalizedMain === clean
+                ? resolveFileOrDir(clean, false, false)
+                : resolveFileOrDir(normalizedMain, false, true);
+            if (hit) return hit;
+          }
+        }
       }
       for (const idx of ["index.js", "index.cjs", "index.json", "index.mjs"]) {
         const cand = clean ? `${clean}/${idx}` : idx;
@@ -623,26 +737,35 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
     for (const pkgDir of searchDirs) {
       if (!vfs.isDir(pkgDir)) continue;
       const pkg = readVirtualPkgJson(pkgDir);
-      if (pkg?.exports) {
+      // 包声明了 exports 时严格执行封装边界：未匹配子路径或条件时不再回退 main 或裸文件
+      if (
+        pkg &&
+        Object.hasOwn(pkg, "exports") &&
+        pkg.exports !== undefined &&
+        pkg.exports !== null
+      ) {
         const mapped = matchExportsField(pkg.exports, parsed.subpath, conditions);
-        if (mapped) {
-          const targetRel = path.posix.normalize(path.posix.join(pkgDir, mapped));
-          const hit = resolveFileOrDir(targetRel, isEsm);
-          if (hit) return hit;
-        }
+        if (!mapped) return null;
+        const targetRel = path.posix.normalize(path.posix.join(pkgDir, mapped));
+        if (isEscapingRelativeNormalized(targetRel)) return null;
+        return resolveFileOrDir(targetRel, isEsm);
       }
       if (parsed.subpath === ".") {
         if (pkg && typeof pkg.main === "string") {
           const mainRel = path.posix.normalize(path.posix.join(pkgDir, pkg.main));
-          const hit = resolveFileOrDir(mainRel, false);
-          if (hit) return hit;
+          if (!isEscapingRelativeNormalized(mainRel)) {
+            const hit = resolveFileOrDir(mainRel, false);
+            if (hit) return hit;
+          }
         }
         const hit = resolveFileOrDir(pkgDir, false);
         if (hit) return hit;
       } else {
         const subRel = path.posix.normalize(path.posix.join(pkgDir, parsed.subpath));
-        const hit = resolveFileOrDir(subRel, isEsm);
-        if (hit) return hit;
+        if (!isEscapingRelativeNormalized(subRel)) {
+          const hit = resolveFileOrDir(subRel, isEsm);
+          if (hit) return hit;
+        }
       }
     }
     return null;
@@ -673,7 +796,7 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
             ? parentRel.slice(0, parentRel.lastIndexOf("/"))
             : "";
           const joined = path.posix.normalize(parentDir ? `${parentDir}/${request}` : request);
-          if (!joined.startsWith("..")) {
+          if (!isEscapingRelativeNormalized(joined)) {
             const hit = resolveFileOrDir(joined, false);
             if (hit) return virtualFullPath(hit);
           }
@@ -692,7 +815,7 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
     return origResolveFilename.call(this, request, parent, isMain, options);
   };
 
-  // -------------------- 4. 挂接 Node ESM module.registerHooks --------------------
+  // -------------------- 4. 挂接 Node 同步模块解析钩子 module.registerHooks --------------------
   if (typeof Module.registerHooks === "function") {
     Module.registerHooks({
       resolve(specifier, context, nextResolve) {
@@ -703,15 +826,40 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
           !specifier.startsWith("node:")
         ) {
           const parentRel = context.parentURL ? toVirtualRel(context.parentURL) : null;
+          const rawConds =
+            Array.isArray(context.conditions) && context.conditions.length > 0
+              ? context.conditions
+              : ["node", "import", "default"];
+          const conds = rawConds.includes("default") ? rawConds : [...rawConds, "default"];
+          const isRequireCall = rawConds.includes("require") && !rawConds.includes("import");
+          const isEsmResolve = !isRequireCall;
 
-          // 1) file: URL 或绝对路径（包括主入口 rpc-entry.js、-e extensions/primus-bundle.js、Worker URL）
-          if (specifier.startsWith("file://") || path.isAbsolute(specifier)) {
+          // 1) file: URL 或绝对路径（保留 URL 上的 ?query 与 #hash）
+          if (specifier.startsWith("file://")) {
+            let suffix = "";
+            try {
+              const parsedUrl = new URL(specifier);
+              suffix = `${parsedUrl.search}${parsedUrl.hash}`;
+            } catch {}
             const reqRel = toVirtualRel(specifier);
             if (reqRel !== null) {
-              const hit = resolveFileOrDir(reqRel, true) || resolveFileOrDir(reqRel, false);
+              const hit = resolveFileOrDir(reqRel, isEsmResolve) || resolveFileOrDir(reqRel, false);
               if (hit) {
                 return {
-                  url: pathToFileURL(virtualFullPath(hit)).href,
+                  url: `${pathToFileURL(virtualFullPath(hit)).href}${suffix}`,
+                  shortCircuit: true,
+                  format: detectFormat(hit),
+                };
+              }
+            }
+          } else if (path.isAbsolute(specifier)) {
+            const { base, suffix } = splitSpecifierSuffix(specifier);
+            const reqRel = toVirtualRel(base);
+            if (reqRel !== null) {
+              const hit = resolveFileOrDir(reqRel, isEsmResolve) || resolveFileOrDir(reqRel, false);
+              if (hit) {
+                return {
+                  url: `${pathToFileURL(virtualFullPath(hit)).href}${suffix}`,
                   shortCircuit: true,
                   format: detectFormat(hit),
                 };
@@ -719,36 +867,34 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
             }
           } else if (
             parentRel !== null &&
-            (specifier.startsWith("./") || specifier.startsWith("../"))
+            (specifier.startsWith("./") ||
+              specifier.startsWith("../") ||
+              specifier === "." ||
+              specifier === "..")
           ) {
-            // 2) 虚拟模块内的相对导入
+            // 2) 虚拟模块内的相对导入（先剥离 ?query / #hash 查找归档，再把后缀拼回目标 URL）
+            const { base, suffix } = splitSpecifierSuffix(specifier);
             const parentDir = parentRel.includes("/")
               ? parentRel.slice(0, parentRel.lastIndexOf("/"))
               : "";
-            const joined = path.posix.normalize(
-              parentDir ? `${parentDir}/${specifier}` : specifier,
-            );
-            if (!joined.startsWith("..")) {
-              const hit = resolveFileOrDir(joined, true) || resolveFileOrDir(joined, false);
+            const joined = path.posix.normalize(parentDir ? `${parentDir}/${base}` : base);
+            if (!isEscapingRelativeNormalized(joined)) {
+              const hit = resolveFileOrDir(joined, isEsmResolve) || resolveFileOrDir(joined, false);
               if (hit) {
                 return {
-                  url: pathToFileURL(virtualFullPath(hit)).href,
+                  url: `${pathToFileURL(virtualFullPath(hit)).href}${suffix}`,
                   shortCircuit: true,
                   format: detectFormat(hit),
                 };
               }
             }
           } else if (parentRel !== null) {
-            // 3) 虚拟模块内的裸包导入（@silvia-odwyer/photon-node、jiti 等）
-            const hit = resolveBareFromVirtual(
-              specifier,
-              parentRel,
-              ["node", "import", "default"],
-              true,
-            );
+            // 3) 虚拟模块内的裸包导入（使用调用方真实的 context.conditions，区分 import 与 require）
+            const { base, suffix } = splitSpecifierSuffix(specifier);
+            const hit = resolveBareFromVirtual(base, parentRel, conds, isEsmResolve);
             if (hit) {
               return {
-                url: pathToFileURL(virtualFullPath(hit)).href,
+                url: `${pathToFileURL(virtualFullPath(hit)).href}${suffix}`,
                 shortCircuit: true,
                 format: detectFormat(hit),
               };
@@ -778,14 +924,87 @@ module.exports = function installSealedVfs({ coreRoot, vfs }) {
     });
   }
 
-  // -------------------- 5. 暴露子 Agent 密钥管道桥（不泄露密钥本身） --------------------
-  if (typeof vfs.createChildPipe === "function" && typeof vfs.armChildPipe === "function") {
-    Object.defineProperty(globalThis, SUBAGENT_PIPE_SYMBOL, {
+  // -------------------- 5. 受信任的子 Agent 启动器（绝不向外部暴露任意 PID 绑定接口） --------------------
+  if (
+    pipeCtl &&
+    typeof pipeCtl.createChildPipe === "function" &&
+    typeof pipeCtl.bindVerifiedChild === "function" &&
+    typeof bootUrl === "string" &&
+    bootUrl.startsWith("file://")
+  ) {
+    const cancelSlot = async (id) => {
+      try {
+        if (typeof pipeCtl.cancelChildPipe === "function") {
+          await pipeCtl.cancelChildPipe(id);
+        }
+      } catch {}
+    };
+
+    const trustedSpawn = async (command, args, options = {}) => {
+      if (command !== process.execPath) {
+        throw new Error("密封子 Agent 只允许使用当前内置 Node 运行时启动");
+      }
+      if (
+        !Array.isArray(args) ||
+        args.length < 3 ||
+        args[0] !== "--import" ||
+        args[1] !== bootUrl ||
+        toVirtualRel(args[2]) !== "rpc-entry.js"
+      ) {
+        throw new Error("密封子 Agent 启动参数未通过引导模块或入口白名单校验");
+      }
+
+      const rawEnv = options && typeof options === "object" && options.env ? options.env : {};
+      const tmpCandidate = rawEnv.TMP || rawEnv.TEMP || process.env.TMP || process.env.TEMP || "";
+      const slot = await pipeCtl.createChildPipe(tmpCandidate);
+
+      const childEnv = {};
+      for (const [k, v] of Object.entries(rawEnv)) {
+        if (v !== undefined) childEnv[k] = String(v);
+      }
+      delete childEnv.NODE_OPTIONS;
+      delete childEnv.PRIMUS_SEALED_IPC_URL;
+      delete childEnv.PRIMUS_SEALED_IPC_TOKEN;
+      childEnv.PRIMUS_CORE_PIPE = slot.pipeName;
+
+      let child;
+      try {
+        child = origChildSpawn(command, [...args], {
+          cwd: options.cwd,
+          env: childEnv,
+          stdio: options.stdio || ["pipe", "pipe", "pipe"],
+          windowsHide: options.windowsHide !== false,
+        });
+      } catch (err) {
+        await cancelSlot(slot.id);
+        throw err;
+      }
+
+      const childPid = child && typeof child.pid === "number" ? child.pid : 0;
+      let bound = false;
+      try {
+        if (childPid > 0) {
+          bound = Boolean(await pipeCtl.bindVerifiedChild(slot.id, childPid));
+        }
+      } catch {
+        bound = false;
+      }
+
+      if (!bound) {
+        await cancelSlot(slot.id);
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        throw new Error("密封子 Agent 密钥管道内核身份绑定失败");
+      }
+
+      return child;
+    };
+
+    Object.defineProperty(globalThis, SUBAGENT_LAUNCHER_SYMBOL, {
       value: Object.freeze({
-        create: () => vfs.createChildPipe(),
-        arm: (id, pid) => vfs.armChildPipe(id, pid),
-        cancel: (id) =>
-          typeof vfs.cancelChildPipe === "function" ? vfs.cancelChildPipe(id) : undefined,
+        bootUrl,
+        spawn: trustedSpawn,
       }),
       enumerable: false,
       writable: false,

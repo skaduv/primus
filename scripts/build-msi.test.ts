@@ -328,24 +328,35 @@ describe("build-msi", () => {
     ]);
   });
 
-  it("buildReleaseRustflags 映射本机路径并在 Windows 上剥离 PDB 路径", () => {
+  it("buildReleaseRustflags 以 \\x1f 编码参数边界，兼容含空格路径并在 Windows 上剥离 PDB 路径", () => {
     const winFlags = buildReleaseRustflags({
-      repoRoot: "C:\\work\\primus",
-      env: { CARGO_HOME: "C:\\cargo", RUSTUP_HOME: "C:\\rustup" },
+      repoRoot: "C:\\Primus Work\\primus",
+      env: {
+        USERPROFILE: "C:\\Users\\Build User",
+        RUSTFLAGS: "-C target-feature=+crt-static",
+      },
       isWindows: true,
     });
-    expect(winFlags).toContain("--remap-path-prefix=C:\\work\\primus=/");
-    expect(winFlags).toContain("--remap-path-prefix=C:\\cargo=/c");
-    expect(winFlags).toContain("--remap-path-prefix=C:\\rustup=/r");
-    expect(winFlags).toContain("-C link-arg=/DEBUG:NONE");
+    const winParts = winFlags.split("\x1f");
+    expect(winParts).toContain("-C");
+    expect(winParts).toContain("target-feature=+crt-static");
+    expect(winParts).toContain("--remap-path-prefix=C:\\Primus Work\\primus=/");
+    expect(winParts).toContain("--remap-path-prefix=C:\\Users\\Build User\\.cargo=/c");
+    expect(winParts).toContain("--remap-path-prefix=C:\\Users\\Build User\\.rustup=/r");
+    expect(winParts.slice(-2)).toEqual(["-C", "link-arg=/DEBUG:NONE"]);
 
     const unixFlags = buildReleaseRustflags({
-      repoRoot: "/home/dev/primus",
-      env: { HOME: "/home/dev" },
+      repoRoot: "/home/dev user/primus",
+      env: {
+        HOME: "/home/dev user",
+        CARGO_ENCODED_RUSTFLAGS: "-D\x1fwarnings",
+      },
       isWindows: false,
     });
-    expect(unixFlags).toContain("--remap-path-prefix=/home/dev/primus=/");
-    expect(unixFlags).not.toContain("/DEBUG:NONE");
+    const unixParts = unixFlags.split("\x1f");
+    expect(unixParts.slice(0, 2)).toEqual(["-D", "warnings"]);
+    expect(unixParts).toContain("--remap-path-prefix=/home/dev user/primus=/");
+    expect(unixParts).not.toContain("link-arg=/DEBUG:NONE");
   });
 
   it("只有同时配置证书指纹与时间戳服务器才签名", () => {
@@ -875,6 +886,45 @@ describe("build-msi", () => {
     expect(checkExeStamp(legacy, "1.2.3", stat)).toBeNull();
     // 这次不签 .sig：不论 exe 是否内置公钥都可复用
     expect(checkExeStamp(withA, "1.2.3", stat)).toBeNull();
+  });
+
+  it("--skip-tauri 复用 Primus.exe 时必须核对密封资源哈希一致，且构建时在封装前复验混淆后 Core", () => {
+    const stat = { size: 1234, mtimeMs: 1700000000123 };
+    const hashesA = {
+      frontendPak: "a".repeat(64),
+      coreDat: "b".repeat(64),
+      bootMjs: "c".repeat(64),
+      coreLoader: "d".repeat(64),
+    };
+    const stampA = exeStamp("1.2.3", stat, "x64", undefined, hashesA);
+    expect(checkExeStamp(stampA, "1.2.3", stat, { sealedResources: hashesA })).toBeNull();
+    expect(
+      checkExeStamp(stampA, "1.2.3", stat, {
+        sealedResources: { ...hashesA, frontendPak: "e".repeat(64) },
+      }),
+    ).toContain("不一致");
+    expect(
+      checkExeStamp(stampA, "1.2.3", stat, {
+        sealedResources: { ...hashesA, coreDat: "f".repeat(64) },
+      }),
+    ).toContain("不一致");
+    const legacyNoSealed = exeStamp("1.2.3", stat, "x64");
+    expect(checkExeStamp(legacyNoSealed, "1.2.3", stat, { sealedResources: hashesA })).toContain(
+      "未记录密封资源哈希",
+    );
+
+    const dry = spawnSync(process.execPath, [SCRIPT, "--dry-run", "--arch", HOST_ARCH], {
+      encoding: "utf8",
+    });
+    expect(dry.status).toBe(0);
+    const obfIdx = dry.stdout.indexOf("obfuscate-core.mjs");
+    const smokeIdx = dry.stdout.indexOf("smoke-core-rpc.mjs --dist");
+    const contractIdx = dry.stdout.indexOf("contract-core-rpc.mjs --dist");
+    const sealIdx = dry.stdout.indexOf("seal-core.mjs");
+    expect(obfIdx).toBeGreaterThanOrEqual(0);
+    expect(smokeIdx).toBeGreaterThan(obfIdx);
+    expect(contractIdx).toBeGreaterThan(smokeIdx);
+    expect(sealIdx).toBeGreaterThan(contractIdx);
   });
 
   it("正式发布工作流严禁启用 --e2e-webdriver，CI 仅 x64 开启且 ARM64 保持完整 WebView2 锁死", () => {

@@ -26,7 +26,16 @@ const INDEX_AAD: &[u8] = b"PRFP1:INDEX";
 const ENTRY_AAD_PREFIX: &[u8] = b"PRFP1:";
 const AEAD_TAG_LEN: usize = 16;
 const MAX_INDEX_PLAIN_BYTES: usize = 32 * 1024 * 1024;
+const MAX_INDEX_CIPHER_BYTES: usize = MAX_INDEX_PLAIN_BYTES + AEAD_TAG_LEN + 4096;
 const MAX_ENTRY_PLAIN_BYTES: usize = 128 * 1024 * 1024;
+
+fn alloc_zeroed_buf(len: usize, label: &str) -> Result<Vec<u8>, String> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)
+        .map_err(|_| format!("{label}内存分配失败（{len} 字节）"))?;
+    v.resize(len, 0);
+    Ok(v)
+}
 
 #[cfg_attr(not(primus_sealed_frontend), allow(dead_code))]
 struct SealedEntry {
@@ -49,6 +58,25 @@ struct SealedAssetsInner {
 #[cfg_attr(not(primus_sealed_frontend), allow(dead_code))]
 pub(crate) struct SealedAssets {
     inner: Arc<SealedAssetsInner>,
+}
+
+/// 当 `frontend.pak` 缺失或损坏时挂载的空资产提供者：阻断任何明文前端回退，
+/// 同时允许薄壳进入 `setup` 先尝试应用已下载的待装更新包（ADR 0028）。
+#[allow(dead_code)]
+pub(crate) struct EmptyBlockedAssets;
+
+impl<R: tauri::Runtime> tauri::Assets<R> for EmptyBlockedAssets {
+    fn get(&self, _key: &AssetKey) -> Option<Cow<'_, [u8]>> {
+        None
+    }
+
+    fn iter(&self) -> Box<AssetsIter<'_>> {
+        Box::new(std::iter::empty())
+    }
+
+    fn csp_hashes(&self, _html_path: &AssetKey) -> Box<dyn Iterator<Item = CspHash<'_>> + '_> {
+        Box::new(std::iter::empty())
+    }
 }
 
 /// 供薄壳状态管理持有的可释放锁句柄：在启动更新安装器或退出前释放 `frontend.pak` 只读句柄。
@@ -107,6 +135,7 @@ impl SealedAssets {
             .ok_or_else(|| "前端资源包索引偏移溢出".to_owned())?;
         if index_offset < PAK_HEADER_LEN as u64
             || (index_cipher_len as usize) < AEAD_TAG_LEN
+            || (index_cipher_len as usize) > MAX_INDEX_CIPHER_BYTES
             || index_end > file_len
         {
             return Err("前端资源包索引范围无效".to_owned());
@@ -117,7 +146,7 @@ impl SealedAssets {
             .map_err(|_| "初始化前端资源包密钥失败".to_owned())?;
         let key = LessSafeKey::new(unbound);
 
-        let mut index_buf = vec![0u8; index_cipher_len as usize];
+        let mut index_buf = alloc_zeroed_buf(index_cipher_len as usize, "前端资源包索引")?;
         read_exact_at(&file, index_offset, &mut index_buf)
             .map_err(|e| format!("读取前端资源包索引失败：{e}"))?;
         let index_compressed = key

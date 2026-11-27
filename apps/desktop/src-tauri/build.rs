@@ -78,15 +78,23 @@ fn main() {
             let dat_sha = decode_hex_32(
                 &extract_json_str(text, "coreDatSha256").expect("core meta 缺少 coreDatSha256"),
             );
-            let loader_sha = extract_json_str(text, "loaderSha256")
-                .filter(|s| !s.is_empty())
-                .map(|s| decode_hex_32(&s))
-                .unwrap_or_default();
+            let mode = extract_json_str(text, "loaderMode").unwrap_or_else(|| "native".into());
+            let loader_sha = match mode.as_str() {
+                "native" => decode_hex_32(
+                    &extract_json_str(text, "loaderSha256")
+                        .filter(|s| !s.trim().is_empty())
+                        .expect("native 模式 core meta 缺少有效 loaderSha256"),
+                ),
+                "js" => extract_json_str(text, "loaderSha256")
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| decode_hex_32(&s))
+                    .unwrap_or_default(),
+                other => panic!("不支持的 core meta loaderMode: {other}"),
+            };
             let boot_sha = decode_hex_32(
                 &extract_json_str(text, "bootSha256").expect("core meta 缺少 bootSha256"),
             );
             let version = extract_json_str(text, "coreVersion").unwrap_or_default();
-            let mode = extract_json_str(text, "loaderMode").unwrap_or_else(|| "native".into());
             (key, dat_sha, loader_sha, boot_sha, version, mode)
         } else {
             (
@@ -375,11 +383,47 @@ fn extract_json_str(json: &str, key: &str) -> Option<String> {
     None
 }
 
+fn extract_json_object_body<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after_colon = rest[colon + 1..].trim_start();
+    if !after_colon.starts_with('{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, ch) in after_colon.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&after_colon[..=idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn extract_node_exe_sha256(json: &str, platform: &str) -> Option<String> {
-    let plat_needle = format!("\"{platform}\"");
-    let pos = json.find(&plat_needle)?;
-    let rest = &json[pos + plat_needle.len()..];
-    let files_pos = rest.find("\"files\"")?;
-    let files_rest = &rest[files_pos..];
-    extract_json_str(files_rest, "node.exe")
+    let platforms_obj = extract_json_object_body(json, "platforms")?;
+    let platform_obj = extract_json_object_body(platforms_obj, platform)?;
+    let files_obj = extract_json_object_body(platform_obj, "files")?;
+    extract_json_str(files_obj, "node.exe")
 }

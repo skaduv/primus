@@ -27,7 +27,7 @@ const nextConfig: NextConfig = {
                 resolve(repoRoot, "packages/protocol/src"),
                 resolve(repoRoot, "packages/ui/src"),
               ],
-              exclude: [/node_modules/, /\.(test|spec)\.[cm]?[jt]sx?$/, /\.d\.ts$/],
+              exclude: [/node_modules/, /\.(test|spec|worker)\.[cm]?[jt]sx?$/, /\.d\.ts$/],
               use: [
                 {
                   loader: resolve(repoRoot, "scripts/frontend-obfuscate-loader.cjs"),

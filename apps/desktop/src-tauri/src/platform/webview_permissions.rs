@@ -143,30 +143,71 @@ mod windows_impl {
             };
 
             let webview = controller.CoreWebView2()?;
+            let mut first_err: Option<windows::core::Error> = None;
 
             #[cfg(not(feature = "e2e-webdriver"))]
             {
                 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
                 let settings = webview.Settings()?;
-                let _ = settings.SetAreDevToolsEnabled(false);
-                let _ = settings.SetIsStatusBarEnabled(false);
-                let _ = settings.SetIsBuiltInErrorPageEnabled(false);
-                if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
-                    let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
+                let mut record = |name: &str, res: windows::core::Result<()>| {
+                    if let Err(e) = res {
+                        eprintln!("[webview] 设置 {name} 失败：{e}");
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                };
+                record(
+                    "SetAreDevToolsEnabled(false)",
+                    settings.SetAreDevToolsEnabled(false),
+                );
+                record(
+                    "SetIsStatusBarEnabled(false)",
+                    settings.SetIsStatusBarEnabled(false),
+                );
+                record(
+                    "SetIsBuiltInErrorPageEnabled(false)",
+                    settings.SetIsBuiltInErrorPageEnabled(false),
+                );
+                match settings.cast::<ICoreWebView2Settings3>() {
+                    Ok(settings3) => record(
+                        "SetAreBrowserAcceleratorKeysEnabled(false)",
+                        settings3.SetAreBrowserAcceleratorKeysEnabled(false),
+                    ),
+                    Err(e) => record("cast<ICoreWebView2Settings3>", Err(e)),
                 }
             }
 
-            if let Ok(profile2) = webview
+            match webview
                 .cast::<ICoreWebView2_13>()
                 .and_then(|w| w.Profile())
                 .and_then(|p| p.cast::<ICoreWebView2Profile2>())
             {
-                let handler = ClearBrowsingDataCompletedHandler::create(Box::new(|_| Ok(())));
-                let _ = profile2.ClearBrowsingData(
-                    COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE
-                        | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE,
-                    &handler,
-                );
+                Ok(profile2) => {
+                    let handler = ClearBrowsingDataCompletedHandler::create(Box::new(|res| {
+                        if let Err(e) = res {
+                            eprintln!("[webview] ClearBrowsingData 异步清理失败：{e}");
+                        }
+                        Ok(())
+                    }));
+                    if let Err(e) = profile2.ClearBrowsingData(
+                        COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE
+                            | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE,
+                        &handler,
+                    ) {
+                        eprintln!("[webview] 提交 ClearBrowsingData 失败：{e}");
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[webview] 获取 ICoreWebView2Profile2 失败：{e}");
+                }
+            }
+
+            if let Some(err) = first_err {
+                return Err(err);
             }
         }
         #[cfg(debug_assertions)]

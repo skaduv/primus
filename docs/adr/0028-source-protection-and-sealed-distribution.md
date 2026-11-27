@@ -39,41 +39,41 @@
   - `supervisor.rs` 除清空 `NODE_OPTIONS` 外，额外清除 `NODE_TLS_REJECT_UNAUTHORIZED`、`NODE_EXTRA_CA_CERTS`、`NODE_USE_SYSTEM_CA`、`SSL_CERT_FILE`、`SSL_CERT_DIR`、`NODE_DEBUG`、`NODE_REDIRECT_WARNINGS`、`NODE_INSPECT_PUBLISH_UID`，并断言参数绝不含 `--inspect*`。
 - **WebView2 锁死与 CI 专用编译期特性 `e2e-webdriver`**：
   - `tauri.conf.json` 主窗口显式设 `"devtools": false`。
-  - 在 `#[cfg(all(not(debug_assertions), not(feature = "e2e-webdriver")))]` 下：`main.rs` 入口立即清除 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 等环境变量；`platform/webview_permissions.rs` 通过 `ICoreWebView2Settings` 禁用 DevTools、浏览器默认快捷键（F12 / Ctrl+Shift+I / Ctrl+U）与状态栏，同时保留文本选择复制粘贴右键菜单；静态资源响应头带 `Cache-Control: no-store`。
+  - 在 `#[cfg(all(not(debug_assertions), not(feature = "e2e-webdriver")))]` 下：`main.rs` 入口立即清除 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`、`WEBVIEW2_WAIT_FOR_SCRIPT_DEBUGGER` 等环境变量；`platform/webview_permissions.rs` 通过 `ICoreWebView2Settings` 禁用 DevTools、浏览器默认快捷键（F12 / Ctrl+Shift+I / Ctrl+U）与状态栏并记录/上报设置错误，同时保留文本选择复制粘贴右键菜单；静态资源响应头带 `Cache-Control: no-store`。
   - 新增 Cargo 编译期 feature `e2e-webdriver`（无任何运行期环境变量开关），**仅 CI 的 x64 端到端与安装矩阵构建传入 `--e2e-webdriver`**；`release.yml` 严禁开启，CI 的 `windows-arm64` 作业亦不开启以同步验证完整锁死路径。
 
 ### 2. M2：前端源码级定向混淆 + 外部密封包 `resources/frontend.pak`
 
 - **构建期定向混淆（`scripts/frontend-obfuscate-loader.cjs`）**：
-  - 发布构建以 `PRIMUS_OBFUSCATE=1 next build --webpack` 执行（`productionBrowserSourceMaps: false`，`compiler.removeConsole` 保留 `error`），仅对 `apps/desktop/src/**`、`packages/protocol/src/**`、`packages/ui/src/**` 施加 post-loader AST 混淆，跳过 `node_modules/` 与 `.next/`，兼顾首屏性能与打包体积。
+  - 发布构建以 `PRIMUS_OBFUSCATE=1 next build --webpack` 执行（`productionBrowserSourceMaps: false`，`compiler.removeConsole` 保留 `error`），仅对 `apps/desktop/src/**`、`packages/protocol/src/**`、`packages/ui/src/**`（排除 `*.worker.*`）施加 post-loader AST 混淆，跳过 `node_modules/` 与 `.next/`，兼顾首屏性能与打包体积。
   - 严格设置 `ignoreImports: true`（保证 webpack 动态导入 `./tauri`、`xlsx`、`mammoth` 静态可解析）、`selfDefending: false`、`disableConsoleOutput: false`（防止 CSP 拦截 `Function()`）。
 - **外部独立密封包 `resources/frontend.pak`（`scripts/seal-frontend.mjs`、`apps/desktop/src-tauri/src/sealed_assets.rs`）**：
-  - 将前端静态导出经 `brotli` 压缩后逐文件以 `ChaCha20-Poly1305` 加密写入 `resources/frontend.pak`（格式魔数 `PRFP` v1，索引键为规范化路径的 SHA-256 摘要，不存明文路径）；`tauri.sealed.json` 将 `frontendDist` 指向极简占位目录，使无签名 `Primus.exe` 保持低熵，避免误报与包体膨胀。
+  - 将前端静态导出经 `brotli` 压缩后逐文件以 `ChaCha20-Poly1305` 加密写入 `resources/frontend.pak`（格式魔数 `PRFP` v1，索引密文上限受控且使用可失败分配，索引键为规范化路径的 SHA-256 摘要，不存明文路径）；`tauri.sealed.json` 将 `frontendDist` 指向极简占位目录，使无签名 `Primus.exe` 保持低熵，避免误报与包体膨胀。
   - 使用 `parse5` 精确解析 HTML 中内联 `<script>` 内容计算 SHA-256，供 Tauri `Assets::csp_hashes` 返回 `CspHash::Script`；**严禁返回 `CspHash::Style`**（否则会令 CSP 中 `style-src 'self' 'unsafe-inline'` 失效并破坏样式渲染）。
-  - `Primus.exe` 启动时经 `Context::set_assets` 挂载 `SealedAssets`，校验整包 SHA-256 并按需单文件解密；文件句柄通过 `SealedAssetsHandle` 在自动更新与退出前主动释放（随后访问可按需惰性重开），保证静默升级不被锁文件阻断。
+  - `Primus.exe` 启动时经 `Context::set_assets` 挂载 `SealedAssets`，校验整包 SHA-256 并按需单文件解密；若启动校验失败则挂载 `EmptyBlockedAssets` 阻断明文回退，同时允许进入 `.setup()` 让 `updater::install_on_startup` 先应用已签名的待装更新后再退出报错。文件句柄通过 `SealedAssetsHandle` 在自动更新与退出前主动释放（随后访问可按需惰性重开），保证静默升级不被锁文件阻断。
 
 ### 3. M3：Agent Core 与第一方扩展分级混淆 + Python 辅助脚本精简
 
 - `agent-core/scripts/build-coding-agent-bundle.mjs` 开启 `minifyIdentifiers: true`（已登记在 `agent-core/PATCHES.md` 第三节）。
-- `scripts/obfuscate-core.mjs` 在明文审计完成后将 `dist/agent-core/` 复制到 `dist/agent-core-obf/` 并分级处理：
+- `scripts/obfuscate-core.mjs` 在明文审计完成后将 `dist/agent-core/` 复制到独立目录 `dist/agent-core-obf/` 并分级处理：
   - `extensions/primus-bundle.js`：高强度 AST 混淆（先 esbuild 压缩标识符，再 RC4 字符串数组 + 字符串拆分 + 控制流平坦化 0.45 + 死代码注入 0.2，`ignoreImports: true`，禁用 `selfDefending` / `disableConsoleOutput`）；
   - Core 中含乾元自研系统提示的分片（匹配“乾元”/“小元”）与 `dist/core/export-html/template.js`：中等强度 AST 混淆（控制流平坦化 0.25，不注入死代码）；
-  - 对 `codemode-worker.js` 专项校验不含 `import.meta` 且外部静态 import 仅限 Node 内置模块，防止破坏 `data:` URL Worker；
-  - 同步重算 `dist/agent-core-obf/manifest.json`，并由 CI 在 Linux / Windows x64 / Windows ARM64 与发布工作流上再次运行 `smoke:core:dist` 与 `contract:core:dist`。
+  - 对 `codemode-worker.js` 专项校验不含 `import.meta` 且外部静态 import/export（含压缩后无空格语法）仅限 Node 内置模块，防止破坏 `data:` URL Worker；
+  - 同步重算 `dist/agent-core-obf/manifest.json`，并在 `build-msi.mjs` 密封前及 CI 多平台上对 `dist/agent-core-obf` 再次运行 `smoke:core:dist` 与 `contract:core:dist`。
 - `scripts/core-dist.mjs` 对内置 Python `sitecustomize.py` 去除注释与空行，保留 `.py` 文件形态（遵循 PEP 3147，避免隔离模式不认裸 `.pyc`），并经 `python3 ast.parse` 回归验证语法完整。
 
 ### 4. M4：`core.dat` 密封 + Context-Aware N-API 加载器 + 单实例 PID 校验管道
 
-- **密封布局**：`resources/agent-core/` 在安装包中仅包含 `core.dat`（`PRCD` v1：Brotli + ChaCha20-Poly1305 按文件加密）、极简引导 `boot.mjs`、`primus_loader.node`（原生模式）与上游 `LICENSE`；磁盘上零明文 `.js`、`manifest.json` 与 `package.json`。
+- **密封布局**：`resources/agent-core/` 在安装包中仅包含 `core.dat`（`PRCD` v1：Brotli + ChaCha20-Poly1305 按文件加密，单条目明文上限 128 MiB、索引密文受限且可失败分配）、极简引导 `boot.mjs`、`primus_loader.node`（原生模式）与上游 `LICENSE`；磁盘上零明文 `.js`、`manifest.json` 与 `package.json`。
 - **Context-Aware Rust N-API 加载器（`apps/desktop/src-tauri/core-loader/`）与无 DLL 回退开关**：
-  - `primus_loader.node` 零第三方 N-API 依赖，进程级 `OnceLock<Arc<SealedCoreVfs>>` 存储密钥与索引，首次进入即按需解密单个文件，不将整包解进内存、不在 V8 堆暴露主密钥；支持同一进程内的 Worker Threads 复用，卸载时不销毁全局状态，消除句柄 UB。
+  - `primus_loader.node` 零第三方 N-API 依赖，进程级 `OnceLock<Arc<SealedCoreVfs>>` 存储密钥与索引，首次进入即按需解密单个文件，不将整包解进内存、不在 V8 堆暴露主密钥；支持同一进程内的 Worker Threads 复用，卸载时不销毁全局状态，消除句柄 UB。子进程管道控制对象 `pipeCtl` 仅在首次 `init()` 返回给 `boot.mjs` 闭包，不挂到模块公开 `exports`。
   - 若国内杀软对未签名 `.node` DLL 产生侧载误报，可通过 `build-msi.mjs --loader js`（或环境变量 `PRIMUS_CORE_LOADER=js`）即时切换至纯 JS `node:crypto` + `node:zlib` 密封加载回退方案（无需改 Rust 代码或重新设计协议）。
 - **完整虚拟文件系统与模块钩子（`scripts/core-vfs-runtime.cjs`）**：
-  - 引导钩子经 `node.exe --import file:///.../boot.mjs <虚拟入口>` 注入；同时挂接 `fs` / `fs/promises`（含 `module.syncBuiltinESMExports()`）、`Module._resolveFilename` 与 Node 24 `module.registerHooks`（`resolve` + `load`），支持 ESM、CJS、`require.resolve`（WASM 定位）与目录枚举；保持 `fs.readFileSync` 可写以兼容 `photon.ts`，并令 `existsSync(<coreRoot>/src)` 为 `false` 保持 Core 生产模式分支。
-- **单实例 PID 校验命名管道（`apps/desktop/src-tauri/src/sealed_pipe.rs`、`core-loader/src/pipe.rs`）**：
-  - `Primus.exe` 每次拉起 Core（含主会话、CLI 与 SSH 探针）前创建一次性命名管道（Windows：`CreateNamedPipeW` + `FILE_FLAG_FIRST_PIPE_INSTANCE` + `PIPE_REJECT_REMOTE_CLIENTS`；Linux：0600 Unix 域套接字），仅接受预设目标子进程 PID（Windows `GetNamedPipeClientProcessId` / Linux `SO_PEERCRED`）的一次连接，下发 32 字节原始主密钥后立即关闭句柄，彻底阻断抢占监听与旁路窃取。
-  - 子 Agent 进程（ADR 0025）：`core-vfs-runtime.cjs` 经不可枚举符号 `globalThis[Symbol.for("primus.sealed.subagentPipe")]` 暴露子管道分配器，`packages/extensions/src/subagent/` 在 `spawn` 时转发白名单 `--import` 并通过同一单实例 PID 校验机制向子 Core 进程交付密钥。
-- **静默升级句柄释放**：`Supervisor` 对 `node.exe`、`core.dat`、`boot.mjs`、`primus_loader.node` 校验编译期固化 SHA-256 后持有可释放只读句柄，在 `shutdown()`、`update_install` 与启动待装更新前显式释放，保证 WiX 静默升级顺利替换文件。
+  - 引导钩子经 `node.exe --import file:///.../boot.mjs <虚拟入口>` 注入；同时挂接 `fs` / `fs/promises`（含 `module.syncBuiltinESMExports()`）、`Module._resolveFilename` 与 Node 24 `module.registerHooks`（`resolve` + `load`，按调用方 `context.conditions` 区分 `import` / `require` 并严格遵循 `exports` 封装边界），支持 ESM（含 `?query` / `#hash`）、CJS、`require.resolve`（WASM 定位）与目录枚举；保持 `fs.readFileSync` 可写以兼容 `photon.ts`，并令 `existsSync(<coreRoot>/src)` 为 `false` 保持 Core 生产模式分支。
+- **单实例 PID 与内核进程句柄校验管道（`apps/desktop/src-tauri/src/sealed_pipe.rs`、`src/platform/sealed_pipe.rs`、`core-loader/src/pipe.rs`）**：
+  - `Primus.exe` 每次拉起 Core（含主会话、CLI、安装自检与 SSH 探针）前创建一次性管道（Windows：`CreateNamedPipeW` 双工 `PIPE_ACCESS_DUPLEX` + `FILE_FLAG_FIRST_PIPE_INSTANCE` + `PIPE_REJECT_REMOTE_CLIENTS` + 显式用户/SYSTEM DACL，共享截止时间等待客户端 1 字节确认 `0xA5`，不使用无界 `FlushFileBuffers`；Unix：`DataPaths::tmp_dir()` 下 `0600` Unix 域套接字并校验 `sun_path` 长度上限，满足约束 C2/C3），仅接受预期子进程 PID（Windows `GetNamedPipeClientProcessId` / Linux `SO_PEERCRED` / macOS `LOCAL_PEERPID`）的一次连接；非目标进程抢连仅断开该连接并继续监听至原截止时间，彻底阻断抢占监听、旁路窃取与本地抢连 DoS。
+  - 子 Agent 进程（ADR 0025）：`core-vfs-runtime.cjs` 在引导期捕获原始 `child_process.spawn` 并通过 `globalThis[Symbol.for("primus.sealed.subagentLauncher")]` 暴露受控启动器（严格校验可执行文件为 `process.execPath` 且入口为固定 `--import <bootUrl> <coreRoot>/rpc-entry.js`）；原生模式通过 `pipeCtl.bindVerifiedChild` 打开并持有子进程内核句柄（核验父进程 PID、创建时间与同 Node 映像），`--loader js` 回退模式由 `boot.mjs` 入口读取并立即销毁独立令牌 `PRIMUS_SEALED_IPC_TOKEN`，委托 `Primus.exe` `local_proxy` 的 `/internal/v1/sealed-pipe/*` 完成同等级别的内核 PID + 进程句柄校验。
+- **原子句柄锁定与静默升级释放**：`Supervisor` 先一次性打开所需全部资源（`node.exe`、`core.dat`、`boot.mjs`、`primus_loader.node`）只读句柄，再直接对已打开句柄计算并核验编译期固化 SHA-256（消除路径重开 TOCTOU 与部分失败残留锁），在 `shutdown()`、`update_install` 与启动待装更新前显式释放，保证 WiX 静默升级顺利替换文件。
 
 ## 否决的备选方案
 
@@ -81,4 +81,4 @@
 2. **开启 `javascript-obfuscator` `selfDefending: true` / `disableConsoleOutput: true`**：易触发 Windows Defender AMSI 与国内杀软恶意脚本特征，且 `disableConsoleOutput` 使用动态 `Function()` 违反应用 CSP，故全面禁用。
 3. **将加密前端 `include_bytes!` 内嵌进 `Primus.exe`**：会导致无签名主程序 PE 整体香农熵飙升、触发杀软启发式加壳误报，故改为独立外部资源 `resources/frontend.pak`。
 4. **UPX / 无签名 OLLVM 全量平坦化**：在无代码签名条件下误报率极高，直接违背零误报红线，故否决。
-5. **在 `Primus.exe` 中新增 `--smoke-rpc` 等运行期测试后门**：属于可被滥用的隐藏执行面，故否决；端到端测试改用仅限 CI 开启的编译期 Cargo feature `e2e-webdriver`，正式发布构建二进制中完全不存在该路径。
+5. **接受任意外部输入的 `--smoke-rpc` 后门或运行期环境变量开启 WebDriver**：可被外部调用方注入任意 RPC 指令或打开远程调试面，故否决。WebView2 端到端测试仅使用 CI 编译期 feature `e2e-webdriver`（正式发布二进制中不存在）；安装包冒烟正向校验（`scripts/msi-smoke.ps1`）仅使用零外部输入、不解锁 WebView2 的固定自检参数 `Primus.exe --verify-installed-core`（在临时子目录经标准 `SealedKeyPipe` 执行一次固定 `get_state` 探针后立即退出返回码）。

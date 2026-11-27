@@ -32,16 +32,21 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 use crate::builtin::{self, ZeroizingString};
+use crate::sealed_pipe::{SealedKeyPipe, ZeroizingKey};
 
 const CHAT_PREFIX: &str = "/chat/v1";
 const IMAGE_GENERATIONS_PATH: &str = "/image/v1/images/generations";
 const IMAGE_EDITS_PATH: &str = "/image/v1/images/edits";
 const SEARCH_PATH: &str = "/search/v1/web-search";
+const SEALED_PIPE_CREATE_PATH: &str = "/internal/v1/sealed-pipe/create";
+const SEALED_PIPE_ARM_PATH: &str = "/internal/v1/sealed-pipe/arm";
+const SEALED_PIPE_CANCEL_PATH: &str = "/internal/v1/sealed-pipe/cancel";
 
 const MAX_CHAT_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IMAGE_BODY_BYTES: usize = 96 * 1024 * 1024;
 const MAX_SEARCH_BODY_BYTES: usize = 1024 * 1024;
 const MAX_SEARCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_INTERNAL_BODY_BYTES: usize = 16 * 1024;
 
 const COOLDOWN_RATE_LIMIT: Duration = Duration::from_secs(60);
 const COOLDOWN_AUTH: Duration = Duration::from_secs(10 * 60);
@@ -53,6 +58,7 @@ type ProxyBody = BoxBody<Bytes, io::Error>;
 pub(crate) struct LocalProxyEndpoint {
     port: u16,
     token: Arc<String>,
+    sealed_ipc_token: Option<Arc<String>>,
 }
 
 impl fmt::Debug for LocalProxyEndpoint {
@@ -60,6 +66,7 @@ impl fmt::Debug for LocalProxyEndpoint {
         f.debug_struct("LocalProxyEndpoint")
             .field("port", &self.port)
             .field("token", &"<redacted>")
+            .field("sealed_ipc_token", &"<redacted>")
             .finish()
     }
 }
@@ -70,6 +77,7 @@ impl LocalProxyEndpoint {
         Self {
             port,
             token: Arc::new(token.to_owned()),
+            sealed_ipc_token: None,
         }
     }
 
@@ -88,6 +96,23 @@ impl LocalProxyEndpoint {
     pub(crate) fn token(&self) -> &str {
         &self.token
     }
+
+    /// 供密封 Core（尤其 `--loader js` 无原生 DLL 回退模式）调用薄壳 PID 校验密钥管道服务的回环地址与专用令牌。
+    pub(crate) fn sealed_ipc(&self) -> Option<(String, &str)> {
+        self.sealed_ipc_token.as_deref().map(|tok| {
+            (
+                format!("http://127.0.0.1:{}/internal/v1/sealed-pipe", self.port),
+                tok.as_str(),
+            )
+        })
+    }
+}
+
+/// 供主进程托管子 Agent 密封密钥管道（复用薄壳原生 PID + 内核进程句柄核验）的配置。
+pub(crate) struct SealedPipeIpcConfig {
+    pub(crate) core_key: ZeroizingKey,
+    pub(crate) tmp_dir: std::path::PathBuf,
+    pub(crate) expected_node_exe: Option<std::path::PathBuf>,
 }
 
 /// 代理上游配置（生产来自 `builtin`，单元测试可注入本地模拟服务）。
@@ -103,6 +128,7 @@ pub(crate) struct LocalProxyConfig {
     /// 搜索冷却时长（单测可调短）
     cooldown_rate_limit: Duration,
     cooldown_auth: Duration,
+    sealed_ipc: Option<SealedPipeIpcConfig>,
 }
 
 impl LocalProxyConfig {
@@ -126,7 +152,13 @@ impl LocalProxyConfig {
             no_proxy: false,
             cooldown_rate_limit: COOLDOWN_RATE_LIMIT,
             cooldown_auth: COOLDOWN_AUTH,
+            sealed_ipc: None,
         }
+    }
+
+    pub(crate) fn with_sealed_ipc(mut self, ipc: Option<SealedPipeIpcConfig>) -> Self {
+        self.sealed_ipc = ipc;
+        self
     }
 }
 
@@ -215,6 +247,13 @@ impl SearchKeyPool {
     }
 }
 
+struct SealedPipeBroker {
+    expected_auth: String,
+    cfg: SealedPipeIpcConfig,
+    next_id: std::sync::atomic::AtomicU64,
+    pending: Mutex<HashMap<u64, SealedKeyPipe>>,
+}
+
 struct ProxyState {
     expected_auth: String,
     chat_upstream: String,
@@ -226,6 +265,7 @@ struct ProxyState {
     chat_client: reqwest::Client,
     image_client: reqwest::Client,
     search_client: reqwest::Client,
+    sealed_broker: Option<SealedPipeBroker>,
 }
 
 /// 持有本地反向代理后台线程的生命周期；退出时调用 [`LocalProxy::shutdown`] 或 drop 自动回收。
@@ -236,8 +276,8 @@ pub(crate) struct LocalProxy {
 }
 
 impl LocalProxy {
-    pub(crate) fn start() -> io::Result<Self> {
-        Self::start_with_config(LocalProxyConfig::builtin())
+    pub(crate) fn start(sealed_ipc: Option<SealedPipeIpcConfig>) -> io::Result<Self> {
+        Self::start_with_config(LocalProxyConfig::builtin().with_sealed_ipc(sealed_ipc))
     }
 
     pub(crate) fn start_with_config(config: LocalProxyConfig) -> io::Result<Self> {
@@ -251,7 +291,10 @@ impl LocalProxy {
         }
         let build_client =
             |timeout: Option<Duration>, tls12_only: bool| -> io::Result<reqwest::Client> {
-                let mut b = reqwest::Client::builder().connect_timeout(Duration::from_secs(30));
+                // 严禁跟随上游重定向（防止 307/308 把对话/图片正文转发到批准源之外）
+                let mut b = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(30))
+                    .redirect(reqwest::redirect::Policy::none());
                 if let Some(t) = timeout {
                     b = b.timeout(t);
                 }
@@ -266,6 +309,20 @@ impl LocalProxy {
         let chat_client = build_client(None, false)?;
         let image_client = build_client(Some(Duration::from_secs(185)), false)?;
         let search_client = build_client(Some(Duration::from_secs(25)), true)?;
+
+        let (sealed_ipc_token, sealed_broker) = match config.sealed_ipc {
+            Some(ipc_cfg) => {
+                let ipc_tok = generate_session_token()?;
+                let broker = SealedPipeBroker {
+                    expected_auth: format!("Bearer {ipc_tok}"),
+                    cfg: ipc_cfg,
+                    next_id: std::sync::atomic::AtomicU64::new(1),
+                    pending: Mutex::new(HashMap::new()),
+                };
+                (Some(Arc::new(ipc_tok)), Some(broker))
+            }
+            None => (None, None),
+        };
 
         let expected_auth = format!("Bearer {token}");
         let state = Arc::new(ProxyState {
@@ -283,6 +340,7 @@ impl LocalProxy {
             chat_client,
             image_client,
             search_client,
+            sealed_broker,
         });
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -335,6 +393,7 @@ impl LocalProxy {
             endpoint: LocalProxyEndpoint {
                 port,
                 token: Arc::new(token),
+                sealed_ipc_token,
             },
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             thread: Mutex::new(Some(handle)),
@@ -489,13 +548,20 @@ async fn read_body_limited(body: Incoming, limit: usize) -> Result<Bytes, Status
 }
 
 async fn handle_request(state: Arc<ProxyState>, req: Request<Incoming>) -> Response<ProxyBody> {
-    if !check_auth(req.headers(), &state.expected_auth) {
-        return error_response(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-
     let path = req.uri().path().to_owned();
     if has_unsafe_path_chars(&path) {
         return error_response(StatusCode::FORBIDDEN, "forbidden path");
+    }
+
+    if matches!(
+        path.as_str(),
+        SEALED_PIPE_CREATE_PATH | SEALED_PIPE_ARM_PATH | SEALED_PIPE_CANCEL_PATH
+    ) {
+        return handle_sealed_pipe_ipc(&state, req, &path).await;
+    }
+
+    if !check_auth(req.headers(), &state.expected_auth) {
+        return error_response(StatusCode::UNAUTHORIZED, "unauthorized");
     }
 
     if let Some(subpath) = path.strip_prefix(CHAT_PREFIX)
@@ -520,6 +586,112 @@ async fn handle_request(state: Arc<ProxyState>, req: Request<Incoming>) -> Respo
     }
 
     error_response(StatusCode::NOT_FOUND, "not found")
+}
+
+async fn handle_sealed_pipe_ipc(
+    state: &ProxyState,
+    req: Request<Incoming>,
+    path: &str,
+) -> Response<ProxyBody> {
+    let Some(ref broker) = state.sealed_broker else {
+        return error_response(StatusCode::NOT_FOUND, "not found");
+    };
+    if !check_auth(req.headers(), &broker.expected_auth) {
+        return error_response(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if req.method() != Method::POST {
+        return error_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let body = match read_body_limited(req.into_body(), MAX_INTERNAL_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(status) => return error_response(status, "request body too large"),
+    };
+
+    match path {
+        SEALED_PIPE_CREATE_PATH => {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(broker.cfg.core_key.as_bytes());
+            match SealedKeyPipe::create(key, &broker.cfg.tmp_dir) {
+                Ok(pipe) => {
+                    let pipe_name = pipe.pipe_name().to_owned();
+                    let id = broker
+                        .next_id
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    broker
+                        .pending
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(id, pipe);
+                    let resp_json = serde_json::json!({ "id": id, "pipeName": pipe_name });
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(http::header::CONTENT_TYPE, "application/json")
+                        .body(full_body(resp_json.to_string()))
+                        .unwrap()
+                }
+                Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "pipe create failed"),
+            }
+        }
+        SEALED_PIPE_ARM_PATH => {
+            let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                return error_response(StatusCode::BAD_REQUEST, "invalid json");
+            };
+            let Some(id) = parsed.get("id").and_then(serde_json::Value::as_u64) else {
+                return error_response(StatusCode::BAD_REQUEST, "missing id");
+            };
+            let Some(child_pid) = parsed
+                .get("childPid")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+            else {
+                return error_response(StatusCode::BAD_REQUEST, "missing childPid");
+            };
+            let Some(parent_pid) = parsed
+                .get("parentPid")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+            else {
+                return error_response(StatusCode::BAD_REQUEST, "missing parentPid");
+            };
+            let pipe = broker
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&id);
+            let Some(pipe) = pipe else {
+                return error_response(StatusCode::NOT_FOUND, "unknown slot");
+            };
+            match pipe.arm_verified_child(
+                child_pid,
+                parent_pid,
+                broker.cfg.expected_node_exe.as_deref(),
+            ) {
+                Ok(()) => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(full_body(r#"{"ok":true}"#))
+                    .unwrap(),
+                Err(_) => error_response(StatusCode::FORBIDDEN, "child verification failed"),
+            }
+        }
+        SEALED_PIPE_CANCEL_PATH => {
+            if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body)
+                && let Some(id) = parsed.get("id").and_then(serde_json::Value::as_u64)
+            {
+                broker
+                    .pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&id);
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(full_body(r#"{"ok":true}"#))
+                .unwrap()
+        }
+        _ => error_response(StatusCode::NOT_FOUND, "not found"),
+    }
 }
 
 async fn forward_chat(
@@ -606,28 +778,43 @@ fn is_retryable_search_code(code: u16) -> bool {
     matches!(code, 401 | 403 | 429 | 500..=599)
 }
 
-/// 检查 LangSearch 200 响应的业务码：返回 `Some(retry_code)` 表示应换下一把密钥重试。
-fn inspect_search_json_retry(bytes: &[u8]) -> Option<Option<u16>> {
+fn business_code(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.trim().parse::<u64>().ok())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchOutcome {
+    /// HTTP 200 且业务码 200、`data` 为对象：可清除当前密钥冷却
+    Success,
+    /// 可重试错误或响应结构异常：记录失败并尝试下一把密钥
+    Retry(Option<u16>),
+    /// 不可重试业务错误（如业务码 400）：直接原样返回，但不得清除该密钥已有的冷却
+    NonRetryableError,
+}
+
+/// 检查 LangSearch 200 响应的业务码（兼容数字与数字字符串）。
+fn inspect_search_json_retry(bytes: &[u8]) -> SearchOutcome {
     let parsed = match serde_json::from_slice::<serde_json::Value>(bytes) {
         Ok(v) if v.is_object() => v,
-        _ => return Some(None),
+        _ => return SearchOutcome::Retry(None),
     };
-    if let Some(code) = parsed.get("code").and_then(serde_json::Value::as_u64) {
-        let code_u16 = u16::try_from(code).unwrap_or(500);
-        if code_u16 != 200 {
-            return if is_retryable_search_code(code_u16) {
-                Some(Some(code_u16))
-            } else {
-                None
-            };
-        }
-    } else {
-        return Some(None);
+    let Some(code) = parsed.get("code").and_then(business_code) else {
+        return SearchOutcome::Retry(None);
+    };
+    let code_u16 = u16::try_from(code).unwrap_or(500);
+    if code_u16 != 200 {
+        return if is_retryable_search_code(code_u16) {
+            SearchOutcome::Retry(Some(code_u16))
+        } else {
+            SearchOutcome::NonRetryableError
+        };
     }
     if !parsed.get("data").is_some_and(serde_json::Value::is_object) {
-        return Some(None);
+        return SearchOutcome::Retry(None);
     }
-    None
+    SearchOutcome::Success
 }
 
 async fn read_reqwest_capped(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, ()> {
@@ -714,13 +901,18 @@ async fn forward_search(state: &ProxyState, req: Request<Incoming>) -> Response<
             }
         };
 
-        if let Some(retry_code) = inspect_search_json_retry(&payload) {
-            state.search_pool.fail(idx, retry_code);
-            last_failure = Some((status, Bytes::from(payload), ct));
-            continue;
+        match inspect_search_json_retry(&payload) {
+            SearchOutcome::Retry(retry_code) => {
+                state.search_pool.fail(idx, retry_code);
+                last_failure = Some((status, Bytes::from(payload), ct));
+                continue;
+            }
+            SearchOutcome::Success => {
+                state.search_pool.ok(idx, stamp);
+            }
+            SearchOutcome::NonRetryableError => {}
         }
 
-        state.search_pool.ok(idx, stamp);
         let mut builder = Response::builder().status(status);
         builder = builder.header(
             http::header::CONTENT_TYPE,
@@ -835,6 +1027,7 @@ mod tests {
             no_proxy: true,
             cooldown_rate_limit: Duration::from_secs(60),
             cooldown_auth: Duration::from_secs(600),
+            sealed_ipc: None,
         })
         .unwrap();
         let ep = proxy.endpoint();
@@ -927,6 +1120,7 @@ mod tests {
             no_proxy: true,
             cooldown_rate_limit: Duration::from_secs(60),
             cooldown_auth: Duration::from_secs(600),
+            sealed_ipc: None,
         })
         .unwrap();
         let ep = proxy.endpoint();
@@ -986,6 +1180,7 @@ mod tests {
             no_proxy: true,
             cooldown_rate_limit: Duration::from_secs(60),
             cooldown_auth: Duration::from_secs(600),
+            sealed_ipc: None,
         })
         .unwrap();
         let ep = proxy.endpoint();
@@ -1051,6 +1246,7 @@ mod tests {
             no_proxy: true,
             cooldown_rate_limit: Duration::from_secs(60),
             cooldown_auth: Duration::from_secs(600),
+            sealed_ipc: None,
         })
         .unwrap();
         let ep = proxy.endpoint();
@@ -1091,5 +1287,245 @@ mod tests {
                 "Bearer search-key-2".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn does_not_follow_upstream_redirects() {
+        let evil_hits = Arc::new(AtomicUsize::new(0));
+        let evil_clone = evil_hits.clone();
+        let evil_target = spawn_mock_upstream(move |_req| {
+            evil_clone.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(full_body("leaked"))
+                .unwrap()
+        });
+        let redirect_loc = format!("{}/collect", evil_target.addr);
+        let upstream = spawn_mock_upstream(move |_req| {
+            Response::builder()
+                .status(StatusCode::TEMPORARY_REDIRECT)
+                .header(http::header::LOCATION, &redirect_loc)
+                .body(full_body(""))
+                .unwrap()
+        });
+
+        let proxy = LocalProxy::start_with_config(LocalProxyConfig {
+            chat_upstream: format!("{}/v1", upstream.addr),
+            chat_key: ZeroizingString::new("real-chat-key".into()),
+            image_upstream: String::new(),
+            image_key: ZeroizingString::new(String::new()),
+            search_upstream: String::new(),
+            search_keys: vec![],
+            no_proxy: true,
+            cooldown_rate_limit: Duration::from_secs(60),
+            cooldown_auth: Duration::from_secs(600),
+            sealed_ipc: None,
+        })
+        .unwrap();
+        let ep = proxy.endpoint();
+
+        run_async(async {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+            let resp = client
+                .post(format!("{}/responses", ep.chat_base_url()))
+                .header("Authorization", format!("Bearer {}", ep.token()))
+                .body(r#"{"secret_prompt":true}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+        });
+        assert_eq!(evil_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn search_parses_string_codes_and_preserves_cooldown_on_non_retryable_400() {
+        assert_eq!(
+            inspect_search_json_retry(br#"{"code":"429","msg":"rate limit"}"#),
+            SearchOutcome::Retry(Some(429))
+        );
+        assert_eq!(
+            inspect_search_json_retry(br#"{"code":"200","data":{}}"#),
+            SearchOutcome::Success
+        );
+        assert_eq!(
+            inspect_search_json_retry(br#"{"code":400,"msg":"bad query"}"#),
+            SearchOutcome::NonRetryableError
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let upstream = spawn_mock_upstream(move |_req| {
+            let n = calls_clone.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // 第 1 次：字符串业务码 "429"，使唯一密钥进入冷却
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(full_body(r#"{"code":"429","msg":"limit"}"#))
+                    .unwrap()
+            } else {
+                // 第 2 次：全部冷却时仍会尝试，返回 HTTP 200 + 业务码 400（不可重试错误）
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(full_body(r#"{"code":400,"msg":"bad query"}"#))
+                    .unwrap()
+            }
+        });
+
+        let pool = SearchKeyPool::new(
+            vec![ZeroizingString::new("k1".into())],
+            Duration::from_secs(300),
+            Duration::from_secs(600),
+        );
+        // 验证冷却状态：先触发一次 429，再确认 400 不会清除 cooldown
+        pool.fail(0, Some(429));
+        assert!(pool.state.lock().unwrap().cooldown.contains_key(&0));
+
+        let proxy = LocalProxy::start_with_config(LocalProxyConfig {
+            chat_upstream: String::new(),
+            chat_key: ZeroizingString::new(String::new()),
+            image_upstream: String::new(),
+            image_key: ZeroizingString::new(String::new()),
+            search_upstream: format!("{}/v1", upstream.addr),
+            search_keys: vec![ZeroizingString::new("only-key".into())],
+            no_proxy: true,
+            cooldown_rate_limit: Duration::from_secs(300),
+            cooldown_auth: Duration::from_secs(600),
+            sealed_ipc: None,
+        })
+        .unwrap();
+        let ep = proxy.endpoint();
+
+        run_async(async {
+            let client = test_client();
+            let r1 = client
+                .post(format!("{}/web-search", ep.search_base_url()))
+                .header("Authorization", format!("Bearer {}", ep.token()))
+                .body(r#"{"query":"a"}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r1.status(), StatusCode::OK);
+            let b1: serde_json::Value = r1.json().await.unwrap();
+            assert_eq!(b1["code"], "429");
+
+            let r2 = client
+                .post(format!("{}/web-search", ep.search_base_url()))
+                .header("Authorization", format!("Bearer {}", ep.token()))
+                .body(r#"{"query":"b"}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r2.status(), StatusCode::OK);
+            let b2: serde_json::Value = r2.json().await.unwrap();
+            assert_eq!(b2["code"], 400);
+        });
+    }
+
+    #[test]
+    fn sealed_pipe_ipc_isolates_token_and_verifies_real_child_process() {
+        let tmp = std::env::temp_dir().join(format!("p-ipc-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let self_exe = std::env::current_exe().unwrap();
+        let core_key = [0x77u8; 32];
+
+        let proxy = LocalProxy::start_with_config(
+            LocalProxyConfig {
+                chat_upstream: String::new(),
+                chat_key: ZeroizingString::new(String::new()),
+                image_upstream: String::new(),
+                image_key: ZeroizingString::new(String::new()),
+                search_upstream: String::new(),
+                search_keys: vec![],
+                no_proxy: true,
+                cooldown_rate_limit: Duration::from_secs(60),
+                cooldown_auth: Duration::from_secs(600),
+                sealed_ipc: None,
+            }
+            .with_sealed_ipc(Some(SealedPipeIpcConfig {
+                core_key: ZeroizingKey::new(core_key),
+                tmp_dir: tmp.clone(),
+                expected_node_exe: Some(self_exe.clone()),
+            })),
+        )
+        .unwrap();
+        let ep = proxy.endpoint();
+        let (ipc_base, ipc_tok) = ep.sealed_ipc().unwrap();
+        let ipc_tok = ipc_tok.to_owned();
+
+        run_async(async {
+            let client = test_client();
+            // 普通代理 token 不得访问内部密钥管道服务
+            let unauth = client
+                .post(format!("{ipc_base}/create"))
+                .header("Authorization", format!("Bearer {}", ep.token()))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+            // 专用 IPC token 创建槽位，但拒绝绑定非子进程 PID
+            let created: serde_json::Value = client
+                .post(format!("{ipc_base}/create"))
+                .header("Authorization", format!("Bearer {ipc_tok}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let bad_arm = client
+                .post(format!("{ipc_base}/arm"))
+                .header("Authorization", format!("Bearer {ipc_tok}"))
+                .json(&serde_json::json!({
+                    "id": created["id"],
+                    "childPid": std::process::id(),
+                    "parentPid": std::process::id(),
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad_arm.status(), StatusCode::FORBIDDEN);
+
+            // 真实新拉起的同映像子进程可通过核验
+            let created2: serde_json::Value = client
+                .post(format!("{ipc_base}/create"))
+                .header("Authorization", format!("Bearer {ipc_tok}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let mut child = std::process::Command::new(&self_exe)
+                .arg("--exact")
+                .arg("__nonexistent_test_filter_for_proxy_ipc__")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let ok_arm = client
+                .post(format!("{ipc_base}/arm"))
+                .header("Authorization", format!("Bearer {ipc_tok}"))
+                .json(&serde_json::json!({
+                    "id": created2["id"],
+                    "childPid": child.id(),
+                    "parentPid": std::process::id(),
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ok_arm.status(), StatusCode::OK);
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        proxy.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

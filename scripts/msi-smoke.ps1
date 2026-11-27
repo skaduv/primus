@@ -449,8 +449,8 @@ if ($webView2Before) {
   Assert-True ($null -ne $after) "引导后 WebView2 运行时已安装（$after）"
 }
 
-# ---- 5. 密封 Core 安全验收：脱离 Primus.exe 无密钥管道时独立启动必须失败 ----
-Write-Step '密封 Core 独立解包拦截验收（无 Primus.exe 密钥管道必须失败）'
+# ---- 5. 密封 Core 双向验收：无密钥管道独立启动必须失败 + 经 Primus.exe 正常密钥管道 get_state 正向 RPC 必须成功 ----
+Write-Step '密封 Core 独立解包拦截与 Primus.exe 正常密钥管道 get_state 正向 RPC 验收'
 $bootUrl = ([Uri](Join-Path $coreDir 'boot.mjs')).AbsoluteUri
 $virtualEntry = Join-Path $coreDir 'rpc-entry.js'
 $savedPipe = $env:PRIMUS_CORE_PIPE
@@ -466,6 +466,22 @@ try {
   if ($null -eq $savedPipe) { Remove-Item Env:PRIMUS_CORE_PIPE -ErrorAction SilentlyContinue } else { $env:PRIMUS_CORE_PIPE = $savedPipe }
 }
 Assert-True ($standaloneExit -ne 0) "脱离 Primus.exe 无密钥管道时独立启动密封 Core 被拒（退出码 $standaloneExit）"
+
+$verifyDataDir = Join-Path $LogDir "verify-core-data-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+$ErrorActionPreference = 'Continue'
+try {
+  $verifyOut = & $mainExe '--verify-installed-core' "--data-dir=$verifyDataDir" 2>&1
+  $verifyExit = $LASTEXITCODE
+} finally {
+  $ErrorActionPreference = $prevEap
+  $global:LASTEXITCODE = 0
+  Remove-Item -LiteralPath $verifyDataDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+if ($verifyExit -ne 0) {
+  Write-Host "---- Primus.exe --verify-installed-core 输出 ----" -ForegroundColor Red
+  $verifyOut | ForEach-Object { Write-Host $_ }
+}
+Assert-True ($verifyExit -eq 0) "经 Primus.exe 正常密钥管道启动安装后 Core 并完成 get_state 正向 RPC 校验（退出码 $verifyExit）"
 
 if ($ExtraChecks) {
   Write-Step "附加检查：$ExtraChecks"

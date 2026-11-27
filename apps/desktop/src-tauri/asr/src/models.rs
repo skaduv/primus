@@ -6,7 +6,7 @@
 
 use std::sync::LazyLock;
 
-use crate::sealed::{IDX_ASR_MODELS_BASE, decode_asr_string};
+use crate::sealed::{build_models, decode_asr_string};
 
 /// 模型走的接口。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,42 +48,13 @@ pub struct Model {
     pub supports_vocabulary: bool,
 }
 
-fn leak_model_id(offset: usize) -> &'static str {
-    let decoded = decode_asr_string(IDX_ASR_MODELS_BASE + offset);
+fn leak_model_id(table_index: usize) -> &'static str {
+    let decoded = decode_asr_string(table_index);
     Box::leak(decoded.as_str().to_owned().into_boxed_str())
 }
 
-fn m(
-    offset: usize,
-    protocol: Protocol,
-    sample_rate: u32,
-    quota: Quota,
-    supports_vocabulary: bool,
-) -> Model {
-    Model {
-        id: leak_model_id(offset),
-        protocol,
-        sample_rate,
-        quota,
-        supports_vocabulary,
-    }
-}
-
-/// 使用顺序（第一款可用的先用，额度用完或出错换下一款）。
-pub static MODELS: LazyLock<[Model; 10]> = LazyLock::new(|| {
-    [
-        m(0, Protocol::Realtime, 16_000, Quota::OneOff, false),
-        m(1, Protocol::Duplex, 16_000, Quota::OneOff, false),
-        m(2, Protocol::Duplex, 16_000, Quota::OneOff, true),
-        m(3, Protocol::Duplex, 16_000, Quota::OneOff, true),
-        m(4, Protocol::Compatible, 16_000, Quota::OneOff, false),
-        m(5, Protocol::Multimodal, 16_000, Quota::OneOff, true),
-        m(6, Protocol::Multimodal, 16_000, Quota::OneOff, true),
-        m(7, Protocol::Duplex, 16_000, Quota::Monthly, false),
-        m(8, Protocol::Duplex, 8_000, Quota::OneOff, false),
-        m(9, Protocol::Duplex, 8_000, Quota::Monthly, false),
-    ]
-});
+/// 使用顺序（第一款可用的先用，额度用完或出错换下一款）；ID 与参数均由 `asr/build.rs` 同一份规格表生成。
+pub static MODELS: LazyLock<[Model; 10]> = LazyLock::new(|| build_models(leak_model_id));
 
 /// 整段识别的模型一次最多 5 分钟：留出余量，超过 280 秒的录音跳过这些模型
 pub const BATCH_MAX_SECONDS: usize = 280;

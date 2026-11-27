@@ -20,7 +20,17 @@ pub const INDEX_AAD: &[u8] = b"PRCD1:INDEX";
 pub const ENTRY_AAD_PREFIX: &[u8] = b"PRCD1:";
 const AEAD_TAG_LEN: usize = 16;
 const MAX_INDEX_PLAIN_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INDEX_CIPHER_BYTES: usize = MAX_INDEX_PLAIN_BYTES + AEAD_TAG_LEN + 4096;
 const MAX_ENTRY_PLAIN_BYTES: usize = 128 * 1024 * 1024;
+const MAX_ENTRY_CIPHER_BYTES: usize = MAX_ENTRY_PLAIN_BYTES + AEAD_TAG_LEN + 4096;
+
+fn alloc_zeroed_buf(len: usize, label: &str) -> Result<Vec<u8>, String> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)
+        .map_err(|_| format!("{label}内存分配失败（{len} 字节）"))?;
+    v.resize(len, 0);
+    Ok(v)
+}
 
 /// 32 字节主密钥封装：析构时以 volatile 写零擦除。
 pub struct ZeroizingKey([u8; 32]);
@@ -105,6 +115,7 @@ impl SealedCoreVfs {
             .ok_or_else(|| "密封内核索引偏移溢出".to_owned())?;
         if index_offset < CORE_HEADER_LEN as u64
             || (index_cipher_len as usize) < AEAD_TAG_LEN
+            || (index_cipher_len as usize) > MAX_INDEX_CIPHER_BYTES
             || index_end > file_len
         {
             return Err("密封内核索引范围无效".to_owned());
@@ -114,7 +125,7 @@ impl SealedCoreVfs {
             .map_err(|_| "初始化密封内核密钥失败".to_owned())?;
         let aead_key = LessSafeKey::new(unbound);
 
-        let mut index_buf = vec![0u8; index_cipher_len as usize];
+        let mut index_buf = alloc_zeroed_buf(index_cipher_len as usize, "密封内核索引")?;
         read_exact_at(&file, index_offset, &mut index_buf)
             .map_err(|e| format!("读取密封内核索引失败: {e}"))?;
         let index_compressed = aead_key
@@ -186,7 +197,7 @@ impl SealedCoreVfs {
         let Some(entry) = self.files.get(&norm) else {
             return Ok(None);
         };
-        let mut cipher_buf = vec![0u8; entry.cipher_len as usize];
+        let mut cipher_buf = alloc_zeroed_buf(entry.cipher_len as usize, "密封内核条目")?;
         read_exact_at(&self.file, entry.offset, &mut cipher_buf)
             .map_err(|e| format!("读取密封内核条目失败: {e}"))?;
 
@@ -324,6 +335,7 @@ fn parse_index(data: &[u8], index_offset: u64) -> Result<ParsedIndex, String> {
             .ok_or_else(|| "密封内核条目偏移溢出".to_owned())?;
         if offset < CORE_HEADER_LEN as u64
             || (cipher_len as usize) < AEAD_TAG_LEN
+            || (cipher_len as usize) > MAX_ENTRY_CIPHER_BYTES
             || end > index_offset
             || (plain_len as usize) > MAX_ENTRY_PLAIN_BYTES
         {
@@ -556,5 +568,28 @@ mod tests {
         std::fs::write(&dat_path, &dat).unwrap();
         let vfs = SealedCoreVfs::open(&dat_path, key).unwrap();
         assert!(vfs.read("rpc-entry.js").is_err());
+
+        // 超出索引密文上限的头部必须在分配缓冲区前作为归档错误拒绝
+        let mut fake_header = [0u8; CORE_HEADER_LEN];
+        fake_header[0..4].copy_from_slice(CORE_MAGIC);
+        fake_header[4..8].copy_from_slice(&CORE_VERSION.to_le_bytes());
+        fake_header[8..16].copy_from_slice(&(CORE_HEADER_LEN as u64).to_le_bytes());
+        let huge_cipher = (MAX_INDEX_CIPHER_BYTES as u32) + 64;
+        fake_header[16..20].copy_from_slice(&huge_cipher.to_le_bytes());
+        let sparse_path = dir.0.join("oversized.dat");
+        let f = File::create(&sparse_path).unwrap();
+        f.set_len((CORE_HEADER_LEN as u64) + u64::from(huge_cipher))
+            .unwrap();
+        drop(f);
+        {
+            use std::io::Write;
+            let mut wf = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&sparse_path)
+                .unwrap();
+            wf.write_all(&fake_header).unwrap();
+        }
+        let err = SealedCoreVfs::open(&sparse_path, key).err().unwrap();
+        assert!(err.contains("索引范围无效"), "unexpected err: {err}");
     }
 }

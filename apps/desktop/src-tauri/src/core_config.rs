@@ -65,7 +65,7 @@ pub(crate) fn models_json(
 /// 由渠道生成 Core 的 `models.json` 内容与模型摘要：`endpoint` 返回 `Some((baseUrl, apiKey))` 时收录该渠道。
 fn models_json_with_endpoint(
     store: &ProviderStore,
-    endpoint: impl Fn(&Provider) -> Option<(String, String)>,
+    mut endpoint: impl FnMut(&Provider) -> Option<(String, String)>,
 ) -> (String, Vec<ModelSummary>) {
     let mut out = Map::new();
     let mut summaries = Vec::new();
@@ -352,20 +352,28 @@ pub(crate) fn apply_with_proxy(
     exe: &Path,
     proxy: Option<&LocalProxyEndpoint>,
 ) -> io::Result<Vec<ModelSummary>> {
-    // 先确认路径能安全写进命令（与渠道无关），再逐个生成
-    secret_command(exe, "check")?;
+    let mut cmd_err: Option<io::Error> = None;
     let (text, models) = models_json_with_endpoint(store, |p| {
         let vault_has_key = matches!(vault.get(&providers::secret_name(&p.id)), Ok(Some(_)));
         if is_pristine_builtin(p) && !vault_has_key {
             return proxy.map(|ep| (ep.chat_base_url(), PROXY_TOKEN_REF.to_owned()));
         }
-        vault_has_key.then(|| {
-            (
-                p.base_url.clone(),
-                secret_command(exe, &p.id).unwrap_or_default(),
-            )
-        })
+        if !vault_has_key {
+            return None;
+        }
+        match secret_command(exe, &p.id) {
+            Ok(cmd) => Some((p.base_url.clone(), cmd)),
+            Err(e) => {
+                if cmd_err.is_none() {
+                    cmd_err = Some(e);
+                }
+                None
+            }
+        }
     });
+    if let Some(e) = cmd_err {
+        return Err(e);
+    }
     write_if_changed(&core_dir.join(MODELS_FILE), &text)?;
     let keep = current_default(core_dir).is_some_and(|key| models.iter().any(|m| m.key == key));
     if !keep {
@@ -587,11 +595,13 @@ impl ModelConfigState {
         {
             eprintln!("[core_config] 删除旧版内置令牌失败：{e}");
         }
+        // 无论内置渠道当前是否启用、改名或已移除，启动时都清理保险库中已知的当前/历史内置密钥
+        // （保留用户自行填入的非内置自定义密钥，且不改变渠道启用状态）。
+        if let Err(e) = purge_builtin_vault_key(&vault, crate::builtin::SEED_PROVIDER_ID) {
+            eprintln!("[core_config] 清理旧版内置渠道密钥失败：{e}");
+        }
         if !self.providers_file.exists() {
             let provider = crate::builtin::seed_provider();
-            if let Err(e) = purge_builtin_vault_key(&vault, &provider.id) {
-                eprintln!("[core_config] 清理旧版内置渠道密钥失败：{e}");
-            }
             let store = ProviderStore {
                 providers: vec![provider],
                 ..ProviderStore::default()
@@ -629,13 +639,7 @@ impl ModelConfigState {
             }
         }
         let provider = &store.providers[index];
-        if !is_pristine_builtin(provider) {
-            return false;
-        }
-        if let Err(e) = purge_builtin_vault_key(&vault, &provider.id) {
-            eprintln!("[core_config] 清理旧版内置渠道密钥失败：{e}");
-        }
-        true
+        is_pristine_builtin(provider)
     }
 
     /// 重新读取 `providers.json` 并生成 Core 配置（启动时与 `models_refresh`）。失败时记录原因，不影响 App 启动。
@@ -1911,6 +1915,92 @@ mod tests {
             .unwrap();
         // 注册时先推送一次当前配置
         assert_eq!(*seen.lock().unwrap(), [0, 0, 1]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disabled_builtin_provider_purges_known_builtin_vault_key_but_keeps_custom_key() {
+        let (root, state) = state("disabled-builtin-purge");
+        fs::create_dir_all(root.join("app")).unwrap();
+        let mut disabled = crate::builtin::seed_provider();
+        disabled.enabled = false;
+        ProviderStore {
+            providers: vec![disabled],
+            ..ProviderStore::default()
+        }
+        .save(&root.join("app").join(PROVIDERS_FILE))
+        .unwrap();
+
+        let vault = Vault::new(&root.join("vault"));
+        let secret_id = providers::secret_name(crate::builtin::SEED_PROVIDER_ID);
+        vault
+            .set(&secret_id, crate::builtin::api_key().as_str())
+            .unwrap();
+        assert!(!state.prepare_builtin());
+        assert_eq!(vault.get(&secret_id).unwrap(), None);
+        let reloaded = ProviderStore::load(&root.join("app").join(PROVIDERS_FILE))
+            .unwrap()
+            .unwrap();
+        assert!(!reloaded.providers[0].enabled);
+
+        // 用户自定义密钥不被清理，且渠道仍保持停用
+        vault.set(&secret_id, "sk-user-custom-9999").unwrap();
+        assert!(!state.prepare_builtin());
+        assert_eq!(
+            vault.get(&secret_id).unwrap().as_deref(),
+            Some("sk-user-custom-9999")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dollar_exe_path_allows_local_proxy_builtin_and_rejects_secret_command_provider() {
+        let root = temp_dir("dollar-exe");
+        let core_dir = root.join("core");
+        let vault = Vault::new(&root.join("vault"));
+        let dollar_exe = Path::new("/opt/$primus/Primus.exe");
+        let proxy = LocalProxyEndpoint::fake_for_test(43123, "tok-abc");
+
+        let mut builtin_p = crate::builtin::seed_provider();
+        builtin_p.models = vec![model("m1")];
+        let store_only_builtin = ProviderStore {
+            providers: vec![builtin_p],
+            ..ProviderStore::default()
+        };
+        let models = apply_with_proxy(
+            &store_only_builtin,
+            &core_dir,
+            &vault,
+            dollar_exe,
+            Some(&proxy),
+        )
+        .expect("仅启用走本地代理的内置渠道时不应因 $ 路径拒绝生成");
+        assert_eq!(models.len(), 1);
+
+        // 一旦有走保险库取密钥命令的启用渠道，仍须报路径校验错误
+        vault.set("provider:user-gw", "sk-user-1111").unwrap();
+        let user_p = Provider {
+            id: "user-gw".into(),
+            name: "User GW".into(),
+            api: Api::OpenAiResponses,
+            base_url: "https://gw.example/v1".into(),
+            enabled: true,
+            models: vec![model("u1")],
+        };
+        let store_with_user = ProviderStore {
+            providers: vec![user_p],
+            ..ProviderStore::default()
+        };
+        assert!(
+            apply_with_proxy(
+                &store_with_user,
+                &core_dir,
+                &vault,
+                dollar_exe,
+                Some(&proxy)
+            )
+            .is_err()
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

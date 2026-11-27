@@ -285,19 +285,7 @@ jobs:
       - name: 平台边界检查
         run: pnpm check:tauri-imports
 
-      # M3（ADR 0028）：明文审计通过后再做分级 AST 混淆，并在内置 node.exe 上复验冒烟与契约测试（含子 Agent）
-      - name: Agent Core 与第一方扩展分级混淆（dist/agent-core-obf）
-        run: node scripts/obfuscate-core.mjs
-      - name: 混淆后 Agent Core RPC 冒烟（dist/runtime/node.exe + dist/agent-core-obf）
-        env:
-          PRIMUS_CORE_DIST_DIR: dist/agent-core-obf
-        run: pnpm smoke:core:dist
-      - name: 混淆后 Agent Core RPC 契约测试（dist/runtime/node.exe + dist/agent-core-obf）
-        env:
-          PRIMUS_CORE_DIST_DIR: dist/agent-core-obf
-        run: pnpm contract:core:dist
-
-      # 第 3.3.1 节、ADR 0028：混淆密封前端（frontend.pak）与 Core（core.dat）→ tauri build --no-bundle 编译 Primus.exe、
+      # 第 3.3.1 节、ADR 0028：build-msi.mjs 内统一执行混淆前端 → 密封 frontend.pak → 混淆 Core → 冒烟与契约复验同一混淆产物 → 密封 core.dat →
       # cargo build 编译更新服务 PrimusUpdate.exe → wix build（WiX 7，-culture zh-CN，bindpath app/core/runtime/frontend）。
       # 不做 Authenticode 代码签名（ADR 0007）；updater 签名用一次性密钥（PRIMUS_REQUIRE_UPDATER_SIGNING=1）。
       # x64 CI 额外开启编译期开关 --e2e-webdriver 以兼容 tauri-driver / msedgedriver；release.yml 严禁开启，
@@ -494,18 +482,6 @@ jobs:
 
       - name: 构建第一方扩展（primus-bundle.js）
         run: pnpm build:extensions
-
-      # M3（ADR 0028）：明文审计通过后再做分级 AST 混淆，并在内置 arm64 node.exe 上复验冒烟与契约测试
-      - name: Agent Core 与第一方扩展分级混淆（dist/agent-core-obf）
-        run: node scripts/obfuscate-core.mjs
-      - name: 混淆后 Agent Core RPC 冒烟（dist/runtime/node.exe + dist/agent-core-obf）
-        env:
-          PRIMUS_CORE_DIST_DIR: dist/agent-core-obf
-        run: pnpm smoke:core:dist
-      - name: 混淆后 Agent Core RPC 契约测试（dist/runtime/node.exe + dist/agent-core-obf）
-        env:
-          PRIMUS_CORE_DIST_DIR: dist/agent-core-obf
-        run: pnpm contract:core:dist
 
       - name: 生成一次性 updater 签名密钥
         shell: pwsh

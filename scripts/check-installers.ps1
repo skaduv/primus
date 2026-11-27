@@ -24,7 +24,8 @@
 param(
   [Parameter(Mandatory)] [ValidateSet('x64', 'arm64')] [string] $Arch,
   [string] $AppExe,
-  [string] $OutDir
+  [string] $OutDir,
+  [switch] $AllowMissingDefender
 )
 
 $ErrorActionPreference = 'Stop'
@@ -128,8 +129,10 @@ if (Test-Path -LiteralPath $mpCmd) {
     }
     Assert-True ($code -eq 0) "Windows Defender 扫描通过：$(Split-Path -Leaf $target)（退出码 $code）"
   }
+} elseif ($AllowMissingDefender -and -not $env:GITHUB_ACTIONS) {
+  Write-Host "  ! 按 -AllowMissingDefender 跳过本机 Defender 扫描（未找到 MpCmdRun.exe）" -ForegroundColor Yellow
 } else {
-  Write-Host "  ! 未找到 MpCmdRun.exe，跳过本机 Defender 扫描" -ForegroundColor Yellow
+  throw "✗ 未找到 Windows Defender 扫描程序 MpCmdRun.exe（CI 与发布环境禁止无扫描放行；本机无 Defender 环境调试需显式传 -AllowMissingDefender）"
 }
 
 if ($env:GITHUB_ENV) {

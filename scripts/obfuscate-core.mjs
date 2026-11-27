@@ -120,12 +120,13 @@ function walkFiles(dir, root = dir, out = []) {
   return out;
 }
 
-/** 校验 codemode-worker.js 不含 import.meta，且全部静态外部 import 均为 Node 内置模块 */
+/** 校验 codemode-worker.js 不含 import.meta，且全部静态外部 import / 再导出均为 Node 内置模块（含无空格紧凑语法） */
 export function verifyCodemodeWorker(source, fileLabel = "codemode-worker.js") {
   if (/\bimport\.meta\b/.test(source)) {
     throw new Error(`${fileLabel} 不允许包含 import.meta（codemode worker 以 data: URL 运行）`);
   }
-  const importRe = /\b(?:import|export)\s+(?:[^"'`]*?\s+from\s+)?["']([^"']+)["']/g;
+  const importRe =
+    /\b(?:import\s*(?:[\w$]+(?:\s*,\s*(?:\*\s*as\s+[\w$]+|\{[^}]*\}))?\s*from\s*|\*\s*as\s+[\w$]+\s*from\s*|\{[^}]*\}\s*from\s*)?|export\s*(?:\*(?:\s*as\s+[\w$]+)?|\{[^}]*\})\s*from\s*)["']([^"']+)["']/g;
   const bad = [];
   for (const match of source.matchAll(importRe)) {
     const spec = match[1];
@@ -157,6 +158,20 @@ function obfuscateJs(source, options, { minifyFirst = false } = {}) {
   return JavaScriptObfuscator.obfuscate(input, options).getObfuscatedCode();
 }
 
+function assertDisjointDirectories(inDir, outDir) {
+  const absIn = resolve(inDir);
+  const absOut = resolve(outDir);
+  const relInToOut = relative(absIn, absOut);
+  const relOutToIn = relative(absOut, absIn);
+  const isInside = (rel) =>
+    rel === "" || (!rel.startsWith("..") && !rel.includes(":") && !rel.startsWith(sep));
+  if (isInside(relInToOut) || isInside(relOutToIn)) {
+    throw new Error(
+      `outDir 不能与 inDir 相同或互为祖先/后代目录（in=${absIn}, out=${absOut}），必须保护明文输入目录`,
+    );
+  }
+}
+
 /**
  * 把明文 dist/agent-core 复制到 outDir，对自研扩展、自研系统提示分片与模板做分级 AST 混淆，
  * 校验 codemode-worker，并同步更新 outDir/manifest.json。
@@ -165,9 +180,7 @@ export function obfuscateCore({ inDir, outDir }) {
   if (!existsSync(inDir)) {
     throw new Error(`未找到明文 Agent Core 目录：${inDir}`);
   }
-  if (resolve(inDir) === resolve(outDir)) {
-    throw new Error("outDir 不能与 inDir 相同，必须保留明文 dist/agent-core 供审计复查");
-  }
+  assertDisjointDirectories(inDir, outDir);
 
   rmSync(outDir, { recursive: true, force: true });
   cpSync(inDir, outDir, { recursive: true });

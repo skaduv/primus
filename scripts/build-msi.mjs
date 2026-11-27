@@ -236,24 +236,30 @@ export function msiFileName(semver, arch = "x64") {
 
 /**
  * 发布构建 Rust 编译/链接加固参数（ADR 0028 M1）：
+ * - 以 Cargo 标准的 `\x1f`（0x1f）分隔参数输出给 `CARGO_ENCODED_RUSTFLAGS`，安全支持含空格的仓库或用户目录；
  * - 映射仓库根、CARGO_HOME、RUSTUP_HOME 消除二进制中的构建机本机路径；
- * - Windows MSVC 附加 `-C link-arg=/DEBUG:NONE` 彻底剥离 PE Debug Directory 中的 .pdb 绝对路径。
+ * - Windows MSVC 附加 `-C`、`link-arg=/DEBUG:NONE` 彻底剥离 PE Debug Directory 中的 .pdb 绝对路径。
  */
 export function buildReleaseRustflags({
   repoRoot = root,
   env = process.env,
   isWindows = process.platform === "win32",
 } = {}) {
-  const parts = [];
-  if (env.RUSTFLAGS?.trim()) parts.push(env.RUSTFLAGS.trim());
+  const flags = [];
+  if (typeof env.CARGO_ENCODED_RUSTFLAGS === "string" && env.CARGO_ENCODED_RUSTFLAGS.length > 0) {
+    flags.push(...env.CARGO_ENCODED_RUSTFLAGS.split("\x1f").filter(Boolean));
+  } else if (env.RUSTFLAGS?.trim()) {
+    flags.push(...env.RUSTFLAGS.trim().split(/\s+/).filter(Boolean));
+  }
+  const pathJoin = isWindows ? win32.join : join;
   const home = env.USERPROFILE || env.HOME || "";
-  const cargoHome = env.CARGO_HOME || (home ? join(home, ".cargo") : "");
-  const rustupHome = env.RUSTUP_HOME || (home ? join(home, ".rustup") : "");
-  parts.push(`--remap-path-prefix=${repoRoot}=/`);
-  if (cargoHome) parts.push(`--remap-path-prefix=${cargoHome}=/c`);
-  if (rustupHome) parts.push(`--remap-path-prefix=${rustupHome}=/r`);
-  if (isWindows) parts.push("-C", "link-arg=/DEBUG:NONE");
-  return parts.join(" ");
+  const cargoHome = env.CARGO_HOME || (home ? pathJoin(home, ".cargo") : "");
+  const rustupHome = env.RUSTUP_HOME || (home ? pathJoin(home, ".rustup") : "");
+  flags.push(`--remap-path-prefix=${repoRoot}=/`);
+  if (cargoHome) flags.push(`--remap-path-prefix=${cargoHome}=/c`);
+  if (rustupHome) flags.push(`--remap-path-prefix=${rustupHome}=/r`);
+  if (isWindows) flags.push("-C", "link-arg=/DEBUG:NONE");
+  return flags.join("\x1f");
 }
 
 /** wix build 参数（第 3.3.1 节第 3 步、ADR 0028） */
@@ -328,19 +334,37 @@ export function pubkeyFingerprint(pubkey) {
   return key ? createHash("sha256").update(key).digest("hex").slice(0, 16) : null;
 }
 
+export function computeSealedResourceHashes({ sealedFrontendDir, sealedCoreDir }) {
+  const fileSha = (p) => createHash("sha256").update(readFileSync(p)).digest("hex");
+  const loaderPath = join(sealedCoreDir, "primus_loader.node");
+  return {
+    frontendPak: fileSha(join(sealedFrontendDir, "frontend.pak")),
+    coreDat: fileSha(join(sealedCoreDir, "core.dat")),
+    bootMjs: fileSha(join(sealedCoreDir, "boot.mjs")),
+    coreLoader: existsSync(loaderPath) ? fileSha(loaderPath) : "",
+  };
+}
+
 /** 由 exe 的文件信息生成构建记录；pubkey 为编译这个 exe 时的 TAURI_SIGNING_PUBLIC_KEY */
-export function exeStamp(version, stat, arch = "x64", pubkey = undefined) {
+export function exeStamp(
+  version,
+  stat,
+  arch = "x64",
+  pubkey = undefined,
+  sealedResources = undefined,
+) {
   return {
     version,
     arch,
     size: stat.size,
     mtimeMs: Math.trunc(stat.mtimeMs),
     updaterPubkey: pubkeyFingerprint(pubkey),
+    ...(sealedResources ? { sealedResources } : {}),
   };
 }
 
 /**
- * 校验已有 Primus.exe 是本脚本以 version、arch 构建的产物（第 3.3.3 节：exe 与安装包同一版本、同一架构）。
+ * 校验已有 Primus.exe 是本脚本以 version、arch 与同一批密封资源构建的产物（第 3.3.3 节、ADR 0028）。
  * stamp 为上次写下的构建记录（缺失为 null；早期记录没有 arch 字段，视为 x64），stat 为 exe 当前文件信息；
  * 一致返回 null，否则返回原因（remedy 为附在原因后的处理建议）。
  */
@@ -348,7 +372,12 @@ export function checkExeStamp(
   stamp,
   version,
   stat,
-  { arch = "x64", remedy = "请去掉 --skip-tauri 重新编译", pubkey = undefined } = {},
+  {
+    arch = "x64",
+    remedy = "请去掉 --skip-tauri 重新编译",
+    pubkey = undefined,
+    sealedResources = undefined,
+  } = {},
 ) {
   if (!stamp) return `未找到构建记录 ${EXE_STAMP}，无法确认 Primus.exe 的版本，${remedy}`;
   if (stamp.version !== version)
@@ -369,6 +398,22 @@ export function checkExeStamp(
       return stamp.updaterPubkey === null
         ? `已有 Primus.exe 编译时没有配置 TAURI_SIGNING_PUBLIC_KEY（未内置自动更新公钥），装上后无法自动更新，${remedy}`
         : `已有 Primus.exe 内置的自动更新公钥与当前 TAURI_SIGNING_PUBLIC_KEY 不一致，${remedy}`;
+  }
+  // 密封资源一致性：Primus.exe 编译期已固化 frontend.pak 与 core.dat/boot.mjs/loader 的密钥与 SHA-256，
+  // 复用已有 exe 时必须确保磁盘上的密封资源与编译该 exe 时的哈希完全一致。
+  if (sealedResources) {
+    const rec = stamp.sealedResources;
+    if (!rec || typeof rec !== "object") {
+      return `${EXE_STAMP} 未记录密封资源哈希，无法确认 frontend.pak / core.dat 与 Primus.exe 匹配，${remedy}`;
+    }
+    if (
+      rec.frontendPak !== sealedResources.frontendPak ||
+      rec.coreDat !== sealedResources.coreDat ||
+      rec.bootMjs !== sealedResources.bootMjs ||
+      (rec.coreLoader ?? "") !== (sealedResources.coreLoader ?? "")
+    ) {
+      return `当前密封资源（frontend.pak / core.dat / boot.mjs / primus_loader.node）与编译已有 Primus.exe 时不一致，${remedy}`;
+    }
   }
   return null;
 }
@@ -605,7 +650,8 @@ async function main() {
   const runtimeDir = join(root, "dist/runtime");
   const nodeExe = join(runtimeDir, "node.exe");
   const releaseRustflags = buildReleaseRustflags({ repoRoot: root, isWindows });
-  const hardenedRustEnv = { ...process.env, RUSTFLAGS: releaseRustflags };
+  const hardenedRustEnv = { ...process.env, CARGO_ENCODED_RUSTFLAGS: releaseRustflags };
+  delete hardenedRustEnv.RUSTFLAGS;
   console.log(
     `乾元 Primus MSI：版本 ${version} → ProductVersion ${productVersion}，架构 ${arch}，密封加载器 ${loaderMode}${e2eWebdriver ? "（CI e2e-webdriver）" : ""}`,
   );
@@ -677,7 +723,7 @@ async function main() {
       sealedFrontendEmpty,
     ]);
 
-    // 1b. Agent Core 与第一方扩展分级 AST 强混淆 → 密封为 resources/agent-core/core.dat (+ primus_loader.node)
+    // 1b. Agent Core 与第一方扩展分级 AST 强混淆 → 冒烟与契约复验同一混淆产物 → 密封为 resources/agent-core/core.dat
     run(process.execPath, [
       join(root, "scripts/obfuscate-core.mjs"),
       "--in-dir",
@@ -685,6 +731,16 @@ async function main() {
       "--out-dir",
       obfCoreDir,
     ]);
+    const verifyNodeArgs = target.args.length > 0 ? ["--node", process.execPath] : [];
+    const obfVerifyEnv = { ...process.env, PRIMUS_CORE_DIST_DIR: obfCoreDir };
+    run(process.execPath, [join(root, "scripts/smoke-core-rpc.mjs"), "--dist", ...verifyNodeArgs], {
+      env: obfVerifyEnv,
+    });
+    run(
+      process.execPath,
+      [join(root, "scripts/contract-core-rpc.mjs"), "--dist", ...verifyNodeArgs],
+      { env: obfVerifyEnv },
+    );
     const sealCoreArgs = [
       join(root, "scripts/seal-core.mjs"),
       "--in-dir",
@@ -741,6 +797,8 @@ async function main() {
       fail(`--skip-tauri 要求已存在 ${join(sealedFrontendDir, "frontend.pak")}`);
     if (!existsSync(join(sealedCoreDir, "core.dat")))
       fail(`--skip-tauri 要求已存在 ${join(sealedCoreDir, "core.dat")}`);
+    if (!existsSync(join(sealedCoreDir, "boot.mjs")))
+      fail(`--skip-tauri 要求已存在 ${join(sealedCoreDir, "boot.mjs")}`);
   }
 
   // 1d. 更新服务（与 Primus.exe 同一 target 目录、同一架构，同样应用路径映射与 /DEBUG:NONE 加固）。
@@ -764,7 +822,10 @@ async function main() {
   const exe = join(appDir, "Primus.exe");
   const stampFile = join(appDir, EXE_STAMP);
   if (!dryRun && !existsSync(exe)) fail(`未找到 ${exe}`);
-  // 复用已编译的 exe 时沿用记录里的公钥指纹（exe 内置的是编译那次的公钥，与这次的环境变量无关）
+  const currentSealedHashes = dryRun
+    ? undefined
+    : computeSealedResourceHashes({ sealedFrontendDir, sealedCoreDir });
+  // 复用已编译的 exe 时沿用记录里的公钥指纹，并核对磁盘密封资源与编译该 exe 时一致
   let reusedStamp = null;
   if (args["skip-tauri"] && !dryRun) {
     const stamp = existsSync(stampFile) ? JSON.parse(readFileSync(stampFile, "utf8")) : null;
@@ -772,6 +833,7 @@ async function main() {
     const problem = checkExeStamp(stamp, version, statSync(exe), {
       arch,
       pubkey: process.env.TAURI_SIGNING_PUBLIC_KEY,
+      sealedResources: currentSealedHashes,
     });
     if (problem) fail(problem);
   }
@@ -787,7 +849,13 @@ async function main() {
     );
   // 签名会改写 exe，签名之后再记录（供下次 --skip-tauri 校验）
   if (!dryRun) {
-    const record = exeStamp(version, statSync(exe), arch, process.env.TAURI_SIGNING_PUBLIC_KEY);
+    const record = exeStamp(
+      version,
+      statSync(exe),
+      arch,
+      process.env.TAURI_SIGNING_PUBLIC_KEY,
+      currentSealedHashes,
+    );
     if (reusedStamp) {
       // 早期记录没有公钥字段：继续留空，不把这次的环境变量当成 exe 内置的公钥
       if ("updaterPubkey" in reusedStamp) record.updaterPubkey = reusedStamp.updaterPubkey;

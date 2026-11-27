@@ -10,6 +10,7 @@ fn main() {
             "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
             "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
             "WEBVIEW2_RELEASE_CHANNEL_PREFERENCE",
+            "WEBVIEW2_WAIT_FOR_SCRIPT_DEBUGGER",
         ] {
             // SAFETY: 此时处于进程入口单线程阶段，尚未拉起任何子线程或初始化 WebView2。
             unsafe {

@@ -268,31 +268,104 @@ impl CoreLayout {
         Ok(())
     }
 
-    /// 需要施加只读防原地篡改锁的资源文件列表（在启动更新安装器前统一释放）。
-    fn lockable_resource_paths(&self) -> Vec<&Path> {
+    /// 返回所有需要加只读防原地篡改锁并按已打开句柄直接计算 SHA-256 的资源清单：
+    /// `(路径, 是否为 node 运行时, 可选的期望 (SHA-256, 资源中文标签))`。
+    #[allow(clippy::type_complexity)]
+    fn required_lockable_resources(
+        &self,
+    ) -> Result<Vec<(&Path, bool, Option<([u8; 32], &'static str)>)>, SupervisorError> {
         let mut out = Vec::new();
         let node_is_bare = self.node.parent().is_none_or(|p| p.as_os_str().is_empty());
-        if !node_is_bare && self.node.is_file() {
-            out.push(self.node.as_path());
+        if !node_is_bare {
+            let expected_node = if !cfg!(debug_assertions) && cfg!(windows) {
+                crate::builtin::pinned_node_exe_sha256().map(|sha| (sha, "内置 Node 运行时"))
+            } else {
+                None
+            };
+            out.push((self.node.as_path(), true, expected_node));
         }
+
         if let Some(ref sealed) = self.sealed {
-            if sealed.boot.is_file() {
-                out.push(sealed.boot.as_path());
-            }
-            if sealed.core_dat.is_file() {
-                out.push(sealed.core_dat.as_path());
-            }
-            if let Some(ref loader) = sealed.loader
-                && loader.is_file()
-            {
-                out.push(loader.as_path());
+            #[cfg(test)]
+            let skip_sealed = self.skip_sealed_integrity;
+            #[cfg(not(test))]
+            let skip_sealed = false;
+
+            let (boot_sha, dat_sha, loader_sha) = if skip_sealed {
+                (None, None, None)
+            } else {
+                self.expected_sealed_hashes()?
+            };
+            out.push((sealed.boot.as_path(), false, boot_sha));
+            out.push((sealed.core_dat.as_path(), false, dat_sha));
+            if let Some(ref loader) = sealed.loader {
+                out.push((loader.as_path(), false, loader_sha));
             }
         }
-        out
+        Ok(out)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn expected_sealed_hashes(
+        &self,
+    ) -> Result<
+        (
+            Option<([u8; 32], &'static str)>,
+            Option<([u8; 32], &'static str)>,
+            Option<([u8; 32], &'static str)>,
+        ),
+        SupervisorError,
+    > {
+        #[cfg(primus_sealed_core)]
+        {
+            let boot_sha: [u8; 32] = crate::builtin::sealed_core_boot_sha256()
+                .as_slice()
+                .try_into()
+                .map_err(|_| {
+                    SupervisorError::IntegrityMismatch("编译期 boot.mjs 哈希无效".to_owned())
+                })?;
+            let dat_sha: [u8; 32] = crate::builtin::sealed_core_dat_sha256()
+                .as_slice()
+                .try_into()
+                .map_err(|_| {
+                    SupervisorError::IntegrityMismatch("编译期 core.dat 哈希无效".to_owned())
+                })?;
+            let loader_sha = if self.sealed.as_ref().is_some_and(|s| s.loader.is_some()) {
+                let sha: [u8; 32] = crate::builtin::sealed_core_loader_sha256()
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| {
+                        SupervisorError::IntegrityMismatch("编译期加载器哈希无效".to_owned())
+                    })?;
+                Some((sha, "密封内核加载器"))
+            } else {
+                None
+            };
+            Ok((
+                Some((boot_sha, "密封内核引导脚本")),
+                Some((dat_sha, "密封内核归档")),
+                loader_sha,
+            ))
+        }
+        #[cfg(not(primus_sealed_core))]
+        {
+            Ok((None, None, None))
+        }
     }
 }
 
-/// 将本地绝对路径转为 Node `--import` 可在全平台（含 Windows 盘符、中文与空格路径）识别的 `file://` URL。
+fn is_windows_style_path(s: &str) -> bool {
+    if cfg!(windows) || s.starts_with(r"\\") {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+/// 将本地绝对路径转为 Node `--import` 可在全平台（含 Windows 盘符、中文与空格路径、Unix 字面反斜杠）识别的 `file://` URL。
 pub(crate) fn path_to_file_url(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let stripped = raw
@@ -300,10 +373,17 @@ pub(crate) fn path_to_file_url(path: &Path) -> String {
         .map(|rest| format!(r"\\{rest}"))
         .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned))
         .unwrap_or_else(|| raw.into_owned());
-    let normalized = stripped.replace('\\', "/");
+
+    // 仅对 Windows 路径将 `\` 转为 URL 分隔符 `/`；Unix 路径保留字面 `\` 并百分号编码为 `%5C`，防止拆断目录组件
+    let is_win = is_windows_style_path(&stripped);
+    let normalized = if is_win {
+        stripped.replace('\\', "/")
+    } else {
+        stripped
+    };
 
     let mut out = String::with_capacity(normalized.len() + 16);
-    if let Some(unc_rest) = normalized.strip_prefix("//") {
+    if is_win && let Some(unc_rest) = normalized.strip_prefix("//") {
         out.push_str("file://");
         percent_encode_file_url_body(&mut out, unc_rest);
     } else if normalized.starts_with('/') {
@@ -330,13 +410,14 @@ fn percent_encode_file_url_body(out: &mut String, text: &str) {
     }
 }
 
-/// 流式计算文件 SHA-256 并与期望哈希比对，用于校验内置运行时与密封资源完整性。
-pub(crate) fn verify_file_sha256(
-    path: &Path,
+/// 直接在已加锁打开的只读句柄上流式计算 SHA-256（消除先按路径校验再按路径加锁的 TOCTOU 窗口）。
+pub(crate) fn verify_open_file_sha256(
+    file: &mut File,
     expected: &[u8; 32],
     label: &str,
 ) -> Result<(), SupervisorError> {
-    let mut file = File::open(path)?;
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -353,6 +434,16 @@ pub(crate) fn verify_file_sha256(
         )));
     }
     Ok(())
+}
+
+/// 流式计算文件 SHA-256 并与期望哈希比对，用于校验内置运行时与密封资源完整性。
+pub(crate) fn verify_file_sha256(
+    path: &Path,
+    expected: &[u8; 32],
+    label: &str,
+) -> Result<(), SupervisorError> {
+    let mut file = File::open(path)?;
+    verify_open_file_sha256(&mut file, expected, label)
 }
 
 /// 断言传给 `node.exe` 的参数中绝不含 `--inspect*` 调试选项（ADR 0028）。
@@ -517,6 +608,15 @@ fn apply_core_env(
             .env_remove("PRIMUS_SEARCH_BASE_URL")
             .env_remove("PRIMUS_PROXY_TOKEN");
     }
+    if layout.sealed.is_some()
+        && let Some((ipc_url, ipc_tok)) = proxy.and_then(|ep| ep.sealed_ipc())
+    {
+        cmd.env("PRIMUS_SEALED_IPC_URL", ipc_url)
+            .env("PRIMUS_SEALED_IPC_TOKEN", ipc_tok);
+    } else {
+        cmd.env_remove("PRIMUS_SEALED_IPC_URL")
+            .env_remove("PRIMUS_SEALED_IPC_TOKEN");
+    }
     for var in SANITIZED_NODE_ENV_VARS {
         cmd.env_remove(var);
     }
@@ -549,10 +649,11 @@ pub(crate) fn build_cli_command(
     if let Some(ref sealed) = layout.sealed {
         cmd.arg("--import").arg(path_to_file_url(&sealed.boot));
     }
+    // 仅断言传给 Node 自身的选项不含 --inspect*，不拦截脚本路径之后的应用参数（如名称含 --inspect 的 MCP 条目）
+    assert_no_inspect_args(&cmd);
     cmd.arg(&layout.cli).args(args);
     cmd.current_dir(paths.core_dir());
     apply_core_env(&mut cmd, layout, paths, false, false, proxy);
-    assert_no_inspect_args(&cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1094,23 +1195,52 @@ impl Supervisor {
         self
     }
 
-    /// 生产/密封模式下为运行期核心资源文件加上非可继承只读锁，阻止运行期原地覆盖。
-    fn ensure_resource_locks(&self) {
+    /// 生产/密封模式下原子获取全部必需的只读资源文件锁，并直接在这些已加锁句柄上完成 SHA-256 完整性核验：
+    /// - 任一文件缺失、无法加锁或哈希不符时立即返回错误，不保留部分锁集合（允许后续重试）；
+    /// - 消除“先按路径计算哈希、再按路径打开锁句柄”的 TOCTOU 时间窗。
+    fn ensure_verified_resource_locks(&self) -> Result<(), SupervisorError> {
         if self.layout.sealed.is_none() && cfg!(debug_assertions) {
-            return;
+            let node_is_bare = self
+                .layout
+                .node
+                .parent()
+                .is_none_or(|p| p.as_os_str().is_empty());
+            if !node_is_bare && !self.layout.node.is_file() {
+                return Err(SupervisorError::NodeNotFound(self.layout.node.clone()));
+            }
+            return self.layout.verify_node_integrity();
         }
+
+        let required = self.layout.required_lockable_resources()?;
         let mut guard = self
             .resource_locks
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if !guard.is_empty() {
-            return;
+        if guard.len() == required.len() {
+            return Ok(());
         }
-        for path in self.layout.lockable_resource_paths() {
-            if let Ok(file) = crate::sealed_assets::open_readonly_locked(path) {
-                guard.push(file);
+        guard.clear();
+
+        let mut temp_locks = Vec::with_capacity(required.len());
+        for (path, is_node, expected_sha) in required {
+            let mut file = match crate::sealed_assets::open_readonly_locked(path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(if is_node {
+                        SupervisorError::NodeNotFound(path.to_path_buf())
+                    } else {
+                        SupervisorError::MissingFile(path.to_path_buf())
+                    });
+                }
+                Err(e) => return Err(SupervisorError::Io(e)),
+            };
+            if let Some((ref sha, label)) = expected_sha {
+                verify_open_file_sha256(&mut file, sha, label)?;
             }
+            temp_locks.push(file);
         }
+        *guard = temp_locks;
+        Ok(())
     }
 
     /// 释放持有的只读资源文件锁，确保热更新安装器可无冲突替换 `node.exe` 与密封 Core 文件。
@@ -1126,10 +1256,10 @@ impl Supervisor {
             return Ok(None);
         }
         let key = self.resolve_sealed_core_key()?;
-        Ok(Some(SealedKeyPipe::create(key)?))
+        Ok(Some(SealedKeyPipe::create(key, &self.paths.tmp_dir())?))
     }
 
-    fn resolve_sealed_core_key(&self) -> Result<[u8; 32], SupervisorError> {
+    pub(crate) fn resolve_sealed_core_key(&self) -> Result<[u8; 32], SupervisorError> {
         #[cfg(test)]
         if let Some(key) = self.sealed_key_override {
             return Ok(key);
@@ -1228,8 +1358,15 @@ impl Supervisor {
         is_busy: impl Fn(&str) -> bool,
         exited: &mut Evicted,
     ) -> Result<Reservation<'_>, SupervisorError> {
-        self.layout.check()?;
-        self.ensure_resource_locks();
+        self.ensure_verified_resource_locks()?;
+        if self.layout.sealed.is_none() {
+            if !self.layout.entry.is_file() {
+                return Err(SupervisorError::MissingFile(self.layout.entry.clone()));
+            }
+            if !self.layout.extension.is_file() {
+                return Err(SupervisorError::MissingFile(self.layout.extension.clone()));
+            }
+        }
         let max = self.max_processes();
         let mut state = self.state();
         if state.procs.contains_key(key) || state.starting.contains(key) {
@@ -1271,23 +1408,10 @@ impl Supervisor {
         args: &[&str],
         timeout: Duration,
     ) -> Result<CliOutput, SupervisorError> {
-        if self.layout.sealed.is_some() {
-            self.layout.check()?;
-        } else {
-            let node_is_bare = self
-                .layout
-                .node
-                .parent()
-                .is_none_or(|p| p.as_os_str().is_empty());
-            if !node_is_bare && !self.layout.node.is_file() {
-                return Err(SupervisorError::NodeNotFound(self.layout.node.clone()));
-            }
-            if !self.layout.cli.is_file() {
-                return Err(SupervisorError::MissingFile(self.layout.cli.clone()));
-            }
-            self.layout.verify_node_integrity()?;
+        self.ensure_verified_resource_locks()?;
+        if self.layout.sealed.is_none() && !self.layout.cli.is_file() {
+            return Err(SupervisorError::MissingFile(self.layout.cli.clone()));
         }
-        self.ensure_resource_locks();
         let sealed_pipe = self.create_sealed_pipe_if_needed()?;
         run_with_timeout_and_stdin_pipe(
             build_cli_command(&self.layout, &self.paths, args, self.proxy.as_ref()),
@@ -1304,28 +1428,16 @@ impl Supervisor {
         request_json: &[u8],
         timeout: Duration,
     ) -> Result<CliOutput, SupervisorError> {
-        if self.layout.sealed.is_some() {
-            self.layout.check()?;
-        } else {
-            let node_is_bare = self
-                .layout
-                .node
-                .parent()
-                .is_none_or(|p| p.as_os_str().is_empty());
-            if !node_is_bare && !self.layout.node.is_file() {
-                return Err(SupervisorError::NodeNotFound(self.layout.node.clone()));
-            }
-            if !self.layout.extension.is_file() {
-                return Err(SupervisorError::MissingFile(self.layout.extension.clone()));
-            }
-            self.layout.verify_node_integrity()?;
+        self.ensure_verified_resource_locks()?;
+        if self.layout.sealed.is_none() && !self.layout.extension.is_file() {
+            return Err(SupervisorError::MissingFile(self.layout.extension.clone()));
         }
-        self.ensure_resource_locks();
         let sealed_pipe = self.create_sealed_pipe_if_needed()?;
         let mut cmd = Command::new(&self.layout.node);
         if let Some(ref sealed) = self.layout.sealed {
             cmd.arg("--import").arg(path_to_file_url(&sealed.boot));
         }
+        assert_no_inspect_args(&cmd);
         cmd.arg(&self.layout.extension).arg("--ssh-probe");
         cmd.current_dir(self.paths.core_dir());
         apply_core_env(
@@ -1336,7 +1448,6 @@ impl Supervisor {
             false,
             self.proxy.as_ref(),
         );
-        assert_no_inspect_args(&cmd);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1347,6 +1458,101 @@ impl Supervisor {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         run_with_timeout_and_stdin_pipe(cmd, Some(request_json), sealed_pipe, timeout)
+    }
+
+    /// 安装冒烟专用的零输入正向自检：通过薄壳正常的 `SealedKeyPipe` 与作业对象启动安装后的密封 Core，
+    /// 发送固定只读 `get_state` 请求并核验 `success == true`，随后立即终止回收。不读取外部输入，不打印内部状态。
+    pub(crate) fn verify_installed_core_rpc(&self, timeout: Duration) -> Result<(), String> {
+        const VERIFY_KEY: &str = "__verify_installed_core__";
+        let opts = LaunchOptions {
+            cwd: self.paths.tmp_dir(),
+            session_file: None,
+            session_id: None,
+            approve: false,
+            offline: true,
+            telemetry: false,
+        };
+        self.spawn(VERIFY_KEY, &opts).map_err(|e| e.to_string())?;
+        let pipes = self.with_process(VERIFY_KEY, |p| (p.stdin.take(), p.stdout.take()));
+        let Some((Some(mut stdin), Some(mut stdout))) = pipes else {
+            let _ = self.stop(VERIFY_KEY);
+            self.shutdown();
+            return Err("无法接管内核进程标准管道".to_owned());
+        };
+
+        if let Err(e) = stdin
+            .write_all(b"{\"id\":\"verify-1\",\"type\":\"get_state\"}\n")
+            .and_then(|()| stdin.flush())
+        {
+            drop(stdin);
+            let _ = self.stop(VERIFY_KEY);
+            self.shutdown();
+            return Err(format!("发送 get_state 探针失败：{e}"));
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut pending: Vec<u8> = Vec::new();
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx.send(Err("内核在返回 get_state 响应前退出".to_owned()));
+                        return;
+                    }
+                    Ok(n) => {
+                        pending.extend_from_slice(&buf[..n]);
+                        while let Some(nl) = pending.iter().position(|&b| b == b'\n') {
+                            let mut line: Vec<u8> = pending.drain(..=nl).collect();
+                            while matches!(line.last(), Some(b'\n' | b'\r')) {
+                                line.pop();
+                            }
+                            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&line)
+                                && val.get("type").and_then(serde_json::Value::as_str)
+                                    == Some("response")
+                                && val.get("id").and_then(serde_json::Value::as_str)
+                                    == Some("verify-1")
+                                && val.get("command").and_then(serde_json::Value::as_str)
+                                    == Some("get_state")
+                            {
+                                if val.get("success").and_then(serde_json::Value::as_bool)
+                                    == Some(true)
+                                {
+                                    let _ = tx.send(Ok(()));
+                                } else {
+                                    let _ = tx.send(Err("get_state 返回 success=false".to_owned()));
+                                }
+                                return;
+                            }
+                        }
+                        if pending.len() > 4 * 1024 * 1024 {
+                            let _ = tx.send(Err("get_state 探针输出超限".to_owned()));
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("读取内核输出失败：{e}")));
+                        return;
+                    }
+                }
+            }
+        });
+
+        let res = match rx.recv_timeout(timeout) {
+            Ok(r) => r,
+            Err(_) => Err(format!(
+                "等待 get_state 响应超时（>{}s）",
+                timeout.as_secs()
+            )),
+        };
+        drop(stdin);
+        let tail = self.stop(VERIFY_KEY).unwrap_or_default();
+        self.shutdown();
+        match res {
+            Ok(()) => Ok(()),
+            Err(msg) if tail.is_empty() => Err(msg),
+            Err(msg) => Err(format!("{msg}（stderr: {}）", tail.join(" | "))),
+        }
     }
 
     fn launch(&self, key: &str, opts: &LaunchOptions) -> Result<CoreProcess, SupervisorError> {
@@ -1669,9 +1875,18 @@ delete process.env.PRIMUS_CORE_PIPE;
 const key = await new Promise((resolve, reject) => {
   const s = net.createConnection(pipe);
   const chunks = [];
-  s.on("data", (c) => chunks.push(c));
-  s.on("end", () => resolve(Buffer.concat(chunks)));
-  s.on("error", reject);
+  let total = 0;
+  let done = false;
+  s.on("data", (c) => {
+    chunks.push(c);
+    total += c.length;
+    if (!done && total >= 32) {
+      done = true;
+      s.end(Buffer.from([0xa5]), () => resolve(Buffer.concat(chunks).subarray(0, 32)));
+    }
+  });
+  s.on("end", () => { if (!done) reject(new Error("short key")); });
+  s.on("error", (e) => { if (!done) reject(e); });
 });
 const target = pathToFileURL(process.argv[1]).href;
 Module.registerHooks({
@@ -2478,5 +2693,87 @@ setInterval(() => {{}}, 1000);
         assert_eq!(utc_date_stamp(leap), "20240229");
         assert_eq!(sanitize_key("a/b\\c:d e"), "a_b_c_d_e");
         assert_eq!(sanitize_key(""), "core");
+    }
+
+    #[test]
+    fn path_to_file_url_preserves_unix_backslashes_and_converts_windows_drives() {
+        assert_eq!(
+            path_to_file_url(Path::new(r"C:\Program Files\Primus\boot.mjs")),
+            "file:///C:/Program%20Files/Primus/boot.mjs"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            path_to_file_url(Path::new("/opt/primus\\dir/boot.mjs")),
+            "file:///opt/primus%5Cdir/boot.mjs"
+        );
+    }
+
+    #[test]
+    fn build_cli_command_allows_inspect_prefixed_application_args_after_cli_script() {
+        let tmp = TempDir::new();
+        let layout = fake_layout(&tmp.0, "");
+        let paths = data_paths(&tmp.0);
+        // 应用级参数（在 cli.js 之后）即使以 --inspect 开头也不应触发 Node 调试选项断言
+        let cmd = build_cli_command(&layout, &paths, &["mcp", "remove", "--inspect-tool"], None);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args.last().map(String::as_str), Some("--inspect-tool"));
+    }
+
+    #[test]
+    fn atomic_resource_locks_do_not_commit_partial_set_and_retry_cleanly() {
+        let tmp = TempDir::new();
+        let core = tmp.0.join("agent-core");
+        std::fs::create_dir_all(&core).unwrap();
+        // 先只写 core.dat，缺少 boot.mjs：首次尝试必须失败且不保留部分锁
+        std::fs::write(core.join("core.dat"), b"dummy-dat").unwrap();
+        let mut layout = CoreLayout::new_sealed(&tmp.0.join("runtime"), &core, false)
+            .without_sealed_integrity_check();
+        layout.node = PathBuf::from("node");
+        let sup = Supervisor::new(layout, data_paths(&tmp.0))
+            .unwrap()
+            .with_sealed_key([0x11u8; 32]);
+
+        assert!(matches!(
+            sup.ensure_verified_resource_locks(),
+            Err(SupervisorError::MissingFile(_))
+        ));
+        assert!(sup.resource_locks.lock().unwrap().is_empty());
+
+        // 补齐 boot.mjs 后再次调用应成功锁定全部两个文件
+        std::fs::write(core.join("boot.mjs"), "// ok").unwrap();
+        assert!(sup.ensure_verified_resource_locks().is_ok());
+        assert_eq!(sup.resource_locks.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn verify_installed_core_rpc_succeeds_on_valid_response_and_fails_on_error() {
+        let tmp = TempDir::new();
+        let ok_script = r#"
+const rl = require("node:readline").createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const req = JSON.parse(line);
+  if (req.type === "get_state") {
+    process.stdout.write(JSON.stringify({ id: req.id, type: "response", command: "get_state", success: true, data: {} }) + "\n");
+  }
+});
+"#;
+        let ok_sup = Supervisor::new(fake_layout(&tmp.0, ok_script), data_paths(&tmp.0)).unwrap();
+        ok_sup
+            .verify_installed_core_rpc(Duration::from_secs(10))
+            .expect("valid get_state responder should pass");
+
+        let tmp2 = TempDir::new();
+        let bad_sup = Supervisor::new(
+            fake_layout(&tmp2.0, "process.stderr.write('corrupt'); process.exit(2);"),
+            data_paths(&tmp2.0),
+        )
+        .unwrap();
+        let err = bad_sup
+            .verify_installed_core_rpc(Duration::from_secs(5))
+            .unwrap_err();
+        assert!(err.contains("corrupt"), "unexpected err: {err}");
     }
 }

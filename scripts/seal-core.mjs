@@ -6,7 +6,7 @@
 //   + 加密二进制索引（AAD = "PRCD1:INDEX"）。安装目录零业务明文 .js、零 manifest.json。
 // - 支持两种构建期加载模式（--loader / PRIMUS_CORE_LOADER）：
 //   - native（默认）：编译并携带 Context-Aware Rust N-API 加载器 primus_loader.node，主密钥全程不进入 V8 JS 堆；
-//   - js（回退方案）：纯 Node 内置模块实现（零未签名原生 DLL），用于排查或规避杀软 DLL 侧载误报。
+//   - js（回退方案）：纯 Node 内置模块实现（零未签名原生 DLL），子 Agent 密钥管道复用 Primus.exe 主进程的内核 PID 校验管道服务。
 // - 元数据（keyHex + 各文件 SHA-256 + coreVersion + loaderMode）写到 --meta 指定的外部文件，
 //   仅供 build.rs 编译期固化，绝不打进 MSI。
 import { spawnSync } from "node:child_process";
@@ -22,7 +22,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
@@ -42,6 +42,8 @@ export const CORE_HEADER_LEN = 32;
 export const INDEX_AAD = Buffer.from("PRCD1:INDEX", "ascii");
 export const ENTRY_AAD_PREFIX = Buffer.from("PRCD1:", "ascii");
 export const VFS_RUNTIME_ENTRY = "__primus_vfs__.cjs";
+/** 与原生 core-loader/src/archive.rs 中 MAX_ENTRY_PLAIN_BYTES 一致的单文件明文上限（128 MiB） */
+export const MAX_ENTRY_PLAIN_BYTES = 128 * 1024 * 1024;
 
 const BOOT_OBFUSCATE_OPTIONS = {
   compact: true,
@@ -95,6 +97,17 @@ function encryptAead(key, nonce, plain, aad) {
   return Buffer.concat([enc, tag]);
 }
 
+function assertDisjointDirectories(inDir, outDir) {
+  const absIn = resolve(inDir);
+  const absOut = resolve(outDir);
+  const relInToOut = relative(absIn, absOut);
+  const relOutToIn = relative(absOut, absIn);
+  const isInside = (rel) => rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  if (isInside(relInToOut) || isInside(relOutToIn)) {
+    throw new Error(`输入目录与输出目录不得相同或互为父子目录：in=${absIn}, out=${absOut}`);
+  }
+}
+
 function collectCoreFiles(rootDir, currentDir = rootDir, out = []) {
   const entries = readdirSync(currentDir, { withFileTypes: true }).sort((a, b) =>
     a.name.localeCompare(b.name),
@@ -146,6 +159,8 @@ export function buildNativeBootSource() {
     "const __dir = dirname(fileURLToPath(import.meta.url));",
     'const pipeName = process.env.PRIMUS_CORE_PIPE || "";',
     "delete process.env.PRIMUS_CORE_PIPE;",
+    "delete process.env.PRIMUS_SEALED_IPC_URL;",
+    "delete process.env.PRIMUS_SEALED_IPC_TOKEN;",
     "",
     "const req = createRequire(import.meta.url);",
     'const native = req(join(__dir, "primus_loader.node"));',
@@ -156,31 +171,43 @@ export function buildNativeBootSource() {
     "vfsMod.filename = vfsPath;",
     "vfsMod.paths = Module._nodeModulePaths(__dir);",
     'vfsMod._compile(initRes.vfsCode.toString("utf8"), vfsPath);',
-    "vfsMod.exports({ coreRoot: __dir, vfs: native });",
+    "vfsMod.exports({ coreRoot: __dir, bootUrl: import.meta.url, vfs: native, pipeCtl: initRes.pipeCtl });",
     "",
   ].join("\n");
 }
 
-/** 生成纯 JS 回退模式 boot.mjs（零未签名原生 DLL，完整支持按需解密、Worker 复用与子 Agent 管道） */
+/**
+ * 生成纯 JS 回退模式 boot.mjs（零未签名原生 DLL）：
+ * - 按需解密 core.dat，Worker 线程复用 worker_threads environmentData；
+ * - 子 Agent 密钥下发严格委托给主进程（Primus.exe）的内核 PID + 进程句柄校验管道服务（PRIMUS_SEALED_IPC_URL），
+ *   绝不在 JS 侧开启无 PID 校验的裸监听，且非目标进程连接不会消耗合法子进程的单次交付机会。
+ */
 export function buildJsFallbackBootSource() {
-  return `import { createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { chmodSync, openSync, readSync, rmSync, fstatSync } from "node:fs";
+  return `import { createDecipheriv, createHash } from "node:crypto";
+import { openSync, readSync, fstatSync } from "node:fs";
+import http from "node:http";
 import Module from "node:module";
 import net from "node:net";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { getEnvironmentData, setEnvironmentData } from "node:worker_threads";
+import { getEnvironmentData, isMainThread, setEnvironmentData } from "node:worker_threads";
 import { brotliDecompressSync } from "node:zlib";
 
 const __dir = dirname(fileURLToPath(import.meta.url));
 const pipeName = process.env.PRIMUS_CORE_PIPE || "";
+const ipcUrl = process.env.PRIMUS_SEALED_IPC_URL || "";
+const ipcToken = process.env.PRIMUS_SEALED_IPC_TOKEN || "";
 delete process.env.PRIMUS_CORE_PIPE;
+delete process.env.PRIMUS_SEALED_IPC_URL;
+delete process.env.PRIMUS_SEALED_IPC_TOKEN;
 
 const ENV_KEY = "primus.sealed.k";
 const HEADER_LEN = 32;
+const AEAD_TAG_LEN = 16;
+const MAX_INDEX_CIPHER_BYTES = 64 * 1024 * 1024 + AEAD_TAG_LEN + 4096;
 const INDEX_AAD = Buffer.from("PRCD1:INDEX", "ascii");
 const ENTRY_AAD_PREFIX = Buffer.from("PRCD1:", "ascii");
+const PIPE_ACK = Buffer.from([0xa5]);
 
 function receiveKeyFromPipe(target) {
   return new Promise((resolveKey, rejectKey) => {
@@ -197,9 +224,15 @@ function receiveKeyFromPipe(target) {
       const finish = (err, val) => {
         if (done) return;
         done = true;
-        sock.destroy();
-        if (err) rejectKey(err);
-        else resolveKey(val);
+        if (err) {
+          sock.destroy();
+          rejectKey(err);
+        } else {
+          sock.end(PIPE_ACK, () => {
+            sock.destroy();
+            resolveKey(val);
+          });
+        }
       };
       sock.setTimeout(5000, () => finish(new Error("读取密封密钥超时")));
       sock.on("data", (chunk) => {
@@ -271,6 +304,9 @@ if (header.subarray(0, 4).toString("ascii") !== "PRCD" || header.readUInt32LE(4)
 }
 const indexOffset = Number(header.readBigUInt64LE(8));
 const indexCipherLen = header.readUInt32LE(16);
+if (indexOffset < HEADER_LEN || indexCipherLen < AEAD_TAG_LEN || indexCipherLen > MAX_INDEX_CIPHER_BYTES || indexOffset + indexCipherLen > fileSize) {
+  throw new Error("core.dat 索引范围无效");
+}
 const indexNonce = header.subarray(20, 32);
 const indexCipher = readExactAt(fd, indexOffset, indexCipherLen);
 const indexPlain = brotliDecompressSync(decryptAead(keyBytes, indexNonce, indexCipher, INDEX_AAD));
@@ -316,46 +352,73 @@ for (let i = 0; i < count; i++) {
 const dirs = new Map();
 for (const [k, s] of dirSets.entries()) dirs.set(k, Array.from(s).sort());
 
-// 子 Agent 一次性密钥管道（纯 JS 回退版）
-let nextPipeId = 1;
-const childPipes = new Map();
-function createChildPipe() {
-  const id = nextPipeId++;
-  const token = randomBytes(16).toString("hex");
-  const name = process.platform === "win32"
-    ? "\\\\\\\\.\\\\pipe\\\\primus-ck-" + token
-    : join(tmpdir(), "primus-ck-" + token + ".sock");
-  let closed = false;
-  let served = false;
-  const cleanup = () => {
-    if (closed) return;
-    closed = true;
-    clearTimeout(timer);
-    childPipes.delete(id);
-    try { server.close(); } catch {}
-    if (process.platform !== "win32") {
-      try { rmSync(name, { force: true }); } catch {}
-    }
-  };
-  const server = net.createServer((sock) => {
-    if (served || closed) {
-      sock.destroy();
+function callMainPipeService(subpath, payload) {
+  return new Promise((resolveCall, rejectCall) => {
+    if (!ipcUrl || !ipcToken) {
+      rejectCall(new Error("缺少主进程 PID 校验密钥管道服务配置"));
       return;
     }
-    served = true;
-    sock.end(keyBytes, () => cleanup());
+    const target = new URL(ipcUrl.replace(/\\/+$/, "") + subpath);
+    const bodyBuf = Buffer.from(JSON.stringify(payload || {}), "utf8");
+    const req = http.request(
+      {
+        hostname: target.hostname,
+        port: Number(target.port),
+        path: target.pathname,
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + ipcToken,
+          "Content-Type": "application/json",
+          "Content-Length": bodyBuf.length,
+          Connection: "close",
+        },
+        timeout: 5000,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          if (res.statusCode === 200) {
+            try {
+              resolveCall(JSON.parse(text));
+            } catch (e) {
+              rejectCall(e);
+            }
+          } else {
+            rejectCall(new Error("sealed-pipe service HTTP " + res.statusCode + ": " + text));
+          }
+        });
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error("sealed-pipe service timeout"));
+    });
+    req.on("error", rejectCall);
+    req.end(bodyBuf);
   });
-  server.listen(name, () => {
-    if (process.platform !== "win32") {
-      try { chmodSync(name, 0o600); } catch {}
-    }
-  });
-  server.unref();
-  const timer = setTimeout(cleanup, 15000);
-  timer.unref();
-  childPipes.set(id, { cleanup });
-  return { id, pipeName: name };
 }
+
+const pipeCtl = isMainThread && ipcUrl && ipcToken
+  ? {
+      async createChildPipe() {
+        return await callMainPipeService("/create", {});
+      },
+      async bindVerifiedChild(id, childPid) {
+        try {
+          const r = await callMainPipeService("/arm", { id, childPid, parentPid: process.pid });
+          return Boolean(r && r.ok);
+        } catch {
+          return false;
+        }
+      },
+      async cancelChildPipe(id) {
+        try {
+          await callMainPipeService("/cancel", { id });
+        } catch {}
+      },
+    }
+  : undefined;
 
 const vfs = {
   has(rel) {
@@ -385,12 +448,6 @@ const vfs = {
     if (plain.length !== f.plainLen) throw new Error("core.dat 条目长度不符");
     return plain;
   },
-  createChildPipe,
-  armChildPipe() { return true; },
-  cancelChildPipe(id) {
-    const slot = childPipes.get(id);
-    if (slot) slot.cleanup();
-  },
 };
 
 const vfsCode = vfs.read("__primus_vfs__.cjs");
@@ -400,7 +457,7 @@ const vfsMod = new Module(vfsPath);
 vfsMod.filename = vfsPath;
 vfsMod.paths = Module._nodeModulePaths(__dir);
 vfsMod._compile(vfsCode.toString("utf8"), vfsPath);
-vfsMod.exports({ coreRoot: __dir, vfs });
+vfsMod.exports({ coreRoot: __dir, bootUrl: import.meta.url, vfs, pipeCtl });
 `;
 }
 
@@ -457,6 +514,8 @@ export function sealCore({
   if (!existsSync(inDir)) {
     throw new Error(`未找到待密封的 Agent Core 目录：${inDir}`);
   }
+  assertDisjointDirectories(inDir, outDir);
+
   const files = collectCoreFiles(inDir);
   if (files.length === 0) {
     throw new Error(`Agent Core 目录为空：${inDir}`);
@@ -505,6 +564,11 @@ export function sealCore({
   let totalPlainBytes = 0;
 
   for (const item of allEntries) {
+    if (item.raw.length > MAX_ENTRY_PLAIN_BYTES) {
+      throw new Error(
+        `待密封文件超过单文件明文上限（${item.raw.length} > ${MAX_ENTRY_PLAIN_BYTES} 字节）：${item.rel}`,
+      );
+    }
     const pathHash = createHash("sha256").update(item.rel, "utf8").digest();
     const compressed = brotliCompress(item.raw);
     const nonce = randomBytes(12);
@@ -540,7 +604,7 @@ export function sealCore({
   const coreDatBytes = Buffer.concat([header, ...chunks, indexCipher]);
   const coreDatSha256 = sha256Hex(coreDatBytes);
 
-  // 生成 boot.mjs（纯 JS 回退模式混淆后再输出；native 模式本身仅 15 行极简胶水）
+  // 生成 boot.mjs（纯 JS 回退模式混淆后再输出；native 模式本身仅极简胶水）
   let bootSource = loaderMode === "native" ? buildNativeBootSource() : buildJsFallbackBootSource();
   if (loaderMode === "js" && obfuscateBoot) {
     bootSource = JavaScriptObfuscator.obfuscate(
