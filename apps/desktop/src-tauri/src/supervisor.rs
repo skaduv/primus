@@ -551,6 +551,14 @@ pub(crate) fn build_command(
     cmd.arg("-e").arg(&layout.extension);
     cmd.current_dir(&opts.cwd);
     apply_core_env(&mut cmd, layout, paths, opts.offline, opts.telemetry, proxy);
+    // 仅主会话 Core 且处于纯 JS 回退模式（无 primus_loader.node）时注入子 Agent 密封管道桥令牌；
+    // native 模式与 CLI / SSH 探测进程均不暴露该内部端点。
+    if layout.sealed.as_ref().is_some_and(|s| s.loader.is_none())
+        && let Some((ipc_url, ipc_tok)) = proxy.and_then(|ep| ep.sealed_ipc())
+    {
+        cmd.env("PRIMUS_SEALED_IPC_URL", ipc_url)
+            .env("PRIMUS_SEALED_IPC_TOKEN", ipc_tok);
+    }
     assert_no_inspect_args(&cmd);
 
     cmd.stdin(Stdio::piped())
@@ -608,15 +616,8 @@ fn apply_core_env(
             .env_remove("PRIMUS_SEARCH_BASE_URL")
             .env_remove("PRIMUS_PROXY_TOKEN");
     }
-    if layout.sealed.is_some()
-        && let Some((ipc_url, ipc_tok)) = proxy.and_then(|ep| ep.sealed_ipc())
-    {
-        cmd.env("PRIMUS_SEALED_IPC_URL", ipc_url)
-            .env("PRIMUS_SEALED_IPC_TOKEN", ipc_tok);
-    } else {
-        cmd.env_remove("PRIMUS_SEALED_IPC_URL")
-            .env_remove("PRIMUS_SEALED_IPC_TOKEN");
-    }
+    cmd.env_remove("PRIMUS_SEALED_IPC_URL")
+        .env_remove("PRIMUS_SEALED_IPC_TOKEN");
     for var in SANITIZED_NODE_ENV_VARS {
         cmd.env_remove(var);
     }
@@ -908,6 +909,33 @@ fn sanitize_key(key: &str) -> String {
     if s.is_empty() { "core".into() } else { s }
 }
 
+struct SealedParentGuard {
+    parents: Arc<Mutex<HashSet<u32>>>,
+    pid: u32,
+}
+
+impl SealedParentGuard {
+    fn register(parents: &Arc<Mutex<HashSet<u32>>>, pid: u32) -> Self {
+        parents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(pid);
+        Self {
+            parents: Arc::clone(parents),
+            pid,
+        }
+    }
+}
+
+impl Drop for SealedParentGuard {
+    fn drop(&mut self) {
+        self.parents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.pid);
+    }
+}
+
 /// 一个运行中的 Core 进程。
 pub(crate) struct CoreProcess {
     child: Child,
@@ -917,6 +945,7 @@ pub(crate) struct CoreProcess {
     stderr_reader: Option<StderrReader>,
     /// 本进程独占的作业：结束时连同子孙进程一起结束
     job: Job,
+    sealed_parent_guard: Option<SealedParentGuard>,
     last_used: Instant,
 }
 
@@ -963,6 +992,7 @@ impl CoreProcess {
 
     /// 结束进程及其子孙进程并回收，返回最近的 stderr。不要在持有监管器锁时调用。
     pub(crate) fn kill(mut self) -> Vec<String> {
+        self.sealed_parent_guard.take();
         self.stdin.take();
         let _ = self.job.terminate();
         let _ = self.child.kill();
@@ -1156,6 +1186,7 @@ pub(crate) struct Supervisor {
     layout: CoreLayout,
     paths: DataPaths,
     proxy: Option<LocalProxyEndpoint>,
+    sealed_ipc_parents: Option<Arc<Mutex<HashSet<u32>>>>,
     max_processes: Mutex<usize>,
     state: Mutex<State>,
     /// 持有 `node.exe` / `core.dat` / `boot.mjs` / `primus_loader.node` 的只读防篡改句柄，更新前统一释放。
@@ -1172,6 +1203,7 @@ impl Supervisor {
             layout,
             paths,
             proxy: None,
+            sealed_ipc_parents: None,
             max_processes: Mutex::new(DEFAULT_MAX_PROCESSES),
             state: Mutex::new(State {
                 procs: HashMap::new(),
@@ -1186,6 +1218,14 @@ impl Supervisor {
 
     pub(crate) fn with_proxy(mut self, proxy: Option<LocalProxyEndpoint>) -> Self {
         self.proxy = proxy;
+        self
+    }
+
+    pub(crate) fn with_sealed_ipc_parents(
+        mut self,
+        parents: Option<Arc<Mutex<HashSet<u32>>>>,
+    ) -> Self {
+        self.sealed_ipc_parents = parents;
         self
     }
 
@@ -1571,6 +1611,10 @@ impl Supervisor {
             let _ = child.wait();
             return Err(e.into());
         }
+        let sealed_parent_guard = self
+            .sealed_ipc_parents
+            .as_ref()
+            .map(|parents| SealedParentGuard::register(parents, child.id()));
         if let Some(pipe) = sealed_pipe {
             pipe.arm(child.id());
         }
@@ -1587,6 +1631,7 @@ impl Supervisor {
             tail,
             stderr_reader,
             job,
+            sealed_parent_guard,
             last_used: Instant::now(),
         })
     }
@@ -2775,5 +2820,54 @@ rl.on("line", (line) => {
             .verify_installed_core_rpc(Duration::from_secs(5))
             .unwrap_err();
         assert!(err.contains("corrupt"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn sealed_ipc_env_and_parent_registration_are_scoped_to_js_fallback_main_sessions() {
+        let tmp = TempDir::new();
+        let paths = data_paths(&tmp.0);
+        let opts = LaunchOptions {
+            cwd: tmp.0.clone(),
+            session_file: None,
+            session_id: None,
+            approve: false,
+            offline: true,
+            telemetry: false,
+        };
+        let ep = LocalProxyEndpoint::fake_with_sealed_ipc_for_test(18999, "tok-proxy", "tok-ipc");
+
+        // JS 回退模式主会话：注入 PRIMUS_SEALED_IPC_URL / TOKEN
+        let js_layout = CoreLayout::new_sealed(&tmp.0.join("rt"), &tmp.0.join("core"), false);
+        let js_cmd = build_command(&js_layout, &paths, &opts, Some(&ep));
+        assert_eq!(
+            env_of(&js_cmd, "PRIMUS_SEALED_IPC_URL"),
+            Some(Some(
+                "http://127.0.0.1:18999/internal/v1/sealed-pipe".to_owned()
+            ))
+        );
+        assert_eq!(
+            env_of(&js_cmd, "PRIMUS_SEALED_IPC_TOKEN"),
+            Some(Some("tok-ipc".to_owned()))
+        );
+
+        // Native 加载器模式主会话与 CLI 子进程：均移除 PRIMUS_SEALED_IPC_*
+        let native_layout = CoreLayout::new_sealed(&tmp.0.join("rt"), &tmp.0.join("core"), true);
+        let native_cmd = build_command(&native_layout, &paths, &opts, Some(&ep));
+        assert_eq!(env_of(&native_cmd, "PRIMUS_SEALED_IPC_URL"), Some(None));
+        assert_eq!(env_of(&native_cmd, "PRIMUS_SEALED_IPC_TOKEN"), Some(None));
+
+        let cli_cmd = build_cli_command(&js_layout, &paths, &["mcp", "list"], Some(&ep));
+        assert_eq!(env_of(&cli_cmd, "PRIMUS_SEALED_IPC_URL"), Some(None));
+        assert_eq!(env_of(&cli_cmd, "PRIMUS_SEALED_IPC_TOKEN"), Some(None));
+
+        // 活跃主会话 PID 生命周期自动同步到 allowed_parents
+        let parents = Arc::new(Mutex::new(HashSet::new()));
+        let sup = Supervisor::new(fake_layout(&tmp.0, "setInterval(() => {}, 1000);"), paths)
+            .unwrap()
+            .with_sealed_ipc_parents(Some(Arc::clone(&parents)));
+        let pid = sup.spawn("s-ipc", &opts).unwrap();
+        assert!(parents.lock().unwrap().contains(&pid));
+        sup.stop("s-ipc");
+        assert!(!parents.lock().unwrap().contains(&pid));
     }
 }

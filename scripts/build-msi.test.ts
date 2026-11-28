@@ -9,6 +9,7 @@ import {
   archInfo,
   authenticodeEnv,
   buildReleaseRustflags,
+  buildTauriSealedConfig,
   cargoTarget,
   checkExeStamp,
   checkRuntimePlatform,
@@ -357,6 +358,49 @@ describe("build-msi", () => {
     expect(unixParts.slice(0, 2)).toEqual(["-D", "warnings"]);
     expect(unixParts).toContain("--remap-path-prefix=/home/dev user/primus=/");
     expect(unixParts).not.toContain("link-arg=/DEBUG:NONE");
+  });
+
+  it("buildTauriSealedConfig 生成相对路径，避免 Windows 盘符被 Tauri FrontendDist 误解析为 URL", () => {
+    // 复现根因：带盘符路径可被 WHATWG URL.canParse 当作 d: scheme URL
+    expect(URL.canParse("D:\\a\\primus\\primus\\dist\\frontend-sealed-empty")).toBe(true);
+
+    const winCfg = buildTauriSealedConfig({
+      tauriDir: "D:\\a\\primus\\primus\\apps\\desktop\\src-tauri",
+      sealedFrontendEmpty: "D:\\a\\primus\\primus\\dist\\frontend-sealed-empty",
+      versionOverride: true,
+      version: "0.2.9",
+      isWindows: true,
+    });
+    expect(winCfg).toEqual({
+      version: "0.2.9",
+      build: {
+        frontendDist: "../../../dist/frontend-sealed-empty",
+        beforeBuildCommand: "",
+      },
+    });
+    expect(URL.canParse(winCfg.build.frontendDist)).toBe(false);
+
+    const unixCfg = buildTauriSealedConfig({
+      tauriDir: "/home/dev/primus/apps/desktop/src-tauri",
+      sealedFrontendEmpty: "/home/dev/primus/dist/frontend-sealed-empty",
+      isWindows: false,
+    });
+    expect(unixCfg).toEqual({
+      build: {
+        frontendDist: "../../../dist/frontend-sealed-empty",
+        beforeBuildCommand: "",
+      },
+    });
+    expect(URL.canParse(unixCfg.build.frontendDist)).toBe(false);
+
+    // 跨盘符无法转相对路径、仍含盘符前缀时必须直接拒绝
+    expect(() =>
+      buildTauriSealedConfig({
+        tauriDir: "C:\\primus\\apps\\desktop\\src-tauri",
+        sealedFrontendEmpty: "D:\\other\\frontend-sealed-empty",
+        isWindows: true,
+      }),
+    ).toThrow(/非 URL 路径/);
   });
 
   it("只有同时配置证书指纹与时间戳服务器才签名", () => {

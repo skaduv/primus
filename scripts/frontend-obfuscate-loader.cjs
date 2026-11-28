@@ -54,6 +54,24 @@ function splitDirectivePrologue(source) {
   return { directives, body: rest };
 }
 
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * 提取模块内 `new URL("<literal>", import.meta.url)` 的静态路径字面量并生成精确正则，
+ * 供 `reservedStrings` 保留，防止 `stringArrayThreshold: 1` / `splitStrings: true`
+ * 拆碎 Worker 或静态资源 URL 导致 Webpack 静态分析退化。
+ */
+function extractStaticImportMetaUrls(source) {
+  const out = new Set();
+  const re = /new\s+URL\(\s*(["'])([^"'\r\n]+)\1\s*,\s*import\.meta\.url\s*\)/g;
+  for (const m of source.matchAll(re)) {
+    out.add(`^${escapeRegExp(m[2])}$`);
+  }
+  return [...out];
+}
+
 function frontendObfuscateLoader(source) {
   if (typeof source !== "string" || source.trim().length === 0) {
     return source;
@@ -69,9 +87,11 @@ function frontendObfuscateLoader(source) {
   // 为每个模块分配严格递增的唯一标识符前缀，防止 Webpack ModuleConcatenationPlugin 合并作用域时重名冲突
   moduleCounter += 1;
   const prefix = `_0xm${moduleCounter.toString(36)}_`;
+  const reservedStrings = extractStaticImportMetaUrls(body);
   const obfuscated = JavaScriptObfuscator.obfuscate(body, {
     ...BROWSER_OBFUSCATE_OPTIONS,
     identifiersPrefix: prefix,
+    ...(reservedStrings.length > 0 ? { reservedStrings } : {}),
   }).getObfuscatedCode();
   return directives.length > 0 ? `${directives.join("\n")}\n${obfuscated}` : obfuscated;
 }
@@ -79,3 +99,4 @@ function frontendObfuscateLoader(source) {
 module.exports = frontendObfuscateLoader;
 module.exports.BROWSER_OBFUSCATE_OPTIONS = BROWSER_OBFUSCATE_OPTIONS;
 module.exports.splitDirectivePrologue = splitDirectivePrologue;
+module.exports.extractStaticImportMetaUrls = extractStaticImportMetaUrls;

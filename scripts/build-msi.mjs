@@ -64,7 +64,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve, win32 } from "node:path";
+import { basename, dirname, join, posix, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { MANIFEST_FILE, verifyManifest } from "./core-dist.mjs";
@@ -260,6 +260,36 @@ export function buildReleaseRustflags({
   if (rustupHome) flags.push(`--remap-path-prefix=${rustupHome}=/r`);
   if (isWindows) flags.push("-C", "link-arg=/DEBUG:NONE");
   return flags.join("\x1f");
+}
+
+/**
+ * 生成 `tauri.sealed.json` 覆盖配置（ADR 0028 M2）：
+ * `FrontendDist` 在 `tauri-utils` 中定义为 `#[serde(untagged)] enum FrontendDist { Url(Url), Directory(PathBuf), ... }`；
+ * 若在 Windows 上写入带盘符的绝对路径（如 `D:\a\primus\...`），WHATWG `url::Url::parse` 会把 `D:` 解析成 `d:` URL scheme，
+ * 导致运行时 `get_app_url()` 导航到 `d:\...` 而不是 `http://tauri.localhost/`。
+ * 因此必须生成相对 `apps/desktop/src-tauri` 的无协议前缀相对路径，并断言绝不可被 `URL.canParse` 当作 URL。
+ */
+export function buildTauriSealedConfig({
+  tauriDir: baseTauriDir = tauriDir,
+  sealedFrontendEmpty,
+  versionOverride = false,
+  version,
+  isWindows = process.platform === "win32",
+}) {
+  const pathImpl = isWindows ? win32 : posix;
+  const relDist = pathImpl.relative(baseTauriDir, sealedFrontendEmpty).replaceAll("\\", "/");
+  if (!relDist || URL.canParse(relDist)) {
+    throw new Error(
+      `sealed frontendDist 必须是相对 src-tauri 的非 URL 路径（防止 Windows 盘符被 Tauri 误判为外部 URL）：${relDist}`,
+    );
+  }
+  return {
+    ...(versionOverride ? { version } : {}),
+    build: {
+      frontendDist: relDist,
+      beforeBuildCommand: "",
+    },
+  };
 }
 
 /** wix build 参数（第 3.3.1 节第 3 步、ADR 0028） */
@@ -757,15 +787,16 @@ async function main() {
     }
     run(process.execPath, sealCoreArgs, { env: hardenedRustEnv });
 
-    // 1c. 编译 Primus.exe：frontendDist 指向空占位目录，真实前端密钥与哈希经 PRIMUS_SEALED_FRONTEND_META 注入；
-    // 密封 Core 密钥与哈希经 PRIMUS_SEALED_CORE_META 注入；e2e-webdriver 特性仅 CI 测试开启，release 严禁开启。
-    const tauriOverride = {
-      ...(versionOverride ? { version } : {}),
-      build: {
-        frontendDist: sealedFrontendEmpty,
-        beforeBuildCommand: "",
-      },
-    };
+    // 1c. 编译 Primus.exe：frontendDist 指向相对 src-tauri 的空占位目录（严禁写 Windows 盘符绝对路径以免被误解析为 URL），
+    // 真实前端密钥与哈希经 PRIMUS_SEALED_FRONTEND_META 注入；密封 Core 密钥与哈希经 PRIMUS_SEALED_CORE_META 注入；
+    // e2e-webdriver 特性仅 CI 测试开启，release 严禁开启。
+    const tauriOverride = buildTauriSealedConfig({
+      tauriDir,
+      sealedFrontendEmpty,
+      versionOverride,
+      version,
+      isWindows,
+    });
     const confFile = join(
       dryRun ? tmpdir() : mkdtempSync(join(tmpdir(), "primus-msi-")),
       "tauri.sealed.json",

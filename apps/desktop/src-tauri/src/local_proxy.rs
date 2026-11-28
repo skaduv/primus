@@ -9,7 +9,7 @@
 //!   - `/search/v1/web-search`：仅 POST，固定 TLS 1.2 上限，在薄壳侧维护多把内置搜索密钥的轮换、冷却与故障切换。
 //! - 三组真实内置密钥永远留在 `Primus.exe` 进程内存内，不写进 `secrets.bin`、`models.json`、环境变量或 Core 进程。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fmt;
 use std::io;
@@ -81,6 +81,15 @@ impl LocalProxyEndpoint {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fake_with_sealed_ipc_for_test(port: u16, token: &str, ipc_token: &str) -> Self {
+        Self {
+            port,
+            token: Arc::new(token.to_owned()),
+            sealed_ipc_token: Some(Arc::new(ipc_token.to_owned())),
+        }
+    }
+
     pub(crate) fn chat_base_url(&self) -> String {
         format!("http://127.0.0.1:{}{CHAT_PREFIX}", self.port)
     }
@@ -97,7 +106,7 @@ impl LocalProxyEndpoint {
         &self.token
     }
 
-    /// 供密封 Core（尤其 `--loader js` 无原生 DLL 回退模式）调用薄壳 PID 校验密钥管道服务的回环地址与专用令牌。
+    /// 供密封 Core（`--loader js` 无原生 DLL 回退模式）调用薄壳 PID 校验密钥管道服务的回环地址与专用令牌。
     pub(crate) fn sealed_ipc(&self) -> Option<(String, &str)> {
         self.sealed_ipc_token.as_deref().map(|tok| {
             (
@@ -108,11 +117,16 @@ impl LocalProxyEndpoint {
     }
 }
 
+/// `Supervisor` 维护的活跃主会话 Core 进程 PID 集合，用于限制谁可为子 Agent 申请密钥管道。
+pub(crate) type AllowedSealedParents = Arc<Mutex<HashSet<u32>>>;
+
 /// 供主进程托管子 Agent 密封密钥管道（复用薄壳原生 PID + 内核进程句柄核验）的配置。
 pub(crate) struct SealedPipeIpcConfig {
     pub(crate) core_key: ZeroizingKey,
     pub(crate) tmp_dir: std::path::PathBuf,
     pub(crate) expected_node_exe: Option<std::path::PathBuf>,
+    /// 仅允许 `Supervisor` 当前存活的主会话 Core 进程 PID 作为 `parentPid` 为其子 Agent 申请密钥管道。
+    pub(crate) allowed_parents: AllowedSealedParents,
 }
 
 /// 代理上游配置（生产来自 `builtin`，单元测试可注入本地模拟服务）。
@@ -609,19 +623,23 @@ async fn handle_sealed_pipe_ipc(
 
     match path {
         SEALED_PIPE_CREATE_PATH => {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(broker.cfg.core_key.as_bytes());
-            match SealedKeyPipe::create(key, &broker.cfg.tmp_dir) {
+            match SealedKeyPipe::create_with_key(
+                broker.cfg.core_key.clone_key(),
+                &broker.cfg.tmp_dir,
+            ) {
                 Ok(pipe) => {
                     let pipe_name = pipe.pipe_name().to_owned();
                     let id = broker
                         .next_id
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    broker
-                        .pending
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(id, pipe);
+                    {
+                        let mut pending = broker
+                            .pending
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        pending.retain(|_, existing| !existing.is_expired());
+                        pending.insert(id, pipe);
+                    }
                     let resp_json = serde_json::json!({ "id": id, "pipeName": pipe_name });
                     Response::builder()
                         .status(StatusCode::OK)
@@ -661,6 +679,16 @@ async fn handle_sealed_pipe_ipc(
             let Some(pipe) = pipe else {
                 return error_response(StatusCode::NOT_FOUND, "unknown slot");
             };
+            let parent_allowed = broker
+                .cfg
+                .allowed_parents
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&parent_pid);
+            if !parent_allowed {
+                drop(pipe);
+                return error_response(StatusCode::FORBIDDEN, "parent process not authorized");
+            }
             match pipe.arm_verified_child(
                 child_pid,
                 parent_pid,
@@ -1434,6 +1462,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&tmp);
         let self_exe = std::env::current_exe().unwrap();
         let core_key = [0x77u8; 32];
+        let allowed_parents = Arc::new(Mutex::new(HashSet::new()));
 
         let proxy = LocalProxy::start_with_config(
             LocalProxyConfig {
@@ -1452,6 +1481,7 @@ mod tests {
                 core_key: ZeroizingKey::new(core_key),
                 tmp_dir: tmp.clone(),
                 expected_node_exe: Some(self_exe.clone()),
+                allowed_parents: Arc::clone(&allowed_parents),
             })),
         )
         .unwrap();
@@ -1470,7 +1500,40 @@ mod tests {
                 .unwrap();
             assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-            // 专用 IPC token 创建槽位，但拒绝绑定非子进程 PID
+            // 未登记到 Supervisor 活跃主进程集合的 parentPid 即使持有真实子进程也必须被拒绝
+            let created_unregistered: serde_json::Value = client
+                .post(format!("{ipc_base}/create"))
+                .header("Authorization", format!("Bearer {ipc_tok}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let mut unregistered_child = std::process::Command::new(&self_exe)
+                .arg("--exact")
+                .arg("__nonexistent_test_filter_for_proxy_ipc__")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let unregistered_arm = client
+                .post(format!("{ipc_base}/arm"))
+                .header("Authorization", format!("Bearer {ipc_tok}"))
+                .json(&serde_json::json!({
+                    "id": created_unregistered["id"],
+                    "childPid": unregistered_child.id(),
+                    "parentPid": std::process::id(),
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(unregistered_arm.status(), StatusCode::FORBIDDEN);
+            let _ = unregistered_child.kill();
+            let _ = unregistered_child.wait();
+
+            // 登记当前进程为活跃父 Core 后，仍拒绝绑定非子进程 PID
+            allowed_parents.lock().unwrap().insert(std::process::id());
             let created: serde_json::Value = client
                 .post(format!("{ipc_base}/create"))
                 .header("Authorization", format!("Bearer {ipc_tok}"))
@@ -1493,7 +1556,7 @@ mod tests {
                 .unwrap();
             assert_eq!(bad_arm.status(), StatusCode::FORBIDDEN);
 
-            // 真实新拉起的同映像子进程可通过核验
+            // 已登记父 Core 新拉起的同映像子进程可通过核验
             let created2: serde_json::Value = client
                 .post(format!("{ipc_base}/create"))
                 .header("Authorization", format!("Bearer {ipc_tok}"))

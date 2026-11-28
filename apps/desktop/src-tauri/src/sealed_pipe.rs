@@ -23,6 +23,10 @@ impl ZeroizingKey {
         Self(bytes)
     }
 
+    pub(crate) fn clone_key(&self) -> Self {
+        Self(self.0)
+    }
+
     pub(crate) fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -51,6 +55,7 @@ pub(crate) struct PipeSlot {
     state: Mutex<ArmState>,
     cond: Condvar,
     cancelled: AtomicBool,
+    created_at: Instant,
     created_mark: u64,
 }
 
@@ -60,12 +65,17 @@ impl PipeSlot {
             state: Mutex::new(ArmState::Pending),
             cond: Condvar::new(),
             cancelled: AtomicBool::new(false),
+            created_at: Instant::now(),
             created_mark: sealed_pipe::now_creation_mark(),
         }
     }
 
     pub(crate) fn created_mark(&self) -> u64 {
         self.created_mark
+    }
+
+    pub(crate) fn is_expired(&self) -> bool {
+        self.created_at.elapsed() >= PIPE_TIMEOUT
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -160,10 +170,14 @@ pub(crate) struct SealedKeyPipe {
 impl SealedKeyPipe {
     /// 创建单次密钥下发管道；Unix 套接字落在 `tmp_dir`（`DataPaths::tmp_dir()`，满足约束 C2）。
     pub(crate) fn create(key: [u8; 32], tmp_dir: &Path) -> io::Result<Self> {
+        Self::create_with_key(ZeroizingKey::new(key), tmp_dir)
+    }
+
+    /// 以受保护的 [`ZeroizingKey`] 创建单次密钥下发管道（避免调用栈残留裸字节副本）。
+    pub(crate) fn create_with_key(key: ZeroizingKey, tmp_dir: &Path) -> io::Result<Self> {
         let slot = Arc::new(PipeSlot::new());
         let token = random_hex_16()?;
-        let pipe_name =
-            sealed_pipe::spawn_server(ZeroizingKey::new(key), Arc::clone(&slot), tmp_dir, &token)?;
+        let pipe_name = sealed_pipe::spawn_server(key, Arc::clone(&slot), tmp_dir, &token)?;
         Ok(Self {
             pipe_name,
             slot,
@@ -173,6 +187,10 @@ impl SealedKeyPipe {
 
     pub(crate) fn pipe_name(&self) -> &str {
         &self.pipe_name
+    }
+
+    pub(crate) fn is_expired(&self) -> bool {
+        self.slot.is_expired()
     }
 
     /// `Supervisor` 直接拉起子进程后绑定其 PID（`child.id()` 来自本进程刚创建的句柄）。

@@ -126,6 +126,19 @@ try {
       $global:LASTEXITCODE = 0
     }
     Assert-True ($standaloneCode -ne 0) "标准用户脱离 Primus.exe 无法独立解密运行 core.dat（退出码 $standaloneCode）"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      $verifyOut = & $mainExe '--verify-installed-core' 2>&1
+      $verifyCode = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $prevEap
+      $global:LASTEXITCODE = 0
+    }
+    if ($verifyCode -ne 0 -and $verifyOut) {
+      $verifyOut | ForEach-Object { Write-Host "    [verify-core] $_" }
+    }
+    Assert-True ($verifyCode -eq 0) "标准用户经 Primus.exe 密封密钥管道启动 Core 并完成 get_state 握手（退出码 $verifyCode）"
     $modelsJson = Join-Path $userDir 'core\models.json'
     Assert-True (Test-Path -LiteralPath $modelsJson -PathType Leaf) '标准用户已由 Primus.exe 生成 models.json'
     $modelsText = Get-Content -LiteralPath $modelsJson -Raw

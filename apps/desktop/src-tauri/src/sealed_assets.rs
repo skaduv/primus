@@ -49,6 +49,7 @@ struct SealedEntry {
 #[cfg_attr(not(primus_sealed_frontend), allow(dead_code))]
 struct SealedAssetsInner {
     path: PathBuf,
+    expected_sha256: [u8; 32],
     file: RwLock<Option<File>>,
     key: LessSafeKey,
     entries: HashMap<[u8; 32], SealedEntry>,
@@ -91,6 +92,30 @@ impl SealedAssetsHandle {
         let mut guard = self.inner.file.write().unwrap_or_else(|e| e.into_inner());
         guard.take();
     }
+
+    /// 更新取消或未进入安装流程时重新获取 `frontend.pak` 只读锁并复核整包 SHA-256。
+    pub(crate) fn reacquire_lock(&self) -> Result<(), String> {
+        let mut guard = self.inner.file.write().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let (reopened, _) = open_and_verify_pak(&self.inner.path, &self.inner.expected_sha256)?;
+            *guard = Some(reopened);
+        }
+        Ok(())
+    }
+}
+
+fn open_and_verify_pak(path: &Path, expected_sha256: &[u8; 32]) -> Result<(File, u64), String> {
+    let mut file = open_readonly_locked(path)
+        .map_err(|e| format!("无法打开前端资源包 {}：{e}", path.display()))?;
+    let (actual_sha256, file_len) =
+        hash_file(&mut file).map_err(|e| format!("无法读取前端资源包 {}：{e}", path.display()))?;
+    if actual_sha256 != *expected_sha256 {
+        return Err("前端资源包完整性校验失败，安装包可能已损坏或被篡改".to_owned());
+    }
+    if file_len < PAK_HEADER_LEN as u64 {
+        return Err("前端资源包文件头不完整".to_owned());
+    }
+    Ok((file, file_len))
 }
 
 impl SealedAssets {
@@ -101,18 +126,8 @@ impl SealedAssets {
         key_bytes: &[u8; 32],
         expected_sha256: &[u8; 32],
     ) -> Result<(Self, SealedAssetsHandle), String> {
-        let mut file = open_readonly_locked(path)
-            .map_err(|e| format!("无法打开前端资源包 {}：{e}", path.display()))?;
-
-        // 1. 流式计算整包 SHA-256 与总字节数
-        let (actual_sha256, file_len) = hash_file(&mut file)
-            .map_err(|e| format!("无法读取前端资源包 {}：{e}", path.display()))?;
-        if actual_sha256 != *expected_sha256 {
-            return Err("前端资源包完整性校验失败，安装包可能已损坏或被篡改".to_owned());
-        }
-        if file_len < PAK_HEADER_LEN as u64 {
-            return Err("前端资源包文件头不完整".to_owned());
-        }
+        // 1. 打开只读锁句柄并流式核验整包 SHA-256 与最小字节数
+        let (file, file_len) = open_and_verify_pak(path, expected_sha256)?;
 
         // 2. 解析 32 字节文件头
         let mut header = [0u8; PAK_HEADER_LEN];
@@ -163,6 +178,7 @@ impl SealedAssets {
 
         let inner = Arc::new(SealedAssetsInner {
             path: path.to_path_buf(),
+            expected_sha256: *expected_sha256,
             file: RwLock::new(Some(file)),
             key,
             entries,
@@ -190,11 +206,12 @@ impl SealedAssets {
                 false
             }
         };
-        // 若更新取消曾临时释放锁，则自动重开只读句柄
+        // 若更新取消曾临时释放锁，则自动重开只读句柄并复核整包 SHA-256
         if !read_ok {
             let mut guard = self.inner.file.write().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
-                let reopened = open_readonly_locked(&self.inner.path).ok()?;
+                let (reopened, _) =
+                    open_and_verify_pak(&self.inner.path, &self.inner.expected_sha256).ok()?;
                 *guard = Some(reopened);
             }
             let f = guard.as_ref()?;
@@ -600,5 +617,39 @@ mod tests {
         pak[last] ^= 0x01;
         std::fs::write(&pak_path, &pak).unwrap();
         assert!(SealedAssets::open(&pak_path, &key, &sha).is_err());
+    }
+
+    #[test]
+    fn rejects_tampered_pak_on_reopen_after_lock_release() {
+        let dir = TestDir::new("tamper-reopen");
+        let pak_path = dir.path().join("frontend.pak");
+        let key = [0x33u8; 32];
+        let (mut pak, sha) = build_test_pak(&key, &[("/index.html", b"hello-reopen", vec![])]);
+        std::fs::write(&pak_path, &pak).unwrap();
+
+        let (assets, handle) = SealedAssets::open(&pak_path, &key, &sha).unwrap();
+        handle.release_lock();
+
+        // 锁释放窗口内若磁盘包被追加或篡改，重锁与懒重开都必须被整包 SHA-256 拒绝
+        pak.push(0xFF);
+        std::fs::write(&pak_path, &pak).unwrap();
+        assert!(handle.reacquire_lock().is_err());
+        assert!(
+            <SealedAssets as Assets<tauri::Wry>>::get(&assets, &AssetKey::from("index.html"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sealed_frontend_dist_parses_as_directory_not_url() {
+        use tauri::utils::config::FrontendDist;
+
+        // 相对 POSIX 路径必须反序列化为 Directory，保证运行时导航到 tauri.localhost
+        let rel: FrontendDist =
+            serde_json::from_str(r#""../../../dist/frontend-sealed-empty""#).unwrap();
+        assert!(
+            matches!(rel, FrontendDist::Directory(_)),
+            "expected FrontendDist::Directory, got {rel:?}"
+        );
     }
 }

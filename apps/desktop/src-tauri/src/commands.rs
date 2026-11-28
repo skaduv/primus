@@ -940,6 +940,11 @@ pub(crate) fn update_install(
             Ok(())
         }
         Ok(LaunchOutcome::Cancelled | LaunchOutcome::Deferred) => {
+            if let Some(handle) = sealed_assets.inner()
+                && let Err(reopen_err) = handle.reacquire_lock()
+            {
+                eprintln!("[sealed_assets] 更新取消后重新加锁前端资源包失败：{reopen_err}");
+            }
             drop(hold);
             updater.set_installing(false);
             Err(UpdateError::new(
@@ -948,6 +953,11 @@ pub(crate) fn update_install(
             ))
         }
         Err(e) => {
+            if let Some(handle) = sealed_assets.inner()
+                && let Err(reopen_err) = handle.reacquire_lock()
+            {
+                eprintln!("[sealed_assets] 更新失败后重新加锁前端资源包失败：{reopen_err}");
+            }
             drop(hold);
             updater.set_installing(false);
             Err(e)

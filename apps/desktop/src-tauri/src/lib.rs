@@ -93,22 +93,33 @@ pub fn run() {
     });
 
     #[cfg(primus_sealed_core)]
-    let sealed_ipc_cfg = resolved_layout.as_ref().ok().and_then(|layout| {
-        let key_bytes = builtin::sealed_core_key();
-        let key: [u8; 32] = key_bytes.as_slice().try_into().ok()?;
-        let expected_node_exe = layout
-            .node
-            .parent()
-            .is_some_and(|p| !p.as_os_str().is_empty())
-            .then(|| layout.node.clone());
-        Some(local_proxy::SealedPipeIpcConfig {
-            core_key: sealed_pipe::ZeroizingKey::new(key),
-            tmp_dir: data_paths.tmp_dir(),
-            expected_node_exe,
+    let (sealed_ipc_cfg, sealed_ipc_parents) = resolved_layout
+        .as_ref()
+        .ok()
+        .filter(|layout| layout.sealed.as_ref().is_some_and(|s| s.loader.is_none()))
+        .and_then(|layout| {
+            let key_bytes = builtin::sealed_core_key();
+            let key: [u8; 32] = key_bytes.as_slice().try_into().ok()?;
+            let expected_node_exe = layout
+                .node
+                .parent()
+                .is_some_and(|p| !p.as_os_str().is_empty())
+                .then(|| layout.node.clone());
+            let allowed_parents = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+            let cfg = local_proxy::SealedPipeIpcConfig {
+                core_key: sealed_pipe::ZeroizingKey::new(key),
+                tmp_dir: data_paths.tmp_dir(),
+                expected_node_exe,
+                allowed_parents: Arc::clone(&allowed_parents),
+            };
+            Some((Some(cfg), Some(allowed_parents)))
         })
-    });
+        .unwrap_or((None, None));
     #[cfg(not(primus_sealed_core))]
-    let sealed_ipc_cfg: Option<local_proxy::SealedPipeIpcConfig> = None;
+    let (sealed_ipc_cfg, sealed_ipc_parents): (
+        Option<local_proxy::SealedPipeIpcConfig>,
+        Option<local_proxy::AllowedSealedParents>,
+    ) = (None, None);
 
     // 本地回环代理（ADR 0028）：隔离三组内置服务密钥，真实密钥永远不离开 Primus.exe
     let local_proxy = match local_proxy::LocalProxy::start(sealed_ipc_cfg) {
@@ -132,7 +143,10 @@ pub fn run() {
     // Core 进程监管：生产模式只用内置官方签名 node.exe（ADR 0028），所有 Core 放进独立作业对象（第 2.2 节）
     let supervisor = resolved_layout.and_then(|layout| {
         supervisor::Supervisor::new(layout, data_paths.clone())
-            .map(|s| s.with_proxy(proxy_endpoint))
+            .map(|s| {
+                s.with_proxy(proxy_endpoint)
+                    .with_sealed_ipc_parents(sealed_ipc_parents)
+            })
             .map_err(|e| format!("无法创建内核进程作业对象：{e}"))
     });
     let supervisor = match supervisor {
@@ -268,18 +282,28 @@ pub fn run() {
             let market_dirs = market::MarketDirs::new(&data_paths);
             move |app| {
                 // 待装的更新（第 3.6 节）：插件（含单实例）已初始化，到这里已确认是主实例；在创建窗口、写入模型配置
-                // 与拉起 Core 之前处理。版本更高时校验后经 UAC 拉起安装器并立即退出（安装器结束后以普通权限重新打开）；
-                // 已装过或无效的待装包清理掉；用户取消 UAC 时照常启动，前端再次提示
+                // 与拉起 Core 之前处理。仅当确实存在校验通过、即将拉起安装器的待装包时才释放资源只读锁；
+                // 用户取消 UAC 时重新获取并复核 frontend.pak 只读锁，避免常规启动出现任何锁空窗。
                 let updater = app.state::<Arc<updater::Updater>>().inner().clone();
-                if let Some(h) = app
+                let sealed_handle = app
                     .try_state::<Option<sealed_assets::SealedAssetsHandle>>()
-                    .and_then(|s| s.inner().as_ref().cloned())
-                {
-                    h.release_lock();
-                }
-                app.state::<supervisor::Supervisor>().release_resource_locks();
-                if updater::install_on_startup(&updater) {
+                    .and_then(|s| s.inner().as_ref().cloned());
+                let mut released_for_startup_update = false;
+                if updater::install_on_startup(&updater, || {
+                    released_for_startup_update = true;
+                    if let Some(ref h) = sealed_handle {
+                        h.release_lock();
+                    }
+                    app.state::<supervisor::Supervisor>().release_resource_locks();
+                }) {
                     std::process::exit(0);
+                }
+                if released_for_startup_update
+                    && let Some(ref h) = sealed_handle
+                    && let Err(err) = h.reacquire_lock()
+                {
+                    platform::show_error(&err);
+                    std::process::exit(1);
                 }
                 if let Some(ref message) = sealed_assets_error {
                     platform::show_error(message);
