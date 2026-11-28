@@ -86,6 +86,7 @@ function commonBuildOptions() {
 		legalComments: "none",
 		logLevel: "warning",
 		metafile: true,
+		minifyIdentifiers: true,
 		minifySyntax: true,
 		minifyWhitespace: true,
 		platform: "node",

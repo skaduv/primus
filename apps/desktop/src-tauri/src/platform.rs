@@ -10,6 +10,7 @@ use std::path::Path;
 use crate::paths::RepairChoice;
 
 pub(crate) mod proxy;
+pub(crate) mod sealed_pipe;
 pub(crate) mod speech;
 pub(crate) mod toast;
 pub(crate) mod webview_permissions;
@@ -1431,9 +1432,26 @@ pub(crate) fn auto_grant_microphone(window: &tauri::WebviewWindow) {
     }
 }
 
+/// 生产构建 WebView2 加固（[`webview_permissions::harden_webview`]）。
+#[cfg(windows)]
+pub(crate) fn harden_webview(window: &tauri::WebviewWindow) {
+    let result = window.with_webview(|webview| {
+        if let Err(e) = webview_permissions::harden_webview(&webview.controller()) {
+            eprintln!("WebView2 安全加固失败：{e}");
+        }
+    });
+    if let Err(e) = result {
+        eprintln!("WebView2 安全加固失败：{e}");
+    }
+}
+
 /// 其他平台：语音输入不可用，不处理权限。
 #[cfg(not(windows))]
 pub(crate) fn auto_grant_microphone(_window: &tauri::WebviewWindow) {}
+
+/// 其他平台：不处理 WebView2 COM 加固。
+#[cfg(not(windows))]
+pub(crate) fn harden_webview(_window: &tauri::WebviewWindow) {}
 
 /// 其他平台没有原子接口，分两步设置。
 #[cfg(not(windows))]

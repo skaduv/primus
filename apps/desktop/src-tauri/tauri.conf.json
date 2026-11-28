@@ -24,7 +24,8 @@
         "transparent": true,
         "windowEffects": { "effects": ["acrylic"] },
         "label": "main",
-        "create": false
+        "create": false,
+        "devtools": false
       }
     ],
     "security": {

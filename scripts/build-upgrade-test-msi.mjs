@@ -66,13 +66,21 @@ mkdirSync(outDir, { recursive: true });
 const msi = join(outDir, msiFileName(version, args.arch));
 rmSync(`${msi}.sig`, { force: true });
 
+const sealedCoreDir = join(root, "dist/agent-core-sealed");
+const sealedFrontendDir = join(root, "dist/frontend-sealed");
+if (!existsSync(join(sealedCoreDir, "core.dat")))
+  fail(`未找到 ${join(sealedCoreDir, "core.dat")}，请先运行 build-msi.mjs`);
+if (!existsSync(join(sealedFrontendDir, "frontend.pak")))
+  fail(`未找到 ${join(sealedFrontendDir, "frontend.pak")}，请先运行 build-msi.mjs`);
+
 run(
   "wix",
   wixBuildArgs({
     arch: args.arch,
     appDir,
-    coreDir: join(root, "dist/agent-core"),
+    coreDir: sealedCoreDir,
     runtimeDir: join(root, "dist/runtime"),
+    frontendDir: sealedFrontendDir,
     webview2Setup: WEBVIEW2_BOOTSTRAPPER,
     productVersion: msiProductVersion(version),
     primusVersion: version,

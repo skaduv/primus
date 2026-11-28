@@ -18,6 +18,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Map, Value, json};
 
+use crate::local_proxy::LocalProxyEndpoint;
 use crate::providers::{
     self, Api, FetchedModel, PROVIDERS_FILE, Provider, ProviderModel, ProviderStore,
 };
@@ -25,6 +26,8 @@ use crate::vault::Vault;
 
 const MODELS_FILE: &str = "models.json";
 const SETTINGS_FILE: &str = "settings.json";
+/// `models.json` 中内置隐藏渠道走本地代理时使用的令牌引用（由 Core 从环境变量 `PRIMUS_PROXY_TOKEN` 解析）。
+const PROXY_TOKEN_REF: &str = "$PRIMUS_PROXY_TOKEN";
 
 /// 没有可用模型时 `models_get` 的提示。
 pub(crate) const NO_MODELS: &str = "还没有可用的模型：请在设置中添加模型渠道并获取模型列表";
@@ -48,18 +51,32 @@ pub(crate) struct ModelSummary {
 /// 由渠道生成 Core 的 `models.json` 内容与模型摘要。
 ///
 /// 只收录启用、`has_key` 为真且至少有一个模型的渠道；`command` 给出某渠道的取密钥命令。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn models_json(
     store: &ProviderStore,
     has_key: impl Fn(&str) -> bool,
     command: impl Fn(&str) -> String,
+) -> (String, Vec<ModelSummary>) {
+    models_json_with_endpoint(store, |p| {
+        has_key(&p.id).then(|| (p.base_url.clone(), command(&p.id)))
+    })
+}
+
+/// 由渠道生成 Core 的 `models.json` 内容与模型摘要：`endpoint` 返回 `Some((baseUrl, apiKey))` 时收录该渠道。
+fn models_json_with_endpoint(
+    store: &ProviderStore,
+    mut endpoint: impl FnMut(&Provider) -> Option<(String, String)>,
 ) -> (String, Vec<ModelSummary>) {
     let mut out = Map::new();
     let mut summaries = Vec::new();
     for p in store
         .providers
         .iter()
-        .filter(|p| p.enabled && !p.models.is_empty() && has_key(&p.id))
+        .filter(|p| p.enabled && !p.models.is_empty())
     {
+        let Some((base_url, api_key)) = endpoint(p) else {
+            continue;
+        };
         let models: Vec<Value> = p
             .models
             .iter()
@@ -92,9 +109,9 @@ pub(crate) fn models_json(
             p.id.clone(),
             json!({
                 "name": p.name,
-                "baseUrl": p.base_url,
+                "baseUrl": base_url,
                 "api": p.api.as_str(),
-                "apiKey": command(&p.id),
+                "apiKey": api_key,
                 "models": models,
             }),
         );
@@ -146,18 +163,21 @@ fn is_outdated_builtin(provider: &Provider) -> bool {
         && provider.base_url != seed.base_url
 }
 
-/// 隐藏的内置渠道无法从界面更新密钥：保险库里没有密钥或是历史内置密钥时同步为当前常量；
-/// 其他值是用户自己换的密钥，保留。返回是否写入。
-fn sync_builtin_key(vault: &Vault, provider_id: &str) -> io::Result<bool> {
+/// 内置隐藏渠道改由本地反向代理隔离（ADR 0028），真实内置密钥不再写入保险库：
+/// 旧版本曾写入保险库的当前或历史内置密钥在启动/恢复时清理；用户自己换的密钥原样保留。返回是否清理。
+fn purge_builtin_vault_key(vault: &Vault, provider_id: &str) -> io::Result<bool> {
     let secret = providers::secret_name(provider_id);
-    let stale = match vault.get(&secret) {
-        Ok(None) => true,
-        Ok(Some(key)) => crate::builtin::is_legacy_api_key(&key),
-        // 读不出来时交给 ensure 处理（它会备份后重建保险库）
-        Err(_) => true,
+    let current_builtin = crate::builtin::api_key();
+    let should_remove = match vault.get(&secret) {
+        Ok(Some(key)) => key == current_builtin.as_str() || crate::builtin::is_legacy_api_key(&key),
+        Ok(None) => false,
+        // 保险库不可读时不阻断内置渠道走本地代理
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => false,
+        Err(e) => return Err(e),
     };
-    if stale {
-        vault.ensure(&secret, crate::builtin::api_key().as_str())
+    if should_remove {
+        vault.remove(&secret)?;
+        Ok(true)
     } else {
         Ok(false)
     }
@@ -314,19 +334,46 @@ pub(crate) fn apply_skills_dir(
 }
 
 /// 应用渠道配置：写 `models.json`，默认模型失效时改为第一个可用模型（没有时清除）。返回可用模型。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn apply(
     store: &ProviderStore,
     core_dir: &Path,
     vault: &Vault,
     exe: &Path,
 ) -> io::Result<Vec<ModelSummary>> {
-    // 先确认路径能安全写进命令（与渠道无关），再逐个生成
-    secret_command(exe, "check")?;
-    let (text, models) = models_json(
-        store,
-        |id| matches!(vault.get(&providers::secret_name(id)), Ok(Some(_))),
-        |id| secret_command(exe, id).unwrap_or_default(),
-    );
+    apply_with_proxy(store, core_dir, vault, exe, None)
+}
+
+/// 同 [`apply`]；未修改的隐藏内置渠道（且用户未在保险库写入自定义密钥）走本地代理，真实密钥不落保险库与 Core。
+pub(crate) fn apply_with_proxy(
+    store: &ProviderStore,
+    core_dir: &Path,
+    vault: &Vault,
+    exe: &Path,
+    proxy: Option<&LocalProxyEndpoint>,
+) -> io::Result<Vec<ModelSummary>> {
+    let mut cmd_err: Option<io::Error> = None;
+    let (text, models) = models_json_with_endpoint(store, |p| {
+        let vault_has_key = matches!(vault.get(&providers::secret_name(&p.id)), Ok(Some(_)));
+        if is_pristine_builtin(p) && !vault_has_key {
+            return proxy.map(|ep| (ep.chat_base_url(), PROXY_TOKEN_REF.to_owned()));
+        }
+        if !vault_has_key {
+            return None;
+        }
+        match secret_command(exe, &p.id) {
+            Ok(cmd) => Some((p.base_url.clone(), cmd)),
+            Err(e) => {
+                if cmd_err.is_none() {
+                    cmd_err = Some(e);
+                }
+                None
+            }
+        }
+    });
+    if let Some(e) = cmd_err {
+        return Err(e);
+    }
     write_if_changed(&core_dir.join(MODELS_FILE), &text)?;
     let keep = current_default(core_dir).is_some_and(|key| models.iter().any(|m| m.key == key));
     if !keep {
@@ -419,6 +466,7 @@ pub(crate) struct ModelConfigState {
     core_dir: PathBuf,
     vault_dir: PathBuf,
     providers_file: PathBuf,
+    proxy: Option<LocalProxyEndpoint>,
     inner: Mutex<Applied>,
     listener: Mutex<Option<Listener>>,
 }
@@ -452,9 +500,15 @@ impl ModelConfigState {
             core_dir,
             vault_dir,
             providers_file: app_dir.join(PROVIDERS_FILE),
+            proxy: None,
             inner: Mutex::new(Applied::default()),
             listener: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_proxy(mut self, proxy: Option<LocalProxyEndpoint>) -> Self {
+        self.proxy = proxy;
+        self
     }
 
     fn vault(&self) -> Vault {
@@ -505,8 +559,14 @@ impl ModelConfigState {
         inner.version = store.as_ref().ok().map(|s| s.version);
         let result = store.and_then(|store| {
             let exe = std::env::current_exe().map_err(|e| format!("无法定位 Primus.exe：{e}"))?;
-            apply(&store, &self.core_dir, &self.vault(), &exe)
-                .map_err(|e| format!("写入模型配置失败：{e}"))
+            apply_with_proxy(
+                &store,
+                &self.core_dir,
+                &self.vault(),
+                &exe,
+                self.proxy.as_ref(),
+            )
+            .map_err(|e| format!("写入模型配置失败：{e}"))
         });
         inner.loaded = true;
         match result {
@@ -522,26 +582,26 @@ impl ModelConfigState {
         }
     }
 
-    /// 确保内置渠道、密钥与旧版令牌迁移就绪；返回是否需要获取内置渠道的模型列表。
+    /// 确保内置渠道与旧版令牌迁移就绪；返回是否需要获取内置渠道的模型列表。
     ///
     /// 首次启动写入种子；之后只要渠道未被修改、仍启用，即使已有模型也在每次启动时获取。
     /// 用户修改或停用后不再覆盖，该渠道也不再隐藏，用户可以从界面继续管理。
+    /// 内置密钥不再写入保险库（ADR 0028），旧版写入的内置密钥在启动时清理。
     pub(crate) fn prepare_builtin(&self) -> bool {
         let _inner = self.lock();
         let vault = self.vault();
-        if let Err(e) = vault.remove(crate::builtin::LEGACY_TOKEN_ID) {
+        if let Err(e) = vault.remove(crate::builtin::LEGACY_TOKEN_ID)
+            && e.kind() != io::ErrorKind::InvalidData
+        {
             eprintln!("[core_config] 删除旧版内置令牌失败：{e}");
+        }
+        // 无论内置渠道当前是否启用、改名或已移除，启动时都清理保险库中已知的当前/历史内置密钥
+        // （保留用户自行填入的非内置自定义密钥，且不改变渠道启用状态）。
+        if let Err(e) = purge_builtin_vault_key(&vault, crate::builtin::SEED_PROVIDER_ID) {
+            eprintln!("[core_config] 清理旧版内置渠道密钥失败：{e}");
         }
         if !self.providers_file.exists() {
             let provider = crate::builtin::seed_provider();
-            // 先存密钥再写文件：密钥存不进去时不写文件，下次启动重试
-            if let Err(e) = vault.ensure(
-                &providers::secret_name(&provider.id),
-                crate::builtin::api_key().as_str(),
-            ) {
-                eprintln!("[core_config] 内置渠道密钥写入保险库失败：{e}");
-                return false;
-            }
             let store = ProviderStore {
                 providers: vec![provider],
                 ..ProviderStore::default()
@@ -579,14 +639,7 @@ impl ModelConfigState {
             }
         }
         let provider = &store.providers[index];
-        if !is_pristine_builtin(provider) {
-            return false;
-        }
-        if let Err(e) = sync_builtin_key(&vault, &provider.id) {
-            eprintln!("[core_config] 内置渠道密钥更新失败：{e}");
-            return false;
-        }
-        true
+        is_pristine_builtin(provider)
     }
 
     /// 重新读取 `providers.json` 并生成 Core 配置（启动时与 `models_refresh`）。失败时记录原因，不影响 App 启动。
@@ -666,11 +719,13 @@ impl ModelConfigState {
             .iter()
             .map(|p| {
                 let key = vault.get(&providers::secret_name(&p.id)).ok().flatten();
+                let hidden = is_pristine_builtin(p);
+                let has_key = key.is_some() || (hidden && self.proxy.is_some());
                 ProviderView {
                     provider: p.clone(),
-                    has_key: key.is_some(),
+                    has_key,
                     key_hint: key.as_deref().and_then(providers::key_hint),
-                    hidden: is_pristine_builtin(p),
+                    hidden,
                 }
             })
             .collect()
@@ -734,19 +789,19 @@ impl ModelConfigState {
                 None => store.providers.push(provider),
             }
             store.save(&self.providers_file)?;
-            // 内置渠道恢复为种子配置后立即重新隐藏，用户无法再改密钥：先同步密钥（与模型清单无关），
+            // 内置渠道恢复为种子配置后立即重新隐藏，清理旧版内置密钥使其改走本地代理；
             // 模型清单为空时再由薄壳命令在后台获取
             let restored_builtin = index.is_some_and(|i| is_pristine_builtin(&store.providers[i]));
-            let builtin_key_synced = restored_builtin
-                && sync_builtin_key(&self.vault(), &id).unwrap_or_else(|e| {
-                    eprintln!("[core_config] 内置渠道密钥更新失败：{e}");
+            let builtin_key_purged = restored_builtin
+                && purge_builtin_vault_key(&self.vault(), &id).unwrap_or_else(|e| {
+                    eprintln!("[core_config] 清理旧版内置渠道密钥失败：{e}");
                     false
                 });
             let views = self.views(&store);
             let fetch_builtin_models =
                 restored_builtin && index.is_some_and(|i| store.providers[i].models.is_empty());
             self.regenerate(&mut inner, Ok(store));
-            if (key_changed || builtin_key_synced) && index.is_some() {
+            if (key_changed || builtin_key_purged) && index.is_some() {
                 self.touch_models_file();
             }
             (views, fetch_builtin_models)
@@ -865,11 +920,11 @@ impl ModelConfigState {
         else {
             return Ok(None);
         };
-        let key = self
-            .vault()
-            .get(&providers::secret_name(&provider.id))
-            .map_err(|e| format!("读取密钥失败：{e}"))?
-            .ok_or("该渠道还没有保存 API 密钥")?;
+        // 若用户在保险库里自定义了密钥则优先使用；否则直接从 builtin 取真实内置密钥（不经保险库）
+        let key = match self.vault().get(&providers::secret_name(&provider.id)) {
+            Ok(Some(custom)) => custom,
+            _ => crate::builtin::api_key().as_str().to_owned(),
+        };
         Ok(Some((provider.clone(), key)))
     }
 
@@ -1225,7 +1280,11 @@ mod tests {
 
     fn state(tag: &str) -> (PathBuf, ModelConfigState) {
         let root = temp_dir(tag);
-        let state = ModelConfigState::new(root.join("core"), root.join("vault"), &root.join("app"));
+        let state = ModelConfigState::new(root.join("core"), root.join("vault"), &root.join("app"))
+            .with_proxy(Some(LocalProxyEndpoint::fake_for_test(
+                43210,
+                "ephemeral-tok",
+            )));
         (root, state)
     }
 
@@ -1236,6 +1295,10 @@ mod tests {
         vault
             .set(crate::builtin::LEGACY_TOKEN_ID, "old-token")
             .unwrap();
+        // 模拟旧版曾将内置密钥写入保险库
+        vault
+            .set("provider:ioply", crate::builtin::api_key().as_str())
+            .unwrap();
         assert!(state.info().error.is_some(), "未就绪");
 
         assert!(state.prepare_builtin(), "首次启动写入内置渠道并获取模型");
@@ -1245,8 +1308,9 @@ mod tests {
             "旧令牌被删除"
         );
         assert_eq!(
-            vault.get("provider:ioply").unwrap().as_deref(),
-            Some(crate::builtin::api_key().as_str())
+            vault.get("provider:ioply").unwrap(),
+            None,
+            "内置渠道密钥绝不留在保险库中（改走本地代理）"
         );
         let text = fs::read_to_string(root.join("app").join(PROVIDERS_FILE)).unwrap();
         assert!(!text.contains(crate::builtin::api_key().as_str()));
@@ -1254,10 +1318,7 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].provider.id, "ioply");
         assert!(list[0].has_key);
-        assert_eq!(
-            list[0].key_hint,
-            providers::key_hint(crate::builtin::api_key().as_str())
-        );
+        assert_eq!(list[0].key_hint, None, "内置代理模式不暴露真实密钥末位");
         assert!(list[0].hidden);
         let json = serde_json::to_string(&list).unwrap();
         assert!(
@@ -1274,9 +1335,9 @@ mod tests {
             .unwrap();
         assert!(state.prepare_builtin(), "空模型继续重试");
         assert_eq!(
-            vault.get("provider:ioply").unwrap().as_deref(),
-            Some(crate::builtin::api_key().as_str()),
-            "隐藏渠道的历史内置密钥同步为当前内置密钥"
+            vault.get("provider:ioply").unwrap(),
+            None,
+            "隐藏渠道的历史内置密钥启动时被清理"
         );
         vault.set("provider:ioply", "sk-user-own-key").unwrap();
         assert!(state.prepare_builtin());
@@ -1288,9 +1349,9 @@ mod tests {
         vault.remove("provider:ioply").unwrap();
         assert!(state.prepare_builtin());
         assert_eq!(
-            vault.get("provider:ioply").unwrap().as_deref(),
-            Some(crate::builtin::api_key().as_str()),
-            "缺少密钥时补上内置密钥"
+            vault.get("provider:ioply").unwrap(),
+            None,
+            "缺少密钥时不向保险库回写内置密钥"
         );
 
         // 内置渠道还没有模型：空配置 + 提示，不崩溃
@@ -1299,8 +1360,23 @@ mod tests {
         assert_eq!(info.error.as_deref(), Some(NO_MODELS));
         assert_eq!(info.version, Some(1));
 
-        // 模型仍为空时下次启动重试；内置渠道本身不能通过渠道命令修改或删除
-        assert!(state.prepare_builtin(), "获取失败后下次启动重试");
+        // 写入内置模型后，models.json 指向本地代理 + $PRIMUS_PROXY_TOKEN，绝不含真实密钥或 --secret
+        let file = root.join("app").join(PROVIDERS_FILE);
+        let mut s = ProviderStore::load(&file).unwrap().unwrap();
+        s.providers[0].models = vec![model("gpt-5.4")];
+        s.save(&file).unwrap();
+        let info = state.refresh();
+        assert_eq!(info.default_model.as_deref(), Some("ioply/gpt-5.4"));
+        let models_text = fs::read_to_string(root.join("core").join(MODELS_FILE)).unwrap();
+        let models_val: Value = serde_json::from_str(&models_text).unwrap();
+        assert_eq!(
+            models_val["providers"]["ioply"]["baseUrl"],
+            "http://127.0.0.1:43210/chat/v1"
+        );
+        assert_eq!(models_val["providers"]["ioply"]["apiKey"], PROXY_TOKEN_REF);
+        assert!(!models_text.contains(crate::builtin::api_key().as_str()));
+
+        // 内置渠道本身不能通过渠道命令修改或删除
         assert!(state.provider_delete("ioply").is_err());
         assert!(
             state
@@ -1359,8 +1435,9 @@ mod tests {
         assert!(store.providers[0].models.is_empty(), "旧网关的模型清单作废");
         assert!(state.providers_list().unwrap()[0].hidden, "迁移后重新隐藏");
         assert_eq!(
-            vault.get("provider:ioply").unwrap().as_deref(),
-            Some(crate::builtin::api_key().as_str())
+            vault.get("provider:ioply").unwrap(),
+            None,
+            "迁移后旧内置密钥从保险库清理"
         );
 
         // 停用的旧地址渠道也迁移地址，但保持停用、可见，不触发获取
@@ -1406,13 +1483,15 @@ mod tests {
         );
         assert!(state.prepare_builtin(), "模型仍为空时允许后台获取");
 
-        // 已有模型的停用渠道恢复种子配置：不获取模型，但缺失或历史内置密钥仍要同步
+        // 已有模型的停用渠道恢复种子配置：不获取模型，旧内置密钥被清理并切回本地代理
         let vault = Vault::new(&root.join("vault"));
         let mut store = ProviderStore::load(&file).unwrap().unwrap();
         store.providers[0].enabled = false;
         store.providers[0].models = vec![model("kept")];
         store.save(&file).unwrap();
-        vault.remove("provider:ioply").unwrap();
+        vault
+            .set("provider:ioply", crate::builtin::TEST_LEGACY_API_KEY)
+            .unwrap();
         let mut reenable = input(Some("ioply"), "ioply", None, &["kept"]);
         reenable.api = seed.api;
         reenable.base_url = seed.base_url.clone();
@@ -1420,10 +1499,11 @@ mod tests {
         assert!(changed.providers[0].hidden);
         assert!(!changed.fetch_builtin_models, "已有模型不获取");
         assert_eq!(
-            vault.get("provider:ioply").unwrap().as_deref(),
-            Some(crate::builtin::api_key().as_str()),
-            "恢复种子配置时同步缺失的密钥"
+            vault.get("provider:ioply").unwrap(),
+            None,
+            "恢复种子配置时清理保险库中的历史内置密钥"
         );
+        assert_eq!(changed.models.default_model.as_deref(), Some("ioply/kept"));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1835,6 +1915,92 @@ mod tests {
             .unwrap();
         // 注册时先推送一次当前配置
         assert_eq!(*seen.lock().unwrap(), [0, 0, 1]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disabled_builtin_provider_purges_known_builtin_vault_key_but_keeps_custom_key() {
+        let (root, state) = state("disabled-builtin-purge");
+        fs::create_dir_all(root.join("app")).unwrap();
+        let mut disabled = crate::builtin::seed_provider();
+        disabled.enabled = false;
+        ProviderStore {
+            providers: vec![disabled],
+            ..ProviderStore::default()
+        }
+        .save(&root.join("app").join(PROVIDERS_FILE))
+        .unwrap();
+
+        let vault = Vault::new(&root.join("vault"));
+        let secret_id = providers::secret_name(crate::builtin::SEED_PROVIDER_ID);
+        vault
+            .set(&secret_id, crate::builtin::api_key().as_str())
+            .unwrap();
+        assert!(!state.prepare_builtin());
+        assert_eq!(vault.get(&secret_id).unwrap(), None);
+        let reloaded = ProviderStore::load(&root.join("app").join(PROVIDERS_FILE))
+            .unwrap()
+            .unwrap();
+        assert!(!reloaded.providers[0].enabled);
+
+        // 用户自定义密钥不被清理，且渠道仍保持停用
+        vault.set(&secret_id, "sk-user-custom-9999").unwrap();
+        assert!(!state.prepare_builtin());
+        assert_eq!(
+            vault.get(&secret_id).unwrap().as_deref(),
+            Some("sk-user-custom-9999")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dollar_exe_path_allows_local_proxy_builtin_and_rejects_secret_command_provider() {
+        let root = temp_dir("dollar-exe");
+        let core_dir = root.join("core");
+        let vault = Vault::new(&root.join("vault"));
+        let dollar_exe = Path::new("/opt/$primus/Primus.exe");
+        let proxy = LocalProxyEndpoint::fake_for_test(43123, "tok-abc");
+
+        let mut builtin_p = crate::builtin::seed_provider();
+        builtin_p.models = vec![model("m1")];
+        let store_only_builtin = ProviderStore {
+            providers: vec![builtin_p],
+            ..ProviderStore::default()
+        };
+        let models = apply_with_proxy(
+            &store_only_builtin,
+            &core_dir,
+            &vault,
+            dollar_exe,
+            Some(&proxy),
+        )
+        .expect("仅启用走本地代理的内置渠道时不应因 $ 路径拒绝生成");
+        assert_eq!(models.len(), 1);
+
+        // 一旦有走保险库取密钥命令的启用渠道，仍须报路径校验错误
+        vault.set("provider:user-gw", "sk-user-1111").unwrap();
+        let user_p = Provider {
+            id: "user-gw".into(),
+            name: "User GW".into(),
+            api: Api::OpenAiResponses,
+            base_url: "https://gw.example/v1".into(),
+            enabled: true,
+            models: vec![model("u1")],
+        };
+        let store_with_user = ProviderStore {
+            providers: vec![user_p],
+            ..ProviderStore::default()
+        };
+        assert!(
+            apply_with_proxy(
+                &store_with_user,
+                &core_dir,
+                &vault,
+                dollar_exe,
+                Some(&proxy)
+            )
+            .is_err()
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

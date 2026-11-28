@@ -1085,7 +1085,7 @@ fn handle_startup_launch(
 /// 启动时（数据目录就绪、单实例确认之后，创建窗口与拉起 Core 之前）处理待装包：
 /// 版本更高 → 校验后交给更新服务（或经 UAC 拉起安装器），成功或后台正在安装时返回 true（调用方立即退出）；
 /// 已装过或无效 → 清理。
-pub(crate) fn install_on_startup(updater: &Updater) -> bool {
+pub(crate) fn install_on_startup(updater: &Updater, before_launch: impl FnOnce()) -> bool {
     let pending = updater.read_pending();
     match startup_action(pending.as_ref(), updater.current_version()) {
         StartupAction::Nothing => {
@@ -1103,9 +1103,10 @@ pub(crate) fn install_on_startup(updater: &Updater) -> bool {
             if !updater.available() {
                 return false;
             }
-            let result = updater
-                .prepare_install()
-                .and_then(|p| launch(updater, p, InstallTrigger::Startup));
+            let result = updater.prepare_install().and_then(|p| {
+                before_launch();
+                launch(updater, p, InstallTrigger::Startup)
+            });
             handle_startup_launch(updater, result, crate::platform::show_info)
         }
     }
@@ -1415,12 +1416,16 @@ mod tests {
         let tmp = TempDir::new();
         let u = updater(&tmp, "1.2.3", Some(TAURI_PUBKEY));
         u.store_package(&pending("1.2.3"), HELLO).unwrap();
-        assert!(!install_on_startup(&u));
+        assert!(!install_on_startup(&u, || panic!(
+            "清理已装包时不应释放运行期资源锁"
+        )));
         assert_eq!(u.read_pending(), None);
         assert!(!tmp.0.join("updates/Primus_1.2.3_x64_zh-CN.msi").exists());
         // 没有描述的残留安装包也清掉，日志保留
         fs::write(tmp.0.join("updates/Primus_x.msi"), b"x").unwrap();
-        assert!(!install_on_startup(&u));
+        assert!(!install_on_startup(&u, || panic!(
+            "清理残留包时不应释放运行期资源锁"
+        )));
         assert!(!tmp.0.join("updates/Primus_x.msi").exists());
         assert!(tmp.0.join("updates/updater.log").exists());
     }
@@ -1436,8 +1441,10 @@ mod tests {
             u.prepare_install().err().map(|e| e.code),
             Some("unavailable")
         );
-        // 没有公钥时不尝试安装，也不删除待装包
-        assert!(!install_on_startup(&u));
+        // 没有公钥时不尝试安装，也不删除待装包，更不释放运行期资源锁
+        assert!(!install_on_startup(&u, || panic!(
+            "未启用自动更新时不应释放运行期资源锁"
+        )));
         assert!(u.read_pending().is_some());
     }
 
@@ -1475,7 +1482,9 @@ mod tests {
             ..pending("1.2.3")
         };
         u.store_package(&p, HELLO).unwrap();
-        assert!(!install_on_startup(&u));
+        assert!(!install_on_startup(&u, || panic!(
+            "放弃待装包时不应释放运行期资源锁"
+        )));
         assert_eq!(u.read_pending(), None);
         assert_eq!(u.abandoned_version().as_deref(), Some("1.2.3"));
         // 之后存入新版本、启动清理都不删放弃记录

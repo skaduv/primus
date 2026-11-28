@@ -19,7 +19,6 @@ import web, {
   localDate,
   PROMPT_SECTION,
   type PromptOptions,
-  SEARCH_SECRET_ID,
   syncActiveTools,
   type WebDeps,
 } from "./index.ts";
@@ -31,6 +30,7 @@ import {
   MAX_SUMMARY_CHARS,
   normalizeSearch,
   parseResults,
+  runSearch,
 } from "./search.ts";
 import {
   createDirectFetch,
@@ -67,20 +67,18 @@ function makeDeps(
   fetchImpl: (url: string, init?: RequestInit) => Promise<Response>,
   extra: Partial<WebDeps> = {},
 ) {
-  const run = vi.fn((_exe: string, _args: string[]) => "sk-key-a\nsk-key-b\n");
   const fetchMock = vi.fn((url: string | URL | Request, init?: RequestInit) =>
     fetchImpl(String(url), init),
   );
   let settingsText: string | undefined;
   const deps: WebDeps = {
     env: {
-      PRIMUS_EXE: "/opt/Primus/Primus.exe",
-      PRIMUS_SEARCH_BASE_URL: "https://search.example.test/v1/",
+      PRIMUS_SEARCH_BASE_URL: "http://127.0.0.1:43210/search/v1/",
+      PRIMUS_PROXY_TOKEN: "tok-test-search",
       PRIMUS_WEB_SETTINGS: "/data/users/S-1/app/web.json",
     },
     fetch: fetchMock as unknown as typeof fetch,
     lookup: async () => ["93.184.216.34"],
-    run,
     readSettings: () => settingsText,
     now: () => 1_000_000,
     ...extra,
@@ -88,7 +86,26 @@ function makeDeps(
   const setSettings = (text: string | undefined) => {
     settingsText = text;
   };
-  return { deps, run, fetchMock, setSettings };
+  return { deps, fetchMock, setSettings };
+}
+
+function twoKeySearch(
+  fetchImpl: (url: string, init?: RequestInit) => Promise<Response>,
+  query = "q",
+) {
+  const fetchMock = vi.fn((url: string | URL | Request, init?: RequestInit) =>
+    fetchImpl(String(url), init),
+  );
+  const pool = new KeyPool(["sk-key-a", "sk-key-b"], () => 1_000_000);
+  const run = () =>
+    runSearch(
+      fetchMock as unknown as typeof fetch,
+      pool,
+      "https://search.example.test/v1/",
+      normalizeSearch({ query }),
+      undefined,
+    );
+  return { fetchMock, run };
 }
 
 const authOf = (init?: RequestInit) =>
@@ -191,14 +208,13 @@ describe("密钥轮换", () => {
 describe("web_search 执行", () => {
   const ctxSignal = undefined;
 
-  it("取两把密钥，调用 /web-search，details 只给来源不含摘要", async () => {
-    const { deps, run, fetchMock } = makeDeps(async () => searchOk());
+  it("使用本地代理令牌调用 /web-search，details 只给来源不含摘要", async () => {
+    const { deps, fetchMock } = makeDeps(async () => searchOk());
     const w = createWeb(deps);
     const r = await w.search({ query: "乾元", freshness: "oneWeek", count: 3 }, ctxSignal);
-    expect(run).toHaveBeenCalledWith("/opt/Primus/Primus.exe", ["--secret", SEARCH_SECRET_ID]);
     const [url, init] = fetchMock.mock.calls[0] ?? [];
-    expect(url).toBe("https://search.example.test/v1/web-search");
-    expect(authOf(init)).toBe("Bearer sk-key-a");
+    expect(url).toBe("http://127.0.0.1:43210/search/v1/web-search");
+    expect(authOf(init)).toBe("Bearer tok-test-search");
     expect(JSON.parse(String(init?.body))).toEqual({
       query: "乾元",
       count: 3,
@@ -211,37 +227,33 @@ describe("web_search 执行", () => {
     expect(r.details.results).toHaveLength(2);
     expect(r.details.results[0]).not.toHaveProperty("summary");
     expect(r.content[0]?.text).toContain("长摘要内容");
-    // 第二次搜索轮到第二把密钥；密钥只取一次
-    await w.search({ query: "again" }, ctxSignal);
-    expect(authOf(fetchMock.mock.calls[1]?.[1])).toBe("Bearer sk-key-b");
-    expect(run).toHaveBeenCalledTimes(1);
   });
 
   it("一把限流 / 鉴权失败 / 服务端错误时换另一把，用户无感", async () => {
     for (const status of [429, 401, 503]) {
-      const { deps, fetchMock } = makeDeps(async (_u, init) =>
+      const { run, fetchMock } = twoKeySearch(async (_u, init) =>
         authOf(init) === "Bearer sk-key-a" ? json(status, { msg: "x" }) : searchOk(),
       );
-      const r = await createWeb(deps).search({ query: "q" }, undefined);
+      const r = await run();
       expect(r.details.status, String(status)).toBe("done");
       expect(fetchMock).toHaveBeenCalledTimes(2);
     }
   });
 
   it("业务码不是 200 时同样按状态处理", async () => {
-    const { deps, fetchMock } = makeDeps(async (_u, init) =>
+    const { run, fetchMock } = twoKeySearch(async (_u, init) =>
       authOf(init) === "Bearer sk-key-a" ? json(200, { code: 429, msg: "quota" }) : searchOk(),
     );
-    const r = await createWeb(deps).search({ query: "q" }, undefined);
+    const r = await run();
     expect(r.details.status).toBe("done");
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("网络错误换密钥；两把都失败时报告原因", async () => {
-    const { deps, fetchMock } = makeDeps(async () => {
+    const { run, fetchMock } = twoKeySearch(async () => {
       throw new TypeError("fetch failed");
     });
-    const r = await createWeb(deps).search({ query: "q" }, undefined);
+    const r = await run();
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(r.isError).toBe(true);
     expect(r.details).toMatchObject({ status: "failed", error: "无法连接搜索服务" });
@@ -270,7 +282,7 @@ describe("web_search 执行", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("缺少关键词、关闭联网、取不到密钥时直接失败，不发请求", async () => {
+  it("缺少关键词、关闭联网、缺少代理令牌时直接失败，不发请求", async () => {
     const a = makeDeps(async () => searchOk());
     expect((await createWeb(a.deps).search({ query: " " }, undefined)).details.error).toContain(
       "缺少",
@@ -280,9 +292,10 @@ describe("web_search 执行", () => {
       "关闭联网",
     );
     const b = makeDeps(async () => searchOk());
-    b.run.mockImplementation(() => {
-      throw new Error("denied");
-    });
+    b.deps.env = {
+      PRIMUS_SEARCH_BASE_URL: "http://127.0.0.1:43210/search/v1/",
+      PRIMUS_WEB_SETTINGS: "/data/users/S-1/app/web.json",
+    };
     expect((await createWeb(b.deps).search({ query: "q" }, undefined)).details.error).toBe(
       "搜索服务暂不可用",
     );
@@ -684,10 +697,10 @@ describe("审查补充", () => {
       () => new Response("x".repeat(5 * 1024 * 1024), { status: 503 }),
       () => json(200, null),
     ]) {
-      const { deps, fetchMock } = makeDeps(async (_u, init) =>
+      const { run, fetchMock } = twoKeySearch(async (_u, init) =>
         authOf(init) === "Bearer sk-key-a" ? bad() : searchOk(),
       );
-      const r = await createWeb(deps).search({ query: "q" }, undefined);
+      const r = await run();
       expect(r.details.status).toBe("done");
       expect(fetchMock).toHaveBeenCalledTimes(2);
     }
@@ -1043,10 +1056,10 @@ describe("审查补充", () => {
 
   it("HTTP 200 缺少 code 或 data 时换另一把密钥；合法的空结果照常接受", async () => {
     for (const bad of [{}, { data: { webPages: { value: [] } } }, { code: 200 }]) {
-      const { deps, fetchMock } = makeDeps(async (_u, init) =>
+      const { run, fetchMock } = twoKeySearch(async (_u, init) =>
         authOf(init) === "Bearer sk-key-a" ? json(200, bad) : searchOk(),
       );
-      const r = await createWeb(deps).search({ query: "q" }, undefined);
+      const r = await run();
       expect(r.details.status, JSON.stringify(bad)).toBe("done");
       expect(r.details.results).toHaveLength(2);
       expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -1071,11 +1084,11 @@ describe("审查补充", () => {
         { status },
       );
     for (const status of [429, 401, 503]) {
-      const { deps, fetchMock } = makeDeps(async (_u, init) =>
+      const { run, fetchMock } = twoKeySearch(async (_u, init) =>
         authOf(init) === "Bearer sk-key-a" ? hanging(status) : searchOk(),
       );
       const started = Date.now();
-      const r = await createWeb(deps).search({ query: "q" }, undefined);
+      const r = await run();
       expect(r.details.status, String(status)).toBe("done");
       expect(fetchMock).toHaveBeenCalledTimes(2);
       expect(Date.now() - started).toBeLessThan(1000);

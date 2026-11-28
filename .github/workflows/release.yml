@@ -197,8 +197,8 @@ jobs:
 
       # updater 密钥只给这一步：TAURI_SIGNING_PUBLIC_KEY 在编译 Primus.exe 与 PrimusUpdate.exe 时注入（build.rs 的
       # rerun-if-env-changed + option_env!），私钥给 MSI 生成 .sig；PRIMUS_REQUIRE_UPDATER_SIGNING=1
-      # 让构建脚本在密钥缺失时拒绝构建
-      - name: 构建 MSI（tauri build --no-bundle → wix build -arch ${{ matrix.arch }}）
+      # 让构建脚本在密钥缺失时拒绝构建。正式发布严禁传 --e2e-webdriver（保持 WebView2 完整锁死，ADR 0028）
+      - name: 构建 MSI（混淆密封 → tauri build --no-bundle → wix build -arch ${{ matrix.arch }}）
         run: node scripts/build-msi.mjs --arch ${{ matrix.arch }}
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -207,7 +207,7 @@ jobs:
           PRIMUS_REQUIRE_UPDATER_SIGNING: "1"
           PRIMUS_ASR_KEY: ${{ secrets.PRIMUS_ASR_KEY }}
 
-      - name: 检查安装包（文件名、大小、校验、MSI 平台、更新服务、两个 exe 的架构）
+      - name: 检查安装包（文件名、大小、校验、MSI 平台、更新服务、两个 exe 架构、Windows Defender 扫描）
         shell: pwsh
         run: ./scripts/check-installers.ps1 -Arch ${{ matrix.arch }}
 

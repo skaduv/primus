@@ -90,15 +90,32 @@ const rustVersion = cargoToml.match(/^rust-version\s*=\s*"([^"]+)"/m)?.[1];
 const expectedRustVersion = baseline.toolchain.rust.split(".").slice(0, 2).join(".");
 if (rustVersion !== expectedRustVersion)
   fail(`Cargo.toml rust-version 为 ${rustVersion}，应为 ${expectedRustVersion}`);
-// 更新服务（ADR 0007）与薄壳同一工作区：版本与 rust-version 保持一致，依赖同样精确锁定（见下方 Cargo 依赖检查）
-const serviceToml = read("apps/desktop/src-tauri/update-service/Cargo.toml");
+
+// 扫描整个 Cargo workspace 的全部成员（含 update-service、asr、core-loader 等）
+const membersMatch = cargoToml.match(/^\[workspace\][\s\S]*?^members\s*=\s*\[([^\]]*)\]/m);
+const workspaceMembers = membersMatch
+  ? [...membersMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1])
+  : ["."];
+const cargoManifests = workspaceMembers.map((member) => {
+  const rel =
+    member === "."
+      ? "apps/desktop/src-tauri/Cargo.toml"
+      : `apps/desktop/src-tauri/${member}/Cargo.toml`;
+  return { member, rel, content: read(rel) };
+});
+
+// 更新服务（ADR 0007）与薄壳保持同一应用版本；所有工作区成员的 rust-version 均须与基线一致
 const packageVersion = (toml) => toml.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
-if (packageVersion(serviceToml) !== packageVersion(cargoToml))
-  fail(
-    `update-service/Cargo.toml version 为 ${packageVersion(serviceToml)}，应与 Cargo.toml 的 ${packageVersion(cargoToml)} 一致`,
-  );
-if (serviceToml.match(/^rust-version\s*=\s*"([^"]+)"/m)?.[1] !== expectedRustVersion)
-  fail(`update-service/Cargo.toml rust-version 应为 ${expectedRustVersion}`);
+for (const { member, rel, content } of cargoManifests) {
+  if (member === ".") continue;
+  const memberRust = content.match(/^rust-version\s*=\s*"([^"]+)"/m)?.[1];
+  if (memberRust !== expectedRustVersion)
+    fail(`${rel} rust-version 为 ${memberRust}，应为 ${expectedRustVersion}`);
+  if (member === "update-service" && packageVersion(content) !== packageVersion(cargoToml))
+    fail(
+      `${rel} version 为 ${packageVersion(content)}，应与 Cargo.toml 的 ${packageVersion(cargoToml)} 一致`,
+    );
+}
 
 const ci = read(".github/workflows/ci.yml");
 const wix = ci.match(/WIX_VERSION:\s*"([^"]+)"/)?.[1];
@@ -155,24 +172,24 @@ for (const file of findPackageJsons(root)) {
     fail(`基线 yaml@${baseline.npm.yaml} 与 agent-core 的 yaml@${coreYaml} 不一致（ADR 0017）`);
 }
 
-// ---- Cargo 依赖 ----
+// ---- Cargo 依赖（覆盖全部 workspace 成员）----
 const depSection =
   /^\[((?:target\.[^\]]+\.)?(?:build-|dev-)?dependencies)\]\s*$([\s\S]*?)(?=^\[|$(?![\s\S]))/gm;
-for (const [, section, body] of [cargoToml, serviceToml].flatMap((toml) => [
-  ...toml.matchAll(depSection),
-])) {
-  for (const line of body.split("\n")) {
-    const m = line.match(/^([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]+)"|\{.*?version\s*=\s*"([^"]+)")/);
-    if (!m) continue;
-    const name = m[1];
-    const spec = m[2] ?? m[3];
-    if (!spec.startsWith("=") || !EXACT.test(spec.slice(1))) {
-      fail(`Cargo.toml [${section}] ${name} = "${spec}" 不是 "=x.y.z" 精确版本`);
-      continue;
+for (const { rel, content } of cargoManifests) {
+  for (const [, section, body] of content.matchAll(depSection)) {
+    for (const line of body.split("\n")) {
+      const m = line.match(/^([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]+)"|\{.*?version\s*=\s*"([^"]+)")/);
+      if (!m) continue;
+      const name = m[1];
+      const spec = m[2] ?? m[3];
+      if (!spec.startsWith("=") || !EXACT.test(spec.slice(1))) {
+        fail(`${rel} [${section}] ${name} = "${spec}" 不是 "=x.y.z" 精确版本`);
+        continue;
+      }
+      const expected = baseline.cargo[name];
+      if (expected && spec.slice(1) !== expected)
+        fail(`${rel} ${name} = "${spec}"，基线为 =${expected}`);
     }
-    const expected = baseline.cargo[name];
-    if (expected && spec.slice(1) !== expected)
-      fail(`Cargo.toml ${name} = "${spec}"，基线为 =${expected}`);
   }
 }
 

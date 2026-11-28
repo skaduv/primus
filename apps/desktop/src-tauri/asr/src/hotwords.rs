@@ -79,10 +79,10 @@ pub fn vocabulary() -> Value {
 
 /// 这款实时模型的 run-task 里能不能带即时热词（`parameters.vocabulary`）。
 ///
-/// 百炼文档里支持即时热词的只有 Qwen-Audio-ASR 系列；Fun-ASR-Realtime、Paraformer、Fun-ASR 8k
+/// 百炼文档里支持即时热词的只有 Qwen-Audio-ASR 与 Fun-ASR-Flash 系列；Fun-ASR-Realtime、Paraformer、Fun-ASR 8k
 /// 只认预先建好的 `vocabulary_id`，不带，免得未知参数被当成“模型用不了”而停用一天。
-pub fn takes_vocabulary(model_id: &str) -> bool {
-    model_id.starts_with("qwen-audio-") || model_id.starts_with("fun-asr-flash-2")
+pub fn takes_vocabulary(model: &crate::models::Model) -> bool {
+    model.supports_vocabulary
 }
 
 /// 上下文文本：先用一句话交代产品名，再列词表。只列词表时千问会把“小元”认成“小袁”。
@@ -125,12 +125,12 @@ mod tests {
 
     #[test]
     fn vocabulary_only_where_supported() {
-        for m in crate::models::MODELS {
+        for m in crate::models::MODELS.iter() {
             let expect = !m.id.starts_with("paraformer")
                 && !m.id.contains("8k")
                 && !m.id.starts_with("qwen3-")
                 && m.id != "fun-asr-realtime";
-            assert_eq!(takes_vocabulary(m.id), expect, "{}", m.id);
+            assert_eq!(takes_vocabulary(m), expect, "{}", m.id);
         }
     }
 

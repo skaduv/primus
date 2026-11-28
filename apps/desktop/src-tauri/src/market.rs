@@ -25,7 +25,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::builtin::{MARKET_BASE_URL, MARKET_INDEX_FILE};
+use crate::builtin::{MARKET_INDEX_FILE, market_base_url};
 use crate::skill_archive::{self, ArchiveError};
 
 /// 重定向只允许到这些主机（GitHub 发布附件的下载地址）。
@@ -230,7 +230,8 @@ fn asset_url(name: &str) -> Result<String, MarketError> {
     if !valid_asset_name(name) {
         return Err(invalid(format!("附件名无效：{name}")));
     }
-    Ok(format!("{MARKET_BASE_URL}/{name}"))
+    let base = market_base_url();
+    Ok(format!("{base}/{name}"))
 }
 
 /// 重定向目标是否允许：https、GitHub 发布下载的主机、默认端口。

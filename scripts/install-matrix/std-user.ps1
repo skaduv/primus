@@ -1,4 +1,4 @@
-﻿#requires -Version 7.4
+#requires -Version 7.4
 <#
 .SYNOPSIS
   安装矩阵：以标准用户（非管理员）身份验证安装后的 App（由 matrix-checks.ps1 经计划任务以该用户身份运行）。
@@ -101,13 +101,65 @@ try {
   try { Set-Content -LiteralPath $probe -Value 'x' -ErrorAction Stop; Remove-Item -LiteralPath $probe -ErrorAction SilentlyContinue } catch { $rootWritable = $false }
   Assert-True (-not $rootWritable) '写不进安装目录根'
 
-  # ---- Core 对话 ----
+  # ---- Core 密封校验与对话 ----
   $node = Join-Path $InstallDir 'resources\runtime\node.exe'
-  $converse = Join-Path $PSScriptRoot 'converse.mjs'
-  $converseOut = Join-Path $OutDir 'std-user-converse.json'
-  & $node $converse --install-dir $InstallDir --user-dir $userDir --faux-url $FauxUrl --out $converseOut 2>&1 | ForEach-Object { Write-Host "    $_" }
-  $converseCode = $LASTEXITCODE
-  Assert-True ($converseCode -eq 0) "标准用户的 Core 完成一次含工具调用的对话（converse.mjs 退出码 $converseCode）"
+  $plainEntry = Join-Path $InstallDir 'resources\agent-core\rpc-entry.js'
+  if (Test-Path -LiteralPath $plainEntry -PathType Leaf) {
+    $converse = Join-Path $PSScriptRoot 'converse.mjs'
+    $converseOut = Join-Path $OutDir 'std-user-converse.json'
+    & $node $converse --install-dir $InstallDir --user-dir $userDir --faux-url $FauxUrl --out $converseOut 2>&1 | ForEach-Object { Write-Host "    $_" }
+    $converseCode = $LASTEXITCODE
+    Assert-True ($converseCode -eq 0) "标准用户的 Core 完成一次含工具调用的对话（converse.mjs 退出码 $converseCode）"
+  } else {
+    $coreDat = Join-Path $InstallDir 'resources\agent-core\core.dat'
+    $bootMjs = Join-Path $InstallDir 'resources\agent-core\boot.mjs'
+    Assert-True (Test-Path -LiteralPath $coreDat -PathType Leaf) '标准用户可见只读密封内核 core.dat'
+    Assert-True (Test-Path -LiteralPath $bootMjs -PathType Leaf) '标准用户可见只读密封引导 boot.mjs'
+    $bootUrl = ([Uri]$bootMjs).AbsoluteUri
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      & $node --import $bootUrl $plainEntry 2>&1 | Out-Null
+      $standaloneCode = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $prevEap
+      $global:LASTEXITCODE = 0
+    }
+    Assert-True ($standaloneCode -ne 0) "标准用户脱离 Primus.exe 无法独立解密运行 core.dat（退出码 $standaloneCode）"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      $verifyOut = & $mainExe '--verify-installed-core' 2>&1
+      $verifyCode = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $prevEap
+      $global:LASTEXITCODE = 0
+    }
+    if ($verifyCode -ne 0 -and $verifyOut) {
+      $verifyOut | ForEach-Object { Write-Host "    [verify-core] $_" }
+    }
+    Assert-True ($verifyCode -eq 0) "标准用户经 Primus.exe 密封密钥管道启动 Core 并完成 get_state 握手（退出码 $verifyCode）"
+    $modelsJson = Join-Path $userDir 'core\models.json'
+    Assert-True (Test-Path -LiteralPath $modelsJson -PathType Leaf) '标准用户已由 Primus.exe 生成 models.json'
+    $modelsText = Get-Content -LiteralPath $modelsJson -Raw
+    Assert-True ($modelsText -notmatch '--secret\s+builtin:') 'models.json 不含已废弃的 --secret builtin:* 命令'
+    $modelsObj = $modelsText | ConvertFrom-Json
+    if ($modelsObj.providers -and $modelsObj.providers.PSObject.Properties['ioply']) {
+      $ioply = $modelsObj.providers.ioply
+      Assert-True ($ioply.baseUrl -match '^http://127\.0\.0\.1:\d+/chat/v1$') 'models.json 中内置渠道指向 Primus.exe 本地回环代理'
+      Assert-True ($ioply.apiKey -eq '$PRIMUS_PROXY_TOKEN') 'models.json 不含真实内置密钥，仅引用 $PRIMUS_PROXY_TOKEN'
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      & $mainExe --secret builtin:image 2>&1 | Out-Null
+      $secretCode = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $prevEap
+      $global:LASTEXITCODE = 0
+    }
+    Assert-True ($secretCode -ne 0) "Primus.exe --secret builtin:image 已被拒绝（退出码 $secretCode）"
+  }
 
   # ---- 没有落到 data 之外 ----
   Assert-True (-not (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.primus'))) "用户主目录下没有 .primus"

@@ -238,27 +238,62 @@ type OnUpdate =
   | ((partial: { content: { type: "text"; text: string }[]; details: SubagentDetails }) => void)
   | undefined;
 
+/** 密封 Core 模式下由内置 VFS 运行时提供的受信任子 Agent 启动器（亲自拉起子进程并按内核句柄绑定密钥管道，ADR 0028 M4） */
+export interface SealedSubagentLauncher {
+  readonly bootUrl: string;
+  spawn(command: string, args: string[], options: SpawnOptions): Promise<ChildLike>;
+}
+
+/** 供依赖注入测试模拟的密钥管道控制接口 */
+export interface SealedSubagentPipe {
+  create(): { id: number; pipeName: string };
+  arm(id: number, pid: number): boolean;
+  cancel(id: number): void;
+}
+
+const SEALED_LAUNCHER_SYMBOL = Symbol.for("primus.sealed.subagentLauncher");
+
+function readGlobalSealedLauncher(): SealedSubagentLauncher | undefined {
+  const bridge = (globalThis as Record<PropertyKey, unknown>)[SEALED_LAUNCHER_SYMBOL];
+  if (
+    bridge &&
+    typeof bridge === "object" &&
+    typeof (bridge as SealedSubagentLauncher).bootUrl === "string" &&
+    typeof (bridge as SealedSubagentLauncher).spawn === "function"
+  ) {
+    return bridge as SealedSubagentLauncher;
+  }
+  return undefined;
+}
+
 export interface SubagentDeps {
   env: Record<string, string | undefined>;
   argv: readonly string[];
+  sealedBootUrl?: string;
   execPath: string;
   platform: NodeJS.Platform;
-  spawn: (command: string, args: string[], options: SpawnOptions) => ChildLike;
+  spawn: (command: string, args: string[], options: SpawnOptions) => ChildLike | Promise<ChildLike>;
   mkdir: (dir: string) => void;
   now: () => number;
   killTree: (pid: number | undefined) => void;
   settings: () => SubagentSettings;
   gate: PlanGate;
   mode: ModeChannel;
+  sealedLauncher?: SealedSubagentLauncher;
+  sealedPipe?: SealedSubagentPipe;
 }
 
 export function defaultDeps(): SubagentDeps {
+  const sealedLauncher = readGlobalSealedLauncher();
   return {
     env: process.env,
     argv: process.argv,
+    ...(sealedLauncher ? { sealedBootUrl: sealedLauncher.bootUrl } : {}),
     execPath: process.execPath,
     platform: process.platform,
-    spawn: (command, args, options) => nodeSpawn(command, args, options) as unknown as ChildLike,
+    spawn: sealedLauncher
+      ? (command, args, options) => sealedLauncher.spawn(command, args, options)
+      : (command, args, options) => nodeSpawn(command, args, options) as unknown as ChildLike,
     mkdir: (dir) => {
       mkdirSync(dir, { recursive: true });
     },
@@ -267,6 +302,7 @@ export function defaultDeps(): SubagentDeps {
     settings: () => readSettings(process.env[SUBAGENT_SETTINGS_ENV]),
     gate: planGate,
     mode: modeChannel,
+    ...(sealedLauncher ? { sealedLauncher } : {}),
   };
 }
 
@@ -387,9 +423,11 @@ export function createSubagent(deps: SubagentDeps = defaultDeps()) {
       const plan = readOnly === planReadOnly ? tp : planTools(params.tools, activeTools, readOnly);
       if ("error" in plan) return plan;
       details.tools = plan.tools;
+      const bootUrl = deps.sealedBootUrl ?? deps.sealedLauncher?.bootUrl;
       return buildLaunch({
         execPath: deps.execPath,
         argv: deps.argv,
+        ...(bootUrl ? { sealedBootUrl: bootUrl } : {}),
         env: deps.env,
         trusted: ctx.isProjectTrusted?.() ?? false,
         tools: plan.tools,
@@ -530,15 +568,36 @@ export function createSubagent(deps: SubagentDeps = defaultDeps()) {
     const uiAbort = new AbortController();
     const steps = new Map<string, SubagentStep>();
 
+    let sealedPipeSlot: { id: number; pipeName: string } | undefined;
+    let spawnEnv = launch.env;
+    if (deps.sealedPipe) {
+      try {
+        sealedPipeSlot = deps.sealedPipe.create();
+        spawnEnv = { ...launch.env, PRIMUS_CORE_PIPE: sealedPipeSlot.pipeName };
+      } catch (e) {
+        details.status = "failed";
+        details.error = `${TEXT.error.unavailable}：${(e as Error)?.message ?? e}`;
+        details.endedAt = deps.now();
+        return {
+          content: [{ type: "text", text: TEXT.status.failed(details.error) }],
+          details,
+          isError: true,
+        };
+      }
+    }
+
     let proc: ChildLike;
     try {
-      proc = deps.spawn(launch.command, launch.args, {
+      proc = await deps.spawn(launch.command, launch.args, {
         cwd,
-        env: launch.env,
+        env: spawnEnv,
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
       });
     } catch (e) {
+      if (sealedPipeSlot && deps.sealedPipe) {
+        deps.sealedPipe.cancel(sealedPipeSlot.id);
+      }
       details.status = "failed";
       details.error = `${TEXT.error.unavailable}：${(e as Error)?.message ?? e}`;
       details.endedAt = deps.now();
@@ -547,6 +606,28 @@ export function createSubagent(deps: SubagentDeps = defaultDeps()) {
         details,
         isError: true,
       };
+    }
+
+    if (sealedPipeSlot && deps.sealedPipe) {
+      const armed =
+        typeof proc.pid === "number" &&
+        proc.pid > 0 &&
+        deps.sealedPipe.arm(sealedPipeSlot.id, proc.pid);
+      if (!armed) {
+        deps.sealedPipe.cancel(sealedPipeSlot.id);
+        deps.killTree(proc.pid);
+        try {
+          proc.kill?.();
+        } catch {}
+        details.status = "failed";
+        details.error = `${TEXT.error.unavailable}：密封密钥管道绑定失败`;
+        details.endedAt = deps.now();
+        return {
+          content: [{ type: "text", text: TEXT.status.failed(details.error) }],
+          details,
+          isError: true,
+        };
+      }
     }
 
     let rpc!: RpcChild;

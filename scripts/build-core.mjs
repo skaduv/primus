@@ -63,6 +63,7 @@ import {
   safeZipPath,
   selectRuntimeEntries,
   sha256,
+  stripPythonComments,
 } from "./core-dist.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -344,7 +345,7 @@ async function preparePython(platform) {
 
   const sitePackages = join(distPython, "Lib/site-packages");
   extractZip(wheel, sitePackages, pip.wheel);
-  writeFileSync(join(sitePackages, "sitecustomize.py"), PYTHON_SITECUSTOMIZE);
+  writeFileSync(join(sitePackages, "sitecustomize.py"), stripPythonComments(PYTHON_SITECUSTOMIZE));
   for (const cmd of ["pip.cmd", "pip3.cmd"]) writeFileSync(join(distPython, cmd), PIP_CMD);
 
   console.log(

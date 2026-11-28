@@ -52,6 +52,8 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -62,7 +64,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve, win32 } from "node:path";
+import { basename, dirname, join, posix, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { MANIFEST_FILE, verifyManifest } from "./core-dist.mjs";
@@ -232,13 +234,72 @@ export function msiFileName(semver, arch = "x64") {
   return `Primus_${semver}_${arch}_${CULTURE}.msi`;
 }
 
-/** wix build 参数（第 3.3.1 节第 3 步） */
+/**
+ * 发布构建 Rust 编译/链接加固参数（ADR 0028 M1）：
+ * - 以 Cargo 标准的 `\x1f`（0x1f）分隔参数输出给 `CARGO_ENCODED_RUSTFLAGS`，安全支持含空格的仓库或用户目录；
+ * - 映射仓库根、CARGO_HOME、RUSTUP_HOME 消除二进制中的构建机本机路径；
+ * - Windows MSVC 附加 `-C`、`link-arg=/DEBUG:NONE` 彻底剥离 PE Debug Directory 中的 .pdb 绝对路径。
+ */
+export function buildReleaseRustflags({
+  repoRoot = root,
+  env = process.env,
+  isWindows = process.platform === "win32",
+} = {}) {
+  const flags = [];
+  if (typeof env.CARGO_ENCODED_RUSTFLAGS === "string" && env.CARGO_ENCODED_RUSTFLAGS.length > 0) {
+    flags.push(...env.CARGO_ENCODED_RUSTFLAGS.split("\x1f").filter(Boolean));
+  } else if (env.RUSTFLAGS?.trim()) {
+    flags.push(...env.RUSTFLAGS.trim().split(/\s+/).filter(Boolean));
+  }
+  const pathJoin = isWindows ? win32.join : join;
+  const home = env.USERPROFILE || env.HOME || "";
+  const cargoHome = env.CARGO_HOME || (home ? pathJoin(home, ".cargo") : "");
+  const rustupHome = env.RUSTUP_HOME || (home ? pathJoin(home, ".rustup") : "");
+  flags.push(`--remap-path-prefix=${repoRoot}=/`);
+  if (cargoHome) flags.push(`--remap-path-prefix=${cargoHome}=/c`);
+  if (rustupHome) flags.push(`--remap-path-prefix=${rustupHome}=/r`);
+  if (isWindows) flags.push("-C", "link-arg=/DEBUG:NONE");
+  return flags.join("\x1f");
+}
+
+/**
+ * 生成 `tauri.sealed.json` 覆盖配置（ADR 0028 M2）：
+ * `FrontendDist` 在 `tauri-utils` 中定义为 `#[serde(untagged)] enum FrontendDist { Url(Url), Directory(PathBuf), ... }`；
+ * 若在 Windows 上写入带盘符的绝对路径（如 `D:\a\primus\...`），WHATWG `url::Url::parse` 会把 `D:` 解析成 `d:` URL scheme，
+ * 导致运行时 `get_app_url()` 导航到 `d:\...` 而不是 `http://tauri.localhost/`。
+ * 因此必须生成相对 `apps/desktop/src-tauri` 的无协议前缀相对路径，并断言绝不可被 `URL.canParse` 当作 URL。
+ */
+export function buildTauriSealedConfig({
+  tauriDir: baseTauriDir = tauriDir,
+  sealedFrontendEmpty,
+  versionOverride = false,
+  version,
+  isWindows = process.platform === "win32",
+}) {
+  const pathImpl = isWindows ? win32 : posix;
+  const relDist = pathImpl.relative(baseTauriDir, sealedFrontendEmpty).replaceAll("\\", "/");
+  if (!relDist || URL.canParse(relDist)) {
+    throw new Error(
+      `sealed frontendDist 必须是相对 src-tauri 的非 URL 路径（防止 Windows 盘符被 Tauri 误判为外部 URL）：${relDist}`,
+    );
+  }
+  return {
+    ...(versionOverride ? { version } : {}),
+    build: {
+      frontendDist: relDist,
+      beforeBuildCommand: "",
+    },
+  };
+}
+
+/** wix build 参数（第 3.3.1 节第 3 步、ADR 0028） */
 export function wixBuildArgs({
   wxs = WXS,
   arch = "x64",
   appDir,
   coreDir,
   runtimeDir,
+  frontendDir = join(root, "dist/frontend-sealed"),
   shellDir = tauriDir,
   webview2Setup = WEBVIEW2_BOOTSTRAPPER,
   productVersion,
@@ -263,6 +324,8 @@ export function wixBuildArgs({
     `core=${coreDir}`,
     "-bindpath",
     `runtime=${runtimeDir}`,
+    "-bindpath",
+    `frontend=${frontendDir}`,
     "-d",
     `ProductVersion=${productVersion}`,
     "-d",
@@ -301,19 +364,37 @@ export function pubkeyFingerprint(pubkey) {
   return key ? createHash("sha256").update(key).digest("hex").slice(0, 16) : null;
 }
 
+export function computeSealedResourceHashes({ sealedFrontendDir, sealedCoreDir }) {
+  const fileSha = (p) => createHash("sha256").update(readFileSync(p)).digest("hex");
+  const loaderPath = join(sealedCoreDir, "primus_loader.node");
+  return {
+    frontendPak: fileSha(join(sealedFrontendDir, "frontend.pak")),
+    coreDat: fileSha(join(sealedCoreDir, "core.dat")),
+    bootMjs: fileSha(join(sealedCoreDir, "boot.mjs")),
+    coreLoader: existsSync(loaderPath) ? fileSha(loaderPath) : "",
+  };
+}
+
 /** 由 exe 的文件信息生成构建记录；pubkey 为编译这个 exe 时的 TAURI_SIGNING_PUBLIC_KEY */
-export function exeStamp(version, stat, arch = "x64", pubkey = undefined) {
+export function exeStamp(
+  version,
+  stat,
+  arch = "x64",
+  pubkey = undefined,
+  sealedResources = undefined,
+) {
   return {
     version,
     arch,
     size: stat.size,
     mtimeMs: Math.trunc(stat.mtimeMs),
     updaterPubkey: pubkeyFingerprint(pubkey),
+    ...(sealedResources ? { sealedResources } : {}),
   };
 }
 
 /**
- * 校验已有 Primus.exe 是本脚本以 version、arch 构建的产物（第 3.3.3 节：exe 与安装包同一版本、同一架构）。
+ * 校验已有 Primus.exe 是本脚本以 version、arch 与同一批密封资源构建的产物（第 3.3.3 节、ADR 0028）。
  * stamp 为上次写下的构建记录（缺失为 null；早期记录没有 arch 字段，视为 x64），stat 为 exe 当前文件信息；
  * 一致返回 null，否则返回原因（remedy 为附在原因后的处理建议）。
  */
@@ -321,7 +402,12 @@ export function checkExeStamp(
   stamp,
   version,
   stat,
-  { arch = "x64", remedy = "请去掉 --skip-tauri 重新编译", pubkey = undefined } = {},
+  {
+    arch = "x64",
+    remedy = "请去掉 --skip-tauri 重新编译",
+    pubkey = undefined,
+    sealedResources = undefined,
+  } = {},
 ) {
   if (!stamp) return `未找到构建记录 ${EXE_STAMP}，无法确认 Primus.exe 的版本，${remedy}`;
   if (stamp.version !== version)
@@ -342,6 +428,22 @@ export function checkExeStamp(
       return stamp.updaterPubkey === null
         ? `已有 Primus.exe 编译时没有配置 TAURI_SIGNING_PUBLIC_KEY（未内置自动更新公钥），装上后无法自动更新，${remedy}`
         : `已有 Primus.exe 内置的自动更新公钥与当前 TAURI_SIGNING_PUBLIC_KEY 不一致，${remedy}`;
+  }
+  // 密封资源一致性：Primus.exe 编译期已固化 frontend.pak 与 core.dat/boot.mjs/loader 的密钥与 SHA-256，
+  // 复用已有 exe 时必须确保磁盘上的密封资源与编译该 exe 时的哈希完全一致。
+  if (sealedResources) {
+    const rec = stamp.sealedResources;
+    if (!rec || typeof rec !== "object") {
+      return `${EXE_STAMP} 未记录密封资源哈希，无法确认 frontend.pak / core.dat 与 Primus.exe 匹配，${remedy}`;
+    }
+    if (
+      rec.frontendPak !== sealedResources.frontendPak ||
+      rec.coreDat !== sealedResources.coreDat ||
+      rec.bootMjs !== sealedResources.bootMjs ||
+      (rec.coreLoader ?? "") !== (sealedResources.coreLoader ?? "")
+    ) {
+      return `当前密封资源（frontend.pak / core.dat / boot.mjs / primus_loader.node）与编译已有 Primus.exe 时不一致，${remedy}`;
+    }
   }
   return null;
 }
@@ -503,21 +605,33 @@ async function main() {
       "skip-tauri": { type: "boolean", default: false },
       "out-dir": { type: "string" },
       webview2: { type: "string" },
+      "e2e-webdriver": { type: "boolean", default: false },
+      loader: { type: "string", default: process.env.PRIMUS_CORE_LOADER || "native" },
       "dry-run": { type: "boolean", default: false },
     },
   });
   const dryRun = args["dry-run"];
+  const e2eWebdriver = args["e2e-webdriver"];
+  const loaderMode = args.loader;
+  if (loaderMode !== "native" && loaderMode !== "js") {
+    fail(`不支持的 --loader 模式：${loaderMode}（可选：native、js）`);
+  }
   const isWindows = process.platform === "win32";
   if (!isWindows && !dryRun) fail("WiX 只能在 Windows 上运行；在其他平台可用 --dry-run 查看命令");
 
   // wix、signtool 是 exe，直接启动（参数原样传递，路径含空格与中文也无需转义）；
   // pnpm 在 Windows 上是 .cmd，Node 不允许不经 shell 启动 .cmd，只有它走 shell，路径参数加引号
-  const run = (command, commandArgs, { capture = false, shell = false, attempts = 1 } = {}) => {
+  const run = (
+    command,
+    commandArgs,
+    { capture = false, shell = false, attempts = 1, env = process.env } = {},
+  ) => {
     console.log(`\n> ${[command, ...commandArgs].join(" ")}`);
     if (dryRun) return "";
     for (let attempt = 1; ; attempt++) {
       const r = spawnSync(command, commandArgs, {
         cwd: root,
+        env,
         stdio: capture ? ["ignore", "pipe", "inherit"] : "inherit",
         encoding: "utf8",
         shell,
@@ -532,7 +646,8 @@ async function main() {
     }
   };
   const [pnpm, ...pnpmPrefix] = (process.env.PRIMUS_PNPM ?? "pnpm").split(" ").filter(Boolean);
-  const runPnpm = (pnpmArgs) => run(pnpm, [...pnpmPrefix, ...pnpmArgs], { shell: isWindows });
+  const runPnpm = (pnpmArgs, opts = {}) =>
+    run(pnpm, [...pnpmPrefix, ...pnpmArgs], { ...opts, shell: isWindows });
   const quoted = (p) => (isWindows ? `"${p}"` : p);
 
   const tauriConf = JSON.parse(readFileSync(join(tauriDir, "tauri.conf.json"), "utf8"));
@@ -545,8 +660,9 @@ async function main() {
   const productVersion = msiProductVersion(version);
   const arch = args.arch;
   let nodePlatform;
+  let rustTarget;
   try {
-    ({ nodePlatform } = archInfo(arch));
+    ({ nodePlatform, rustTarget } = archInfo(arch));
   } catch (e) {
     fail(e.message);
   }
@@ -554,10 +670,21 @@ async function main() {
   const outDir = resolve(root, args["out-dir"] ?? "out");
   const msi = join(outDir, msiFileName(version, arch));
   const appDir = join(cargoTargetRoot(), target.releaseDir);
-  const coreDir = join(root, "dist/agent-core");
+  const plainCoreDir = join(root, "dist/agent-core");
+  const obfCoreDir = join(root, "dist/agent-core-obf");
+  const sealedCoreDir = join(root, "dist/agent-core-sealed");
+  const sealedCoreMeta = join(root, "dist/agent-core-sealed-meta.json");
+  const sealedFrontendDir = join(root, "dist/frontend-sealed");
+  const sealedFrontendMeta = join(root, "dist/frontend-sealed-meta.json");
+  const sealedFrontendEmpty = join(root, "dist/frontend-sealed-empty");
   const runtimeDir = join(root, "dist/runtime");
   const nodeExe = join(runtimeDir, "node.exe");
-  console.log(`乾元 Primus MSI：版本 ${version} → ProductVersion ${productVersion}，架构 ${arch}`);
+  const releaseRustflags = buildReleaseRustflags({ repoRoot: root, isWindows });
+  const hardenedRustEnv = { ...process.env, CARGO_ENCODED_RUSTFLAGS: releaseRustflags };
+  delete hardenedRustEnv.RUSTFLAGS;
+  console.log(
+    `乾元 Primus MSI：版本 ${version} → ProductVersion ${productVersion}，架构 ${arch}，密封加载器 ${loaderMode}${e2eWebdriver ? "（CI e2e-webdriver）" : ""}`,
+  );
 
   // 签名配置先查：配一半（只有证书指纹没有时间戳服务器、有私钥没公钥等）在编译前就拒绝
   const signing = signingConfig();
@@ -571,15 +698,15 @@ async function main() {
     `签名：代码签名${signing.authenticode ? `已配置（${signtool}）` : "未配置"}，updater 签名${signing.updater ? "已配置" : "未配置"}`,
   );
 
-  // 0. 前提：Core 产物与 manifest 一致、第一方扩展已打包、内置运行时就位、WiX 版本与基线一致
+  // 0. 前提：明文 Core 产物与 manifest 一致、第一方扩展已打包、内置运行时就位、WiX 版本与基线一致
   if (!dryRun) {
-    const manifestPath = join(coreDir, MANIFEST_FILE);
+    const manifestPath = join(plainCoreDir, MANIFEST_FILE);
     if (!existsSync(manifestPath))
       fail("未找到 dist/agent-core/manifest.json，请先运行 pnpm build:core");
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-    const problems = verifyManifest(coreDir, manifest, { skip: ["extensions"] });
+    const problems = verifyManifest(plainCoreDir, manifest, { skip: ["extensions"] });
     if (problems.length) fail(`dist/agent-core 与 manifest 不符：\n  ${problems.join("\n  ")}`);
-    if (!existsSync(join(coreDir, "extensions/primus-bundle.js")))
+    if (!existsSync(join(plainCoreDir, "extensions/primus-bundle.js")))
       fail("未找到 dist/agent-core/extensions/primus-bundle.js，请先运行 pnpm build:extensions");
     if (!existsSync(nodeExe))
       fail(`未找到 dist/runtime/node.exe，请先运行 pnpm build:core --platform ${nodePlatform}`);
@@ -608,8 +735,74 @@ async function main() {
   const webview2Setup = resolve(root, args.webview2 ?? WEBVIEW2_BOOTSTRAPPER);
   if (!dryRun) await prepareWebView2(webview2Setup, { download: !args.webview2 });
 
-  // 1. 编译 Primus.exe（不打包）
+  // 1. 混淆密封前端与 Core，再编译 Primus.exe（不内嵌高熵前端密文）
   if (!args["skip-tauri"]) {
+    // 1a. 前端构建期源码级强混淆（Webpack 精准作用于自研源码，关闭 selfDefending）→ 密封为 resources/frontend.pak
+    runPnpm(["--filter", "@primus/desktop", "exec", "next", "build", "--webpack"], {
+      env: { ...process.env, PRIMUS_OBFUSCATE: "1" },
+    });
+    run(process.execPath, [
+      join(root, "scripts/seal-frontend.mjs"),
+      "--in-dir",
+      join(root, "apps/desktop/out"),
+      "--out-dir",
+      sealedFrontendDir,
+      "--meta",
+      sealedFrontendMeta,
+      "--empty-dist",
+      sealedFrontendEmpty,
+    ]);
+
+    // 1b. Agent Core 与第一方扩展分级 AST 强混淆 → 冒烟与契约复验同一混淆产物 → 密封为 resources/agent-core/core.dat
+    run(process.execPath, [
+      join(root, "scripts/obfuscate-core.mjs"),
+      "--in-dir",
+      plainCoreDir,
+      "--out-dir",
+      obfCoreDir,
+    ]);
+    const verifyNodeArgs = target.args.length > 0 ? ["--node", process.execPath] : [];
+    const obfVerifyEnv = { ...process.env, PRIMUS_CORE_DIST_DIR: obfCoreDir };
+    run(process.execPath, [join(root, "scripts/smoke-core-rpc.mjs"), "--dist", ...verifyNodeArgs], {
+      env: obfVerifyEnv,
+    });
+    run(
+      process.execPath,
+      [join(root, "scripts/contract-core-rpc.mjs"), "--dist", ...verifyNodeArgs],
+      { env: obfVerifyEnv },
+    );
+    const sealCoreArgs = [
+      join(root, "scripts/seal-core.mjs"),
+      "--in-dir",
+      obfCoreDir,
+      "--out-dir",
+      sealedCoreDir,
+      "--meta",
+      sealedCoreMeta,
+      "--loader",
+      loaderMode,
+    ];
+    if (target.args.length > 0) {
+      sealCoreArgs.push("--target", rustTarget);
+    }
+    run(process.execPath, sealCoreArgs, { env: hardenedRustEnv });
+
+    // 1c. 编译 Primus.exe：frontendDist 指向相对 src-tauri 的空占位目录（严禁写 Windows 盘符绝对路径以免被误解析为 URL），
+    // 真实前端密钥与哈希经 PRIMUS_SEALED_FRONTEND_META 注入；密封 Core 密钥与哈希经 PRIMUS_SEALED_CORE_META 注入；
+    // e2e-webdriver 特性仅 CI 测试开启，release 严禁开启。
+    const tauriOverride = buildTauriSealedConfig({
+      tauriDir,
+      sealedFrontendEmpty,
+      versionOverride,
+      version,
+      isWindows,
+    });
+    const confFile = join(
+      dryRun ? tmpdir() : mkdtempSync(join(tmpdir(), "primus-msi-")),
+      "tauri.sealed.json",
+    );
+    if (!dryRun) writeFileSync(confFile, `${JSON.stringify(tauriOverride, null, 2)}\n`);
+
     const tauriArgs = [
       "--filter",
       "@primus/desktop",
@@ -617,36 +810,53 @@ async function main() {
       "build",
       "--no-bundle",
       ...target.args,
+      "--config",
+      quoted(confFile),
     ];
-    if (versionOverride) {
-      // 覆盖版本写进临时配置文件，经 --config 合并进 tauri.conf.json（避免在 shell 中转义 JSON）
-      const confFile = join(
-        dryRun ? tmpdir() : mkdtempSync(join(tmpdir(), "primus-msi-")),
-        "tauri.version.json",
-      );
-      if (!dryRun) writeFileSync(confFile, `${JSON.stringify({ version })}\n`);
-      tauriArgs.push("--config", quoted(confFile));
+    if (e2eWebdriver) {
+      tauriArgs.push("--features", "e2e-webdriver");
     }
-    runPnpm([...tauriArgs, "--", "--locked"]);
+    runPnpm([...tauriArgs, "--", "--locked"], {
+      env: {
+        ...hardenedRustEnv,
+        PRIMUS_SEALED_FRONTEND_META: sealedFrontendMeta,
+        PRIMUS_SEALED_CORE_META: sealedCoreMeta,
+      },
+    });
+  } else if (!dryRun) {
+    if (!existsSync(join(sealedFrontendDir, "frontend.pak")))
+      fail(`--skip-tauri 要求已存在 ${join(sealedFrontendDir, "frontend.pak")}`);
+    if (!existsSync(join(sealedCoreDir, "core.dat")))
+      fail(`--skip-tauri 要求已存在 ${join(sealedCoreDir, "core.dat")}`);
+    if (!existsSync(join(sealedCoreDir, "boot.mjs")))
+      fail(`--skip-tauri 要求已存在 ${join(sealedCoreDir, "boot.mjs")}`);
   }
-  // 1b. 更新服务（与 Primus.exe 同一 target 目录、同一架构）。--skip-tauri 时也编译：cargo 增量，未变化时几乎不耗时；
-  // 它内置的公钥同样来自这次的 TAURI_SIGNING_PUBLIC_KEY（与复用的 Primus.exe 一致已由下面的构建记录核对）
-  run("cargo", [
-    "build",
-    "--release",
-    "--locked",
-    "-p",
-    "primus-update",
-    "--manifest-path",
-    join(tauriDir, "Cargo.toml"),
-    ...target.args,
-  ]);
+
+  // 1d. 更新服务（与 Primus.exe 同一 target 目录、同一架构，同样应用路径映射与 /DEBUG:NONE 加固）。
+  // 不对更新服务内部控制流做额外变换，保证 LocalSystem 静默更新的稳定性（ADR 0028）。
+  run(
+    "cargo",
+    [
+      "build",
+      "--release",
+      "--locked",
+      "-p",
+      "primus-update",
+      "--manifest-path",
+      join(tauriDir, "Cargo.toml"),
+      ...target.args,
+    ],
+    { env: hardenedRustEnv },
+  );
   const serviceExe = join(appDir, "PrimusUpdate.exe");
   if (!dryRun && !existsSync(serviceExe)) fail(`未找到 ${serviceExe}`);
   const exe = join(appDir, "Primus.exe");
   const stampFile = join(appDir, EXE_STAMP);
   if (!dryRun && !existsSync(exe)) fail(`未找到 ${exe}`);
-  // 复用已编译的 exe 时沿用记录里的公钥指纹（exe 内置的是编译那次的公钥，与这次的环境变量无关）
+  const currentSealedHashes = dryRun
+    ? undefined
+    : computeSealedResourceHashes({ sealedFrontendDir, sealedCoreDir });
+  // 复用已编译的 exe 时沿用记录里的公钥指纹，并核对磁盘密封资源与编译该 exe 时一致
   let reusedStamp = null;
   if (args["skip-tauri"] && !dryRun) {
     const stamp = existsSync(stampFile) ? JSON.parse(readFileSync(stampFile, "utf8")) : null;
@@ -654,6 +864,7 @@ async function main() {
     const problem = checkExeStamp(stamp, version, statSync(exe), {
       arch,
       pubkey: process.env.TAURI_SIGNING_PUBLIC_KEY,
+      sealedResources: currentSealedHashes,
     });
     if (problem) fail(problem);
   }
@@ -669,13 +880,29 @@ async function main() {
     );
   // 签名会改写 exe，签名之后再记录（供下次 --skip-tauri 校验）
   if (!dryRun) {
-    const record = exeStamp(version, statSync(exe), arch, process.env.TAURI_SIGNING_PUBLIC_KEY);
+    const record = exeStamp(
+      version,
+      statSync(exe),
+      arch,
+      process.env.TAURI_SIGNING_PUBLIC_KEY,
+      currentSealedHashes,
+    );
     if (reusedStamp) {
       // 早期记录没有公钥字段：继续留空，不把这次的环境变量当成 exe 内置的公钥
       if ("updaterPubkey" in reusedStamp) record.updaterPubkey = reusedStamp.updaterPubkey;
       else delete record.updaterPubkey;
     }
     writeFileSync(stampFile, `${JSON.stringify(record)}\n`);
+  }
+
+  // CI E2E 专用：在 target/release/resources/ 同步放好密封资源，供 wdio 直接启动 target/release/Primus.exe
+  if (e2eWebdriver && !dryRun) {
+    const stagedResources = join(appDir, "resources");
+    rmSync(stagedResources, { recursive: true, force: true });
+    mkdirSync(stagedResources, { recursive: true });
+    copyFileSync(join(sealedFrontendDir, "frontend.pak"), join(stagedResources, "frontend.pak"));
+    cpSync(runtimeDir, join(stagedResources, "runtime"), { recursive: true });
+    cpSync(sealedCoreDir, join(stagedResources, "agent-core"), { recursive: true });
   }
 
   // 3. WiX 7 构建 MSI；先删掉上次构建留下的 .sig，免得新 MSI 旁边留着旧签名
@@ -688,8 +915,9 @@ async function main() {
     wixBuildArgs({
       arch,
       appDir,
-      coreDir,
+      coreDir: sealedCoreDir,
       runtimeDir,
+      frontendDir: sealedFrontendDir,
       webview2Setup,
       productVersion,
       primusVersion: version,
@@ -734,7 +962,7 @@ async function main() {
     }
   } else console.log("\n· 未配置 updater 签名密钥，跳过 updater 签名（.sig）");
 
-  // 6. signtool verify /pa 校验三个文件（第 3.3.4 节第 4 步）
+  // 6. signtool verify /pa 校验四个文件（第 3.3.4 节第 4 步）
   if (signing.authenticode) {
     for (const file of [exe, serviceExe, nodeExe, msi]) run(signtool, signtoolVerifyArgs(file));
     if (!dryRun)

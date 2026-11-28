@@ -1,13 +1,13 @@
-//! Core 进程监管（技术方案第 2.2、4.4、5.3–5.5 节）：优先用电脑上已安装的 Node、没有时用内置 `node.exe` 拉起 Core、重定向环境变量、
-//! 收集 stderr、放进 Job Object，并管理进程上限与崩溃计数。
+//! Core 进程监管（技术方案第 2.2、4.4、5.3–5.5 节）：仅使用内置官方签名 `node.exe` 拉起 Core（校验 SHA-256）、
+//! 重定向与净化环境变量、收集 stderr、放进 Job Object，并管理进程上限与崩溃计数。
 //!
 //! - 启动参数（第 5.3 节）：`node.exe <agent-core>/rpc-entry.js [--session <文件>] --approve|--no-approve
 //!   -e <agent-core>/extensions/primus-bundle.js`，工作目录为项目目录。
-//! - 环境变量（第 4.4 节）：`PRIMUS_CODING_AGENT_DIR`、`PRIMUS_CODING_AGENT_SESSION_DIR`、`TEMP`/`TMP` 指向
-//!   `data/users/<SID>`，`PRIMUS_SKIP_VERSION_CHECK=1`、`PRIMUS_TELEMETRY`、`PRIMUS_OFFLINE`，内置图片生成用的
-//!   `PRIMUS_IMAGE_BASE_URL` 与 `PRIMUS_EXE`（ADR 0018）、`PRIMUS_SEARCH_BASE_URL` 与 `PRIMUS_WEB_SETTINGS`（ADR 0020）、`PRIMUS_SUBAGENT_SETTINGS`（ADR 0025），
-//!   并清空 `NODE_OPTIONS`；
-//!   开着 Windows 系统代理时另设 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`（`platform::proxy`）。
+//! - 环境变量（第 4.4 节、ADR 0028）：`PRIMUS_CODING_AGENT_DIR`、`PRIMUS_CODING_AGENT_SESSION_DIR`、`TEMP`/`TMP` 指向
+//!   `data/users/<SID>`，`PRIMUS_SKIP_VERSION_CHECK=1`、`PRIMUS_TELEMETRY`、`PRIMUS_OFFLINE`，内置服务本地代理的
+//!   `PRIMUS_IMAGE_BASE_URL`、`PRIMUS_SEARCH_BASE_URL`、`PRIMUS_PROXY_TOKEN`，`PRIMUS_EXE`、`PRIMUS_WEB_SETTINGS`、
+//!   `PRIMUS_SUBAGENT_SETTINGS`、`PRIMUS_APP_SETTINGS`，并清空 `NODE_OPTIONS` 与所有 TLS/调试注入环境变量；
+//!   开着 Windows 系统代理时另设 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`（`platform::proxy`，始终放行回环）。
 //!   其余环境变量（如 `PATH`）照常继承，工具命令需要它们。
 //! - 内置 Python（ADR 0010）：`resources/runtime/python` 存在时把它与用户包的 `bin/` 放到 `PATH` 最前，
 //!   `PIP_TARGET` / `PRIMUS_PYTHON_PACKAGES` 指向 `data/users/<SID>/python/site-packages`，`PIP_CACHE_DIR` 也在数据目录（约束 C2）。
@@ -33,8 +33,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
+
 use crate::job::Job;
+use crate::local_proxy::LocalProxyEndpoint;
 use crate::paths::DataPaths;
+use crate::sealed_pipe::SealedKeyPipe;
 
 /// 崩溃时展示的 stderr 行数（第 5.4 节）。
 pub(crate) const STDERR_TAIL_LINES: usize = 200;
@@ -57,26 +61,54 @@ const PYTHON_EXE: &str = "python.exe";
 const PYTHON_EXE: &str = "python";
 #[cfg(not(windows))]
 const NODE_EXE: &str = "node";
-/// Core 要求的最低 Node 版本（agent-core/package.json 的 engines）：低于它的系统 Node 不用，改用内置运行时。
-const MIN_NODE_VERSION: (u32, u32, u32) = (22, 19, 0);
+
+/// 传递给 `node.exe` 前必须清除的危险注入/调试/证书劫持环境变量（ADR 0028）。
+const SANITIZED_NODE_ENV_VARS: &[&str] = &[
+    "NODE_OPTIONS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_USE_SYSTEM_CA",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_DEBUG",
+    "NODE_REDIRECT_WARNINGS",
+    "NODE_INSPECT_PUBLISH_UID",
+    "NODE_REPL_HISTORY",
+];
+
+/// 密封 Agent Core 在磁盘上的真实文件集合（ADR 0028 M4）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SealedCoreFiles {
+    /// 外部最小引导脚本 `boot.mjs`（经 `node --import <file URL>` 载入）
+    pub(crate) boot: PathBuf,
+    /// 密封归档 `core.dat`（PRCD v1）
+    pub(crate) core_dat: PathBuf,
+    /// Context-Aware Rust N-API 加载器 `primus_loader.node`；纯 JS 回退模式为 `None`
+    pub(crate) loader: Option<PathBuf>,
+}
 
 /// Core 运行文件的位置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CoreLayout {
     /// 内置 Node 运行时
     pub(crate) node: PathBuf,
-    /// RPC 模式入口 `rpc-entry.js`
+    /// RPC 模式入口 `rpc-entry.js`（密封模式下为虚拟路径，由 `boot.mjs` 拦截加载）
     pub(crate) entry: PathBuf,
-    /// 第一方扩展 `primus-bundle.js`
+    /// 第一方扩展 `primus-bundle.js`（密封模式下为虚拟路径）
     pub(crate) extension: PathBuf,
     /// 命令行入口 `cli.js`（`mcp list` / `mcp login` 等，见 [`Supervisor::run_cli`]）
     pub(crate) cli: PathBuf,
     /// 内置 Python 目录（运行时目录下的 `python/`，ADR 0010）；不存在时不注入 Python 环境
     pub(crate) python: PathBuf,
+    /// 密封 Core 真实磁盘文件；开发/明文模式下为 `None`
+    pub(crate) sealed: Option<SealedCoreFiles>,
+    /// 仅单测夹具：使用合成的空/临时 `core.dat` 时跳过与编译期 `PRIMUS_SEALED_CORE_META` 哈希比对。
+    #[cfg(test)]
+    skip_sealed_integrity: bool,
 }
 
 impl CoreLayout {
-    /// 由运行时目录与 Core 目录组成。
+    /// 由运行时目录与 Core 目录组成（明文布局）。
     pub(crate) fn new(runtime_dir: &Path, core_dir: &Path) -> Self {
         Self {
             node: runtime_dir.join(NODE_EXE),
@@ -84,7 +116,28 @@ impl CoreLayout {
             extension: core_dir.join("extensions").join("primus-bundle.js"),
             cli: core_dir.join("cli.js"),
             python: runtime_dir.join("python"),
+            sealed: None,
+            #[cfg(test)]
+            skip_sealed_integrity: false,
         }
+    }
+
+    /// 密封布局（ADR 0028 M4）：`entry`/`extension`/`cli` 为 `core_dir` 下的虚拟路径，
+    /// 真实磁盘文件仅有 `boot.mjs`、`core.dat` 与可选 `primus_loader.node`。
+    pub(crate) fn new_sealed(runtime_dir: &Path, core_dir: &Path, native_loader: bool) -> Self {
+        let mut layout = Self::new(runtime_dir, core_dir);
+        layout.sealed = Some(SealedCoreFiles {
+            boot: core_dir.join("boot.mjs"),
+            core_dat: core_dir.join("core.dat"),
+            loader: native_loader.then(|| core_dir.join("primus_loader.node")),
+        });
+        layout
+    }
+
+    #[cfg(test)]
+    fn without_sealed_integrity_check(mut self) -> Self {
+        self.skip_sealed_integrity = true;
+        self
     }
 
     /// 内置 Python 可执行文件的路径（不检查是否存在；能力市场的 Python MCP 用它，ADR 0024）。
@@ -100,10 +153,21 @@ impl CoreLayout {
             .then_some(self.python.as_path())
     }
 
-    /// 安装目录布局（第 3.2 节）：`<exe 目录>/resources/{runtime,agent-core}`。
+    /// 安装目录布局（第 3.2 节、ADR 0028）：`<exe 目录>/resources/{runtime,agent-core}`。
+    /// 当编译期注入 `PRIMUS_SEALED_CORE_META`（`cfg(primus_sealed_core)`）时自动启用密封布局。
     pub(crate) fn installed(exe_dir: &Path) -> Self {
         let resources = exe_dir.join("resources");
-        Self::new(&resources.join("runtime"), &resources.join("agent-core"))
+        let runtime = resources.join("runtime");
+        let core = resources.join("agent-core");
+        #[cfg(primus_sealed_core)]
+        {
+            let native = crate::builtin::sealed_core_loader_mode() != "js";
+            Self::new_sealed(&runtime, &core, native)
+        }
+        #[cfg(not(primus_sealed_core))]
+        {
+            Self::new(&runtime, &core)
+        }
     }
 
     /// 开发模式布局：`pnpm build:core` 与 `pnpm build:extensions` 产出的仓库 `dist/{runtime,agent-core}`。
@@ -126,69 +190,271 @@ impl CoreLayout {
         }
     }
 
-    /// 优先使用用户电脑上已安装的 Node（PATH 中第一个版本满足 Core 要求的），没有时保留内置运行时。
-    pub(crate) fn prefer_system_node(mut self) -> Self {
-        if let Some(node) = find_system_node(std::env::var_os("PATH").as_deref()) {
-            self.node = node;
-        }
-        self
-    }
-
-    /// 检查运行文件是否齐全（`node` 为裸命令名时交给 PATH 查找，不检查）。
+    /// 检查运行文件是否齐全并校验完整性（`node` 为裸命令名时仅用于非 Windows 开发构建，不检查）。
     pub(crate) fn check(&self) -> Result<(), SupervisorError> {
         let node_is_bare = self.node.parent().is_none_or(|p| p.as_os_str().is_empty());
-        let mut required: Vec<&Path> = vec![&self.entry, &self.extension];
+        let mut required: Vec<&Path> = Vec::new();
         if !node_is_bare {
-            required.insert(0, &self.node);
+            required.push(&self.node);
+        }
+        if let Some(ref sealed) = self.sealed {
+            required.push(&sealed.boot);
+            required.push(&sealed.core_dat);
+            if let Some(ref loader) = sealed.loader {
+                required.push(loader);
+            }
+        } else {
+            required.push(&self.entry);
+            required.push(&self.extension);
         }
         match required.into_iter().find(|p| !p.is_file()) {
             Some(missing) if missing == self.node => {
                 Err(SupervisorError::NodeNotFound(missing.to_path_buf()))
             }
             Some(missing) => Err(SupervisorError::MissingFile(missing.to_path_buf())),
-            None => Ok(()),
+            None => {
+                self.verify_node_integrity()?;
+                self.verify_sealed_integrity()
+            }
+        }
+    }
+
+    /// 生产构建下校验内置 `node.exe` 的 SHA-256 与构建期固化官方哈希一致（ADR 0028）。
+    pub(crate) fn verify_node_integrity(&self) -> Result<(), SupervisorError> {
+        let node_is_bare = self.node.parent().is_none_or(|p| p.as_os_str().is_empty());
+        if cfg!(debug_assertions) || !cfg!(windows) || node_is_bare {
+            return Ok(());
+        }
+        if let Some(expected) = crate::builtin::pinned_node_exe_sha256() {
+            verify_file_sha256(&self.node, &expected, "内置 Node 运行时")?;
+        }
+        Ok(())
+    }
+
+    /// 密封 Core 构建下校验 `core.dat`、`boot.mjs` 与可选 `primus_loader.node` 的 SHA-256（ADR 0028 M4）。
+    pub(crate) fn verify_sealed_integrity(&self) -> Result<(), SupervisorError> {
+        #[cfg(test)]
+        if self.skip_sealed_integrity {
+            return Ok(());
+        }
+        #[cfg(primus_sealed_core)]
+        if let Some(ref sealed) = self.sealed {
+            let dat_sha: [u8; 32] = crate::builtin::sealed_core_dat_sha256()
+                .as_slice()
+                .try_into()
+                .map_err(|_| {
+                    SupervisorError::IntegrityMismatch("编译期 core.dat 哈希无效".to_owned())
+                })?;
+            verify_file_sha256(&sealed.core_dat, &dat_sha, "密封内核归档")?;
+
+            let boot_sha: [u8; 32] = crate::builtin::sealed_core_boot_sha256()
+                .as_slice()
+                .try_into()
+                .map_err(|_| {
+                    SupervisorError::IntegrityMismatch("编译期 boot.mjs 哈希无效".to_owned())
+                })?;
+            verify_file_sha256(&sealed.boot, &boot_sha, "密封内核引导脚本")?;
+
+            if let Some(ref loader_path) = sealed.loader {
+                let loader_sha: [u8; 32] = crate::builtin::sealed_core_loader_sha256()
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| {
+                        SupervisorError::IntegrityMismatch("编译期加载器哈希无效".to_owned())
+                    })?;
+                verify_file_sha256(loader_path, &loader_sha, "密封内核加载器")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 返回所有需要加只读防原地篡改锁并按已打开句柄直接计算 SHA-256 的资源清单：
+    /// `(路径, 是否为 node 运行时, 可选的期望 (SHA-256, 资源中文标签))`。
+    #[allow(clippy::type_complexity)]
+    fn required_lockable_resources(
+        &self,
+    ) -> Result<Vec<(&Path, bool, Option<([u8; 32], &'static str)>)>, SupervisorError> {
+        let mut out = Vec::new();
+        let node_is_bare = self.node.parent().is_none_or(|p| p.as_os_str().is_empty());
+        if !node_is_bare {
+            let expected_node = if !cfg!(debug_assertions) && cfg!(windows) {
+                crate::builtin::pinned_node_exe_sha256().map(|sha| (sha, "内置 Node 运行时"))
+            } else {
+                None
+            };
+            out.push((self.node.as_path(), true, expected_node));
+        }
+
+        if let Some(ref sealed) = self.sealed {
+            #[cfg(test)]
+            let skip_sealed = self.skip_sealed_integrity;
+            #[cfg(not(test))]
+            let skip_sealed = false;
+
+            let (boot_sha, dat_sha, loader_sha) = if skip_sealed {
+                (None, None, None)
+            } else {
+                self.expected_sealed_hashes()?
+            };
+            out.push((sealed.boot.as_path(), false, boot_sha));
+            out.push((sealed.core_dat.as_path(), false, dat_sha));
+            if let Some(ref loader) = sealed.loader {
+                out.push((loader.as_path(), false, loader_sha));
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn expected_sealed_hashes(
+        &self,
+    ) -> Result<
+        (
+            Option<([u8; 32], &'static str)>,
+            Option<([u8; 32], &'static str)>,
+            Option<([u8; 32], &'static str)>,
+        ),
+        SupervisorError,
+    > {
+        #[cfg(primus_sealed_core)]
+        {
+            let boot_sha: [u8; 32] = crate::builtin::sealed_core_boot_sha256()
+                .as_slice()
+                .try_into()
+                .map_err(|_| {
+                    SupervisorError::IntegrityMismatch("编译期 boot.mjs 哈希无效".to_owned())
+                })?;
+            let dat_sha: [u8; 32] = crate::builtin::sealed_core_dat_sha256()
+                .as_slice()
+                .try_into()
+                .map_err(|_| {
+                    SupervisorError::IntegrityMismatch("编译期 core.dat 哈希无效".to_owned())
+                })?;
+            let loader_sha = if self.sealed.as_ref().is_some_and(|s| s.loader.is_some()) {
+                let sha: [u8; 32] = crate::builtin::sealed_core_loader_sha256()
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| {
+                        SupervisorError::IntegrityMismatch("编译期加载器哈希无效".to_owned())
+                    })?;
+                Some((sha, "密封内核加载器"))
+            } else {
+                None
+            };
+            Ok((
+                Some((boot_sha, "密封内核引导脚本")),
+                Some((dat_sha, "密封内核归档")),
+                loader_sha,
+            ))
+        }
+        #[cfg(not(primus_sealed_core))]
+        {
+            Ok((None, None, None))
         }
     }
 }
 
-/// 在 PATH 中查找版本满足 Core 要求的 Node，返回其绝对路径。只看绝对路径的目录，
-/// 避免当前目录下的同名程序被当成 Node 执行。
-pub(crate) fn find_system_node(path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    std::env::split_paths(path?)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(NODE_EXE))
-        .filter(|node| node.is_file())
-        .find(|node| node_version(node).is_some_and(|v| v >= MIN_NODE_VERSION))
+fn is_windows_style_path(s: &str) -> bool {
+    if cfg!(windows) || s.starts_with(r"\\") {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
 }
 
-/// 运行 `node --version` 取版本号；无法运行或输出无法解析时为 None。
-fn node_version(node: &Path) -> Option<(u32, u32, u32)> {
-    let mut cmd = Command::new(node);
-    cmd.arg("--version")
-        .env_remove("NODE_OPTIONS")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+/// 将本地绝对路径转为 Node `--import` 可在全平台（含 Windows 盘符、中文与空格路径、Unix 字面反斜杠）识别的 `file://` URL。
+pub(crate) fn path_to_file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or_else(|| raw.into_owned());
+
+    // 仅对 Windows 路径将 `\` 转为 URL 分隔符 `/`；Unix 路径保留字面 `\` 并百分号编码为 `%5C`，防止拆断目录组件
+    let is_win = is_windows_style_path(&stripped);
+    let normalized = if is_win {
+        stripped.replace('\\', "/")
+    } else {
+        stripped
+    };
+
+    let mut out = String::with_capacity(normalized.len() + 16);
+    if is_win && let Some(unc_rest) = normalized.strip_prefix("//") {
+        out.push_str("file://");
+        percent_encode_file_url_body(&mut out, unc_rest);
+    } else if normalized.starts_with('/') {
+        out.push_str("file://");
+        percent_encode_file_url_body(&mut out, &normalized);
+    } else {
+        // Windows 盘符路径（如 C:/Program Files/Primus/resources/agent-core/boot.mjs）
+        out.push_str("file:///");
+        percent_encode_file_url_body(&mut out, &normalized);
     }
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_node_version(&String::from_utf8_lossy(&out.stdout))
+    out
 }
 
-/// 解析 `v24.22.1` 形式的版本号（忽略预发布后缀）。
-pub(crate) fn parse_node_version(text: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = text.trim().strip_prefix('v')?.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?;
-    let digits: String = patch.chars().take_while(char::is_ascii_digit).collect();
-    Some((major, minor, digits.parse().ok()?))
+fn percent_encode_file_url_body(out: &mut String, text: &str) {
+    for &b in text.as_bytes() {
+        let keep =
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
+        if keep {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+}
+
+/// 直接在已加锁打开的只读句柄上流式计算 SHA-256（消除先按路径校验再按路径加锁的 TOCTOU 窗口）。
+pub(crate) fn verify_open_file_sha256(
+    file: &mut File,
+    expected: &[u8; 32],
+    label: &str,
+) -> Result<(), SupervisorError> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual: [u8; 32] = hasher.finalize().into();
+    if actual != *expected {
+        return Err(SupervisorError::IntegrityMismatch(format!(
+            "{label} 完整性校验失败，请重新安装应用"
+        )));
+    }
+    Ok(())
+}
+
+/// 流式计算文件 SHA-256 并与期望哈希比对，用于校验内置运行时与密封资源完整性。
+pub(crate) fn verify_file_sha256(
+    path: &Path,
+    expected: &[u8; 32],
+    label: &str,
+) -> Result<(), SupervisorError> {
+    let mut file = File::open(path)?;
+    verify_open_file_sha256(&mut file, expected, label)
+}
+
+/// 断言传给 `node.exe` 的参数中绝不含 `--inspect*` 调试选项（ADR 0028）。
+fn assert_no_inspect_args(cmd: &Command) {
+    for arg in cmd.get_args() {
+        let s = arg.to_string_lossy();
+        assert!(
+            !s.starts_with("--inspect"),
+            "禁止向内置 Node 传递调试参数：{s}"
+        );
+    }
 }
 
 /// 一次 Core 启动的参数。
@@ -214,8 +480,10 @@ pub(crate) struct LaunchOptions {
 pub(crate) enum SupervisorError {
     /// Core 运行文件缺失（安装损坏，或开发模式下未运行 `pnpm build:core` / `pnpm build:extensions`）
     MissingFile(PathBuf),
-    /// 电脑上没有可用的 Node（未安装或版本过低），内置运行时也不存在（开发模式下未运行 `pnpm build:core`）
+    /// 内置 Node 运行时缺失（安装损坏，或开发模式下未运行 `pnpm build:core`）
     NodeNotFound(PathBuf),
+    /// 运行时或密封资源完整性校验失败
+    IntegrityMismatch(String),
     /// 该会话已有运行中的 Core 进程
     AlreadyRunning(String),
     /// 1 分钟内已崩溃 3 次，不再自动重启
@@ -230,14 +498,10 @@ impl fmt::Display for SupervisorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingFile(p) => write!(f, "内核文件缺失：{}", p.display()),
-            Self::NodeNotFound(p) => write!(
-                f,
-                "未找到 Node.js：请安装 Node {}.{}.{} 或更高版本，或提供内置运行时 {}",
-                MIN_NODE_VERSION.0,
-                MIN_NODE_VERSION.1,
-                MIN_NODE_VERSION.2,
-                p.display()
-            ),
+            Self::NodeNotFound(p) => {
+                write!(f, "未找到内置 Node 运行时：{}，请重新安装应用", p.display())
+            }
+            Self::IntegrityMismatch(msg) => write!(f, "{msg}"),
             Self::AlreadyRunning(key) => write!(f, "会话 {key} 的内核进程已在运行"),
             Self::CrashLoop(key) => {
                 write!(
@@ -267,8 +531,12 @@ pub(crate) fn build_command(
     layout: &CoreLayout,
     paths: &DataPaths,
     opts: &LaunchOptions,
+    proxy: Option<&LocalProxyEndpoint>,
 ) -> Command {
     let mut cmd = Command::new(&layout.node);
+    if let Some(ref sealed) = layout.sealed {
+        cmd.arg("--import").arg(path_to_file_url(&sealed.boot));
+    }
     cmd.arg(&layout.entry);
     if let Some(session) = &opts.session_file {
         cmd.arg("--session").arg(session);
@@ -282,7 +550,16 @@ pub(crate) fn build_command(
     });
     cmd.arg("-e").arg(&layout.extension);
     cmd.current_dir(&opts.cwd);
-    apply_core_env(&mut cmd, layout, paths, opts.offline, opts.telemetry);
+    apply_core_env(&mut cmd, layout, paths, opts.offline, opts.telemetry, proxy);
+    // 仅主会话 Core 且处于纯 JS 回退模式（无 primus_loader.node）时注入子 Agent 密封管道桥令牌；
+    // native 模式与 CLI / SSH 探测进程均不暴露该内部端点。
+    if layout.sealed.as_ref().is_some_and(|s| s.loader.is_none())
+        && let Some((ipc_url, ipc_tok)) = proxy.and_then(|ep| ep.sealed_ipc())
+    {
+        cmd.env("PRIMUS_SEALED_IPC_URL", ipc_url)
+            .env("PRIMUS_SEALED_IPC_TOKEN", ipc_tok);
+    }
+    assert_no_inspect_args(&cmd);
 
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -298,14 +575,15 @@ pub(crate) fn build_command(
     cmd
 }
 
-/// Core 进程的环境（技术方案第 4.4 节）：会话进程与命令行（[`Supervisor::run_cli`]）共用，保证两者读写同一份
-/// Core 用户目录、临时目录、Python 与代理设置。
+/// Core 进程的环境（技术方案第 4.4 节、ADR 0028）：会话进程与命令行（[`Supervisor::run_cli`]）共用，保证两者读写同一份
+/// Core 用户目录、临时目录、Python、本地代理与代理环境变量净化设置。
 fn apply_core_env(
     cmd: &mut Command,
     layout: &CoreLayout,
     paths: &DataPaths,
     offline: bool,
     telemetry: bool,
+    proxy: Option<&LocalProxyEndpoint>,
 ) {
     let tmp = paths.tmp_dir();
     cmd.env("PRIMUS_CODING_AGENT_DIR", paths.core_dir())
@@ -314,11 +592,6 @@ fn apply_core_env(
         .env("TMP", &tmp)
         .env("PRIMUS_SKIP_VERSION_CHECK", "1")
         .env("PRIMUS_TELEMETRY", if telemetry { "1" } else { "0" })
-        // 内置图片生成（ADR 0018）：primus-imagegen 用 PRIMUS_EXE 拉起 `--secret builtin:image` 取密钥
-        .env("PRIMUS_IMAGE_BASE_URL", crate::builtin::IMAGE_BASE_URL)
-        // 联网搜索与读取网页（ADR 0020）：primus-web 用 `--secret builtin:search` 取搜索密钥，
-        // 每轮对话开始前读联网开关文件
-        .env("PRIMUS_SEARCH_BASE_URL", crate::builtin::SEARCH_BASE_URL)
         .env(
             "PRIMUS_WEB_SETTINGS",
             crate::web_settings::settings_file(paths),
@@ -332,8 +605,23 @@ fn apply_core_env(
         .env(
             "PRIMUS_APP_SETTINGS",
             crate::app_settings::settings_file(paths),
-        )
-        .env_remove("NODE_OPTIONS");
+        );
+    // 内置模型/图片/搜索统一经薄壳本地回环代理中转（ADR 0028），真实密钥不离开 Primus.exe
+    if let Some(ep) = proxy {
+        cmd.env("PRIMUS_IMAGE_BASE_URL", ep.image_base_url())
+            .env("PRIMUS_SEARCH_BASE_URL", ep.search_base_url())
+            .env("PRIMUS_PROXY_TOKEN", ep.token());
+    } else {
+        cmd.env_remove("PRIMUS_IMAGE_BASE_URL")
+            .env_remove("PRIMUS_SEARCH_BASE_URL")
+            .env_remove("PRIMUS_PROXY_TOKEN");
+    }
+    cmd.env_remove("PRIMUS_SEALED_IPC_URL")
+        .env_remove("PRIMUS_SEALED_IPC_TOKEN");
+    for var in SANITIZED_NODE_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.env_remove("PRIMUS_CORE_PIPE");
     match std::env::current_exe() {
         Ok(exe) => cmd.env("PRIMUS_EXE", exe),
         Err(_) => cmd.env_remove("PRIMUS_EXE"),
@@ -346,17 +634,27 @@ fn apply_core_env(
     if let Some(python) = layout.bundled_python() {
         apply_python_env(cmd, python, paths, std::env::var_os("PATH").as_deref());
     }
-    // 有 Windows 系统代理时 Core 走代理，没有时直连（ADR 0015）
+    // 有 Windows 系统代理时 Core 走代理，没有时直连（ADR 0015）；回环始终放行
     crate::platform::proxy::apply_core_proxy_env(cmd);
 }
 
-/// 构造 Core 命令行的调用（不拉起）：`node cli.js <args>`，环境同会话进程（[`apply_core_env`]），
+/// 构造 Core 命令行的调用（不拉起）：`node [--import boot.mjs] cli.js <args>`，环境同会话进程（[`apply_core_env`]），
 /// 工作目录为 Core 用户目录（不在任何项目里，只读写用户级配置），stdin 为空。
-pub(crate) fn build_cli_command(layout: &CoreLayout, paths: &DataPaths, args: &[&str]) -> Command {
+pub(crate) fn build_cli_command(
+    layout: &CoreLayout,
+    paths: &DataPaths,
+    args: &[&str],
+    proxy: Option<&LocalProxyEndpoint>,
+) -> Command {
     let mut cmd = Command::new(&layout.node);
+    if let Some(ref sealed) = layout.sealed {
+        cmd.arg("--import").arg(path_to_file_url(&sealed.boot));
+    }
+    // 仅断言传给 Node 自身的选项不含 --inspect*，不拦截脚本路径之后的应用参数（如名称含 --inspect 的 MCP 条目）
+    assert_no_inspect_args(&cmd);
     cmd.arg(&layout.cli).args(args);
     cmd.current_dir(paths.core_dir());
-    apply_core_env(&mut cmd, layout, paths, false, false);
+    apply_core_env(&mut cmd, layout, paths, false, false, proxy);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -402,28 +700,26 @@ fn read_capped(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<
     })
 }
 
-/// 拉起命令并等待结束，超过 `timeout` 时结束整个作业（含子进程，例如 MCP 服务器）。
-pub(crate) fn run_with_timeout(
-    cmd: Command,
-    timeout: Duration,
-) -> Result<CliOutput, SupervisorError> {
-    run_with_timeout_and_stdin(cmd, None, timeout)
-}
-
-/// 同 [`run_with_timeout`]，可选通过 stdin 传入一次性请求体（随后立即关闭 stdin），
-/// 用于 SSH 连通性探测等需要安全传参的场景（凭据不进命令行与环境变量）。
-pub(crate) fn run_with_timeout_and_stdin(
+/// 拉起命令并等待结束（可选通过 stdin 传入一次性请求体、可选附带密封 Core 密钥管道），超过 `timeout` 时结束整个作业。
+fn run_with_timeout_and_stdin_pipe(
     mut cmd: Command,
     stdin_payload: Option<&[u8]>,
+    sealed_pipe: Option<SealedKeyPipe>,
     timeout: Duration,
 ) -> Result<CliOutput, SupervisorError> {
     let job = Job::new()?;
     cmd.env(crate::job::JOB_NAME_ENV, job.name());
+    if let Some(ref pipe) = sealed_pipe {
+        cmd.env("PRIMUS_CORE_PIPE", pipe.pipe_name());
+    }
     let mut child = cmd.spawn()?;
     if let Err(e) = job.assign(&child) {
         let _ = child.kill();
         let _ = child.wait();
         return Err(e.into());
+    }
+    if let Some(pipe) = sealed_pipe {
+        pipe.arm(child.id());
     }
     if let Some(payload) = stdin_payload
         && let Some(mut stdin) = child.stdin.take()
@@ -613,6 +909,33 @@ fn sanitize_key(key: &str) -> String {
     if s.is_empty() { "core".into() } else { s }
 }
 
+struct SealedParentGuard {
+    parents: Arc<Mutex<HashSet<u32>>>,
+    pid: u32,
+}
+
+impl SealedParentGuard {
+    fn register(parents: &Arc<Mutex<HashSet<u32>>>, pid: u32) -> Self {
+        parents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(pid);
+        Self {
+            parents: Arc::clone(parents),
+            pid,
+        }
+    }
+}
+
+impl Drop for SealedParentGuard {
+    fn drop(&mut self) {
+        self.parents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.pid);
+    }
+}
+
 /// 一个运行中的 Core 进程。
 pub(crate) struct CoreProcess {
     child: Child,
@@ -622,6 +945,7 @@ pub(crate) struct CoreProcess {
     stderr_reader: Option<StderrReader>,
     /// 本进程独占的作业：结束时连同子孙进程一起结束
     job: Job,
+    sealed_parent_guard: Option<SealedParentGuard>,
     last_used: Instant,
 }
 
@@ -668,6 +992,7 @@ impl CoreProcess {
 
     /// 结束进程及其子孙进程并回收，返回最近的 stderr。不要在持有监管器锁时调用。
     pub(crate) fn kill(mut self) -> Vec<String> {
+        self.sealed_parent_guard.take();
         self.stdin.take();
         let _ = self.job.terminate();
         let _ = self.child.kill();
@@ -860,8 +1185,14 @@ struct State {
 pub(crate) struct Supervisor {
     layout: CoreLayout,
     paths: DataPaths,
+    proxy: Option<LocalProxyEndpoint>,
+    sealed_ipc_parents: Option<Arc<Mutex<HashSet<u32>>>>,
     max_processes: Mutex<usize>,
     state: Mutex<State>,
+    /// 持有 `node.exe` / `core.dat` / `boot.mjs` / `primus_loader.node` 的只读防篡改句柄，更新前统一释放。
+    resource_locks: Mutex<Vec<File>>,
+    #[cfg(test)]
+    sealed_key_override: Option<[u8; 32]>,
 }
 
 impl Supervisor {
@@ -871,21 +1202,133 @@ impl Supervisor {
         Ok(Self {
             layout,
             paths,
+            proxy: None,
+            sealed_ipc_parents: None,
             max_processes: Mutex::new(DEFAULT_MAX_PROCESSES),
             state: Mutex::new(State {
                 procs: HashMap::new(),
                 crashes: HashMap::new(),
                 starting: HashSet::new(),
             }),
+            resource_locks: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            sealed_key_override: None,
         })
+    }
+
+    pub(crate) fn with_proxy(mut self, proxy: Option<LocalProxyEndpoint>) -> Self {
+        self.proxy = proxy;
+        self
+    }
+
+    pub(crate) fn with_sealed_ipc_parents(
+        mut self,
+        parents: Option<Arc<Mutex<HashSet<u32>>>>,
+    ) -> Self {
+        self.sealed_ipc_parents = parents;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_sealed_key(mut self, key: [u8; 32]) -> Self {
+        self.sealed_key_override = Some(key);
+        self
+    }
+
+    /// 生产/密封模式下原子获取全部必需的只读资源文件锁，并直接在这些已加锁句柄上完成 SHA-256 完整性核验：
+    /// - 任一文件缺失、无法加锁或哈希不符时立即返回错误，不保留部分锁集合（允许后续重试）；
+    /// - 消除“先按路径计算哈希、再按路径打开锁句柄”的 TOCTOU 时间窗。
+    fn ensure_verified_resource_locks(&self) -> Result<(), SupervisorError> {
+        if self.layout.sealed.is_none() && cfg!(debug_assertions) {
+            let node_is_bare = self
+                .layout
+                .node
+                .parent()
+                .is_none_or(|p| p.as_os_str().is_empty());
+            if !node_is_bare && !self.layout.node.is_file() {
+                return Err(SupervisorError::NodeNotFound(self.layout.node.clone()));
+            }
+            return self.layout.verify_node_integrity();
+        }
+
+        let required = self.layout.required_lockable_resources()?;
+        let mut guard = self
+            .resource_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.len() == required.len() {
+            return Ok(());
+        }
+        guard.clear();
+
+        let mut temp_locks = Vec::with_capacity(required.len());
+        for (path, is_node, expected_sha) in required {
+            let mut file = match crate::sealed_assets::open_readonly_locked(path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(if is_node {
+                        SupervisorError::NodeNotFound(path.to_path_buf())
+                    } else {
+                        SupervisorError::MissingFile(path.to_path_buf())
+                    });
+                }
+                Err(e) => return Err(SupervisorError::Io(e)),
+            };
+            if let Some((ref sha, label)) = expected_sha {
+                verify_open_file_sha256(&mut file, sha, label)?;
+            }
+            temp_locks.push(file);
+        }
+        *guard = temp_locks;
+        Ok(())
+    }
+
+    /// 释放持有的只读资源文件锁，确保热更新安装器可无冲突替换 `node.exe` 与密封 Core 文件。
+    pub(crate) fn release_resource_locks(&self) {
+        self.resource_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    fn create_sealed_pipe_if_needed(&self) -> Result<Option<SealedKeyPipe>, SupervisorError> {
+        if self.layout.sealed.is_none() {
+            return Ok(None);
+        }
+        let key = self.resolve_sealed_core_key()?;
+        Ok(Some(SealedKeyPipe::create(key, &self.paths.tmp_dir())?))
+    }
+
+    pub(crate) fn resolve_sealed_core_key(&self) -> Result<[u8; 32], SupervisorError> {
+        #[cfg(test)]
+        if let Some(key) = self.sealed_key_override {
+            return Ok(key);
+        }
+        #[cfg(primus_sealed_core)]
+        {
+            let bytes = crate::builtin::sealed_core_key();
+            bytes.as_slice().try_into().map_err(|_| {
+                SupervisorError::IntegrityMismatch("编译期密封内核密钥长度无效".to_owned())
+            })
+        }
+        #[cfg(not(primus_sealed_core))]
+        Err(SupervisorError::IntegrityMismatch(
+            "当前构建未注入密封内核密钥".to_owned(),
+        ))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// 从 Core 目录下的 `package.json` 读取版本号（`app_info` 用）。
+    /// 读取 Agent Core 版本号（`app_info` 用）：密封模式下直接返回构建期固化的版本号，
+    /// 开发/明文模式下从 Core 目录的 `package.json` 读取。
     pub(crate) fn core_package_version(&self) -> Option<String> {
+        if self.layout.sealed.is_some()
+            && let Some(v) = crate::builtin::sealed_core_version()
+        {
+            return Some(v);
+        }
         let pkg = self.layout.entry.parent()?.join("package.json");
         let text = std::fs::read_to_string(pkg).ok()?;
         let value: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -955,7 +1398,15 @@ impl Supervisor {
         is_busy: impl Fn(&str) -> bool,
         exited: &mut Evicted,
     ) -> Result<Reservation<'_>, SupervisorError> {
-        self.layout.check()?;
+        self.ensure_verified_resource_locks()?;
+        if self.layout.sealed.is_none() {
+            if !self.layout.entry.is_file() {
+                return Err(SupervisorError::MissingFile(self.layout.entry.clone()));
+            }
+            if !self.layout.extension.is_file() {
+                return Err(SupervisorError::MissingFile(self.layout.extension.clone()));
+            }
+        }
         let max = self.max_processes();
         let mut state = self.state();
         if state.procs.contains_key(key) || state.starting.contains(key) {
@@ -990,25 +1441,24 @@ impl Supervisor {
         })
     }
 
-    /// 运行 Core 命令行（`node cli.js <args>`，如 `mcp list --json`）：与会话进程同一套环境（共享
-    /// [`apply_core_env`]），放进独立的作业对象，超过 `timeout` 时连同其子进程一起结束。不占会话进程名额。
+    /// 运行 Core 命令行（`node [--import boot.mjs] cli.js <args>`，如 `mcp list --json`）：与会话进程同一套环境
+    /// （共享 [`apply_core_env`]），放进独立的作业对象，超过 `timeout` 时连同其子进程一起结束。不占会话进程名额。
     pub(crate) fn run_cli(
         &self,
         args: &[&str],
         timeout: Duration,
     ) -> Result<CliOutput, SupervisorError> {
-        let node_is_bare = self
-            .layout
-            .node
-            .parent()
-            .is_none_or(|p| p.as_os_str().is_empty());
-        if !node_is_bare && !self.layout.node.is_file() {
-            return Err(SupervisorError::NodeNotFound(self.layout.node.clone()));
-        }
-        if !self.layout.cli.is_file() {
+        self.ensure_verified_resource_locks()?;
+        if self.layout.sealed.is_none() && !self.layout.cli.is_file() {
             return Err(SupervisorError::MissingFile(self.layout.cli.clone()));
         }
-        run_with_timeout(build_cli_command(&self.layout, &self.paths, args), timeout)
+        let sealed_pipe = self.create_sealed_pipe_if_needed()?;
+        run_with_timeout_and_stdin_pipe(
+            build_cli_command(&self.layout, &self.paths, args, self.proxy.as_ref()),
+            None,
+            sealed_pipe,
+            timeout,
+        )
     }
 
     /// 调用第一方扩展 `primus-bundle.js --ssh-probe` 测试远程 SSH 连通性与认证（ADR 0027）。
@@ -1018,21 +1468,26 @@ impl Supervisor {
         request_json: &[u8],
         timeout: Duration,
     ) -> Result<CliOutput, SupervisorError> {
-        let node_is_bare = self
-            .layout
-            .node
-            .parent()
-            .is_none_or(|p| p.as_os_str().is_empty());
-        if !node_is_bare && !self.layout.node.is_file() {
-            return Err(SupervisorError::NodeNotFound(self.layout.node.clone()));
-        }
-        if !self.layout.extension.is_file() {
+        self.ensure_verified_resource_locks()?;
+        if self.layout.sealed.is_none() && !self.layout.extension.is_file() {
             return Err(SupervisorError::MissingFile(self.layout.extension.clone()));
         }
+        let sealed_pipe = self.create_sealed_pipe_if_needed()?;
         let mut cmd = Command::new(&self.layout.node);
+        if let Some(ref sealed) = self.layout.sealed {
+            cmd.arg("--import").arg(path_to_file_url(&sealed.boot));
+        }
+        assert_no_inspect_args(&cmd);
         cmd.arg(&self.layout.extension).arg("--ssh-probe");
         cmd.current_dir(self.paths.core_dir());
-        apply_core_env(&mut cmd, &self.layout, &self.paths, false, false);
+        apply_core_env(
+            &mut cmd,
+            &self.layout,
+            &self.paths,
+            false,
+            false,
+            self.proxy.as_ref(),
+        );
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1042,20 +1497,126 @@ impl Supervisor {
             use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        run_with_timeout_and_stdin(cmd, Some(request_json), timeout)
+        run_with_timeout_and_stdin_pipe(cmd, Some(request_json), sealed_pipe, timeout)
+    }
+
+    /// 安装冒烟专用的零输入正向自检：通过薄壳正常的 `SealedKeyPipe` 与作业对象启动安装后的密封 Core，
+    /// 发送固定只读 `get_state` 请求并核验 `success == true`，随后立即终止回收。不读取外部输入，不打印内部状态。
+    pub(crate) fn verify_installed_core_rpc(&self, timeout: Duration) -> Result<(), String> {
+        const VERIFY_KEY: &str = "__verify_installed_core__";
+        let opts = LaunchOptions {
+            cwd: self.paths.tmp_dir(),
+            session_file: None,
+            session_id: None,
+            approve: false,
+            offline: true,
+            telemetry: false,
+        };
+        self.spawn(VERIFY_KEY, &opts).map_err(|e| e.to_string())?;
+        let pipes = self.with_process(VERIFY_KEY, |p| (p.stdin.take(), p.stdout.take()));
+        let Some((Some(mut stdin), Some(mut stdout))) = pipes else {
+            let _ = self.stop(VERIFY_KEY);
+            self.shutdown();
+            return Err("无法接管内核进程标准管道".to_owned());
+        };
+
+        if let Err(e) = stdin
+            .write_all(b"{\"id\":\"verify-1\",\"type\":\"get_state\"}\n")
+            .and_then(|()| stdin.flush())
+        {
+            drop(stdin);
+            let _ = self.stop(VERIFY_KEY);
+            self.shutdown();
+            return Err(format!("发送 get_state 探针失败：{e}"));
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut pending: Vec<u8> = Vec::new();
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx.send(Err("内核在返回 get_state 响应前退出".to_owned()));
+                        return;
+                    }
+                    Ok(n) => {
+                        pending.extend_from_slice(&buf[..n]);
+                        while let Some(nl) = pending.iter().position(|&b| b == b'\n') {
+                            let mut line: Vec<u8> = pending.drain(..=nl).collect();
+                            while matches!(line.last(), Some(b'\n' | b'\r')) {
+                                line.pop();
+                            }
+                            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&line)
+                                && val.get("type").and_then(serde_json::Value::as_str)
+                                    == Some("response")
+                                && val.get("id").and_then(serde_json::Value::as_str)
+                                    == Some("verify-1")
+                                && val.get("command").and_then(serde_json::Value::as_str)
+                                    == Some("get_state")
+                            {
+                                if val.get("success").and_then(serde_json::Value::as_bool)
+                                    == Some(true)
+                                {
+                                    let _ = tx.send(Ok(()));
+                                } else {
+                                    let _ = tx.send(Err("get_state 返回 success=false".to_owned()));
+                                }
+                                return;
+                            }
+                        }
+                        if pending.len() > 4 * 1024 * 1024 {
+                            let _ = tx.send(Err("get_state 探针输出超限".to_owned()));
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("读取内核输出失败：{e}")));
+                        return;
+                    }
+                }
+            }
+        });
+
+        let res = match rx.recv_timeout(timeout) {
+            Ok(r) => r,
+            Err(_) => Err(format!(
+                "等待 get_state 响应超时（>{}s）",
+                timeout.as_secs()
+            )),
+        };
+        drop(stdin);
+        let tail = self.stop(VERIFY_KEY).unwrap_or_default();
+        self.shutdown();
+        match res {
+            Ok(()) => Ok(()),
+            Err(msg) if tail.is_empty() => Err(msg),
+            Err(msg) => Err(format!("{msg}（stderr: {}）", tail.join(" | "))),
+        }
     }
 
     fn launch(&self, key: &str, opts: &LaunchOptions) -> Result<CoreProcess, SupervisorError> {
         let job = Job::new()?;
-        let mut cmd = build_command(&self.layout, &self.paths, opts);
+        let sealed_pipe = self.create_sealed_pipe_if_needed()?;
+        let mut cmd = build_command(&self.layout, &self.paths, opts, self.proxy.as_ref());
         // 作业名传给 Core：`Primus.exe --secret` 据此确认调用方在本 App 的作业内（第 9.4 节）
         cmd.env(crate::job::JOB_NAME_ENV, job.name());
+        if let Some(ref pipe) = sealed_pipe {
+            cmd.env("PRIMUS_CORE_PIPE", pipe.pipe_name());
+        }
         let mut child = cmd.spawn()?;
         if let Err(e) = job.assign(&child) {
             // 不在作业里的 Core 主进程崩溃时会残留，宁可不启动
             let _ = child.kill();
             let _ = child.wait();
             return Err(e.into());
+        }
+        let sealed_parent_guard = self
+            .sealed_ipc_parents
+            .as_ref()
+            .map(|parents| SealedParentGuard::register(parents, child.id()));
+        if let Some(pipe) = sealed_pipe {
+            pipe.arm(child.id());
         }
         let tail = StderrTail::new(STDERR_TAIL_LINES);
         let log = self.open_stderr_log(key);
@@ -1070,6 +1631,7 @@ impl Supervisor {
             tail,
             stderr_reader,
             job,
+            sealed_parent_guard,
             last_used: Instant::now(),
         })
     }
@@ -1189,7 +1751,7 @@ impl Supervisor {
             .collect()
     }
 
-    /// 结束全部 Core 进程（退出 App 时）。
+    /// 结束全部 Core 进程并释放只读资源文件锁（退出 App 或准备更新时）。
     pub(crate) fn shutdown(&self) {
         let procs: Vec<CoreProcess> = self.state().procs.drain().map(|(_, p)| p).collect();
         // 先结束全部作业（Core 与子孙进程立即退出），再逐个回收
@@ -1199,6 +1761,7 @@ impl Supervisor {
         for process in procs {
             process.kill();
         }
+        self.release_resource_locks();
     }
 }
 
@@ -1265,6 +1828,8 @@ pub(crate) mod tests {
             extension: core.join("extensions").join("primus-bundle.js"),
             cli: core.join("cli.js"),
             python: root.join("no-python"),
+            sealed: None,
+            skip_sealed_integrity: false,
         }
     }
 
@@ -1287,6 +1852,114 @@ pub(crate) mod tests {
         cmd.get_envs()
             .find(|(k, _)| *k == OsStr::new(name))
             .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn path_to_file_url_handles_unix_windows_spaces_and_unicode() {
+        assert_eq!(
+            path_to_file_url(Path::new("/opt/Primus/resources/agent-core/boot.mjs")),
+            "file:///opt/Primus/resources/agent-core/boot.mjs"
+        );
+        assert_eq!(
+            path_to_file_url(Path::new(
+                r"C:\Program Files\乾元 Primus\resources\agent-core\boot.mjs"
+            )),
+            "file:///C:/Program%20Files/%E4%B9%BE%E5%85%83%20Primus/resources/agent-core/boot.mjs"
+        );
+    }
+
+    #[test]
+    fn sealed_layout_checks_sealed_files_and_prepends_import_flag() {
+        let tmp = TempDir::new();
+        let runtime = tmp.0.join("runtime");
+        let core = tmp.0.join("agent-core");
+        std::fs::create_dir_all(&core).unwrap();
+        let mut layout =
+            CoreLayout::new_sealed(&runtime, &core, true).without_sealed_integrity_check();
+        layout.node = PathBuf::from("node");
+
+        // 缺少 boot.mjs / core.dat / primus_loader.node 时 check 报错
+        assert!(matches!(
+            layout.check(),
+            Err(SupervisorError::MissingFile(_))
+        ));
+        std::fs::write(core.join("boot.mjs"), "").unwrap();
+        std::fs::write(core.join("core.dat"), "").unwrap();
+        assert!(matches!(
+            layout.check(),
+            Err(SupervisorError::MissingFile(_))
+        ));
+        std::fs::write(core.join("primus_loader.node"), "").unwrap();
+        assert!(layout.check().is_ok());
+
+        // 启动命令首两个参数必为 --import <file://.../boot.mjs>
+        let paths = data_paths(&tmp.0);
+        let cmd = build_command(&layout, &paths, &opts(&tmp.0), None);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[0], "--import");
+        assert!(args[1].starts_with("file://"));
+        assert!(args[1].ends_with("/boot.mjs"));
+        assert_eq!(args[2], layout.entry.to_string_lossy());
+    }
+
+    #[test]
+    fn sealed_run_cli_delivers_key_over_pid_checked_pipe() {
+        let tmp = TempDir::new();
+        let core = tmp.0.join("agent-core");
+        std::fs::create_dir_all(&core).unwrap();
+        // 模拟 boot.mjs：从 PRIMUS_CORE_PIPE 读取 32 字节密钥并截获虚拟 cli.js 输出密钥十六进制
+        let boot_js = r#"
+import net from "node:net";
+import Module from "node:module";
+import { pathToFileURL } from "node:url";
+const pipe = process.env.PRIMUS_CORE_PIPE;
+delete process.env.PRIMUS_CORE_PIPE;
+const key = await new Promise((resolve, reject) => {
+  const s = net.createConnection(pipe);
+  const chunks = [];
+  let total = 0;
+  let done = false;
+  s.on("data", (c) => {
+    chunks.push(c);
+    total += c.length;
+    if (!done && total >= 32) {
+      done = true;
+      s.end(Buffer.from([0xa5]), () => resolve(Buffer.concat(chunks).subarray(0, 32)));
+    }
+  });
+  s.on("end", () => { if (!done) reject(new Error("short key")); });
+  s.on("error", (e) => { if (!done) reject(e); });
+});
+const target = pathToFileURL(process.argv[1]).href;
+Module.registerHooks({
+  resolve(spec, ctx, next) {
+    if (spec === process.argv[1] || spec === target) return { url: target, shortCircuit: true, format: "module" };
+    return next(spec, ctx);
+  },
+  load(url, ctx, next) {
+    if (url === target) return { format: "module", source: `console.log(${JSON.stringify(key.toString("hex"))});`, shortCircuit: true };
+    return next(url, ctx);
+  },
+});
+"#;
+        std::fs::write(core.join("boot.mjs"), boot_js).unwrap();
+        std::fs::write(core.join("core.dat"), b"dummy").unwrap();
+
+        let mut layout = CoreLayout::new_sealed(&tmp.0.join("runtime"), &core, false)
+            .without_sealed_integrity_check();
+        layout.node = PathBuf::from("node");
+        let paths = data_paths(&tmp.0);
+        let key = [0x9Cu8; 32];
+        let sup = Supervisor::new(layout, paths).unwrap().with_sealed_key(key);
+
+        let out = sup
+            .run_cli(&["--version"], Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(out.code, Some(0), "stderr: {}", out.stderr);
+        assert_eq!(out.stdout.trim(), "9c".repeat(32));
     }
 
     #[test]
@@ -1333,20 +2006,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn node_version_parsing() {
-        assert_eq!(parse_node_version("v24.22.1\n"), Some((24, 22, 1)));
-        assert_eq!(parse_node_version("v25.0.0-nightly2026"), Some((25, 0, 0)));
-        assert_eq!(parse_node_version("24.22.1"), None);
-        assert_eq!(parse_node_version("v24"), None);
-        assert!((22, 18, 9) < MIN_NODE_VERSION && (22, 19, 0) >= MIN_NODE_VERSION);
-    }
-
-    #[test]
-    fn find_system_node_skips_relative_and_missing_dirs() {
+    fn verify_file_sha256_accepts_match_and_rejects_tamper() {
         let tmp = TempDir::new();
-        let path = std::env::join_paths([Path::new("relative-dir"), &tmp.0]).unwrap();
-        assert_eq!(find_system_node(Some(path.as_os_str())), None);
-        assert_eq!(find_system_node(None), None);
+        let file = tmp.0.join("sample.bin");
+        std::fs::write(&file, b"primus-integrity-test").unwrap();
+        let digest: [u8; 32] = Sha256::digest(b"primus-integrity-test").into();
+        assert!(verify_file_sha256(&file, &digest, "样本").is_ok());
+        let mut wrong = digest;
+        wrong[0] ^= 0xFF;
+        assert!(matches!(
+            verify_file_sha256(&file, &wrong, "样本"),
+            Err(SupervisorError::IntegrityMismatch(_))
+        ));
     }
 
     #[test]
@@ -1357,7 +2028,10 @@ pub(crate) mod tests {
             matches!(layout.check(), Err(SupervisorError::NodeNotFound(p)) if p == layout.node)
         );
         let fake = fake_layout(&tmp.0, "");
-        assert!(fake.check().is_ok(), "裸命令名 node 交给 PATH 查找");
+        assert!(
+            fake.check().is_ok(),
+            "裸命令名 node 仅非 Windows 开发模式使用"
+        );
     }
 
     #[test]
@@ -1365,12 +2039,13 @@ pub(crate) mod tests {
         let tmp = TempDir::new();
         let paths = data_paths(&tmp.0);
         let layout = fake_layout(&tmp.0, "");
+        let proxy = LocalProxyEndpoint::fake_for_test(45678, "tok-abc");
         let mut o = opts(&tmp.0);
         o.session_file = Some(tmp.0.join("s.jsonl"));
         o.session_id = Some("ignored".into());
         o.approve = true;
         o.offline = true;
-        let cmd = build_command(&layout, &paths, &o);
+        let cmd = build_command(&layout, &paths, &o, Some(&proxy));
 
         let args: Vec<_> = cmd.get_args().map(|a| a.to_owned()).collect();
         assert_eq!(args[0], layout.entry.as_os_str());
@@ -1399,11 +2074,15 @@ pub(crate) mod tests {
         assert_eq!(env_of(&cmd, "PRIMUS_OFFLINE"), Some(Some("1".into())));
         assert_eq!(
             env_of(&cmd, "PRIMUS_IMAGE_BASE_URL"),
-            Some(Some(crate::builtin::IMAGE_BASE_URL.into()))
+            Some(Some("http://127.0.0.1:45678/image/v1".into()))
         );
         assert_eq!(
             env_of(&cmd, "PRIMUS_SEARCH_BASE_URL"),
-            Some(Some(crate::builtin::SEARCH_BASE_URL.into()))
+            Some(Some("http://127.0.0.1:45678/search/v1".into()))
+        );
+        assert_eq!(
+            env_of(&cmd, "PRIMUS_PROXY_TOKEN"),
+            Some(Some("tok-abc".into()))
         );
         assert_eq!(
             env_of(&cmd, "PRIMUS_WEB_SETTINGS"),
@@ -1430,25 +2109,26 @@ pub(crate) mod tests {
                     .into_owned()
             ))
         );
-        assert_eq!(
-            env_of(&cmd, "NODE_OPTIONS"),
-            Some(None),
-            "NODE_OPTIONS 应被清除"
-        );
+        for var in SANITIZED_NODE_ENV_VARS {
+            assert_eq!(env_of(&cmd, var), Some(None), "{var} 应被清除");
+        }
         assert_eq!(layout.bundled_python(), None);
         assert_eq!(env_of(&cmd, "PIP_TARGET"), None, "没有内置 Python 时不注入");
 
         o.approve = false;
         o.offline = false;
         o.session_file = None;
-        let cmd = build_command(&layout, &paths, &o);
+        let cmd = build_command(&layout, &paths, &o, None);
         assert!(has_arg(&cmd, "--no-approve"));
         assert!(!has_arg(&cmd, "--session"));
         assert_eq!(env_of(&cmd, "PRIMUS_OFFLINE"), Some(None));
+        assert_eq!(env_of(&cmd, "PRIMUS_IMAGE_BASE_URL"), Some(None));
+        assert_eq!(env_of(&cmd, "PRIMUS_SEARCH_BASE_URL"), Some(None));
+        assert_eq!(env_of(&cmd, "PRIMUS_PROXY_TOKEN"), Some(None));
 
         // 没有会话文件时用会话 ID：新会话与重启恢复用同一个 ID
         o.session_id = Some("primus-1".into());
-        let cmd = build_command(&layout, &paths, &o);
+        let cmd = build_command(&layout, &paths, &o, Some(&proxy));
         let args: Vec<_> = cmd.get_args().map(|a| a.to_owned()).collect();
         assert_eq!(args[1], "--session-id");
         assert_eq!(args[2], "primus-1");
@@ -1460,12 +2140,13 @@ pub(crate) mod tests {
         let tmp = TempDir::new();
         let paths = data_paths(&tmp.0);
         let layout = fake_layout(&tmp.0, "");
-        let cmd = build_cli_command(&layout, &paths, &["mcp", "list", "--json"]);
+        let proxy = LocalProxyEndpoint::fake_for_test(45678, "tok-abc");
+        let cmd = build_cli_command(&layout, &paths, &["mcp", "list", "--json"], Some(&proxy));
         let args: Vec<_> = cmd.get_args().map(|a| a.to_owned()).collect();
         assert_eq!(args[0], layout.cli.as_os_str());
         assert_eq!(&args[1..], ["mcp", "list", "--json"]);
         assert_eq!(cmd.get_current_dir(), Some(paths.core_dir().as_path()));
-        let session = build_command(&layout, &paths, &opts(&tmp.0));
+        let session = build_command(&layout, &paths, &opts(&tmp.0), Some(&proxy));
         for name in [
             "PRIMUS_CODING_AGENT_DIR",
             "PRIMUS_CODING_AGENT_SESSION_DIR",
@@ -1476,11 +2157,14 @@ pub(crate) mod tests {
             "PRIMUS_OFFLINE",
             "PRIMUS_IMAGE_BASE_URL",
             "PRIMUS_SEARCH_BASE_URL",
+            "PRIMUS_PROXY_TOKEN",
             "PRIMUS_WEB_SETTINGS",
             "PRIMUS_SUBAGENT_SETTINGS",
             "PRIMUS_APP_SETTINGS",
             "PRIMUS_EXE",
             "NODE_OPTIONS",
+            "NODE_TLS_REJECT_UNAUTHORIZED",
+            "NODE_EXTRA_CA_CERTS",
         ] {
             assert_eq!(env_of(&cmd, name), env_of(&session, name), "{name}");
         }
@@ -1592,7 +2276,7 @@ pub(crate) mod tests {
         );
 
         // build_command 检测到内置 Python 时同样注入
-        let cmd = build_command(&layout, &paths, &opts(&tmp.0));
+        let cmd = build_command(&layout, &paths, &opts(&tmp.0), None);
         assert!(env_of(&cmd, "PIP_TARGET").is_some());
     }
 
@@ -2054,5 +2738,136 @@ setInterval(() => {{}}, 1000);
         assert_eq!(utc_date_stamp(leap), "20240229");
         assert_eq!(sanitize_key("a/b\\c:d e"), "a_b_c_d_e");
         assert_eq!(sanitize_key(""), "core");
+    }
+
+    #[test]
+    fn path_to_file_url_preserves_unix_backslashes_and_converts_windows_drives() {
+        assert_eq!(
+            path_to_file_url(Path::new(r"C:\Program Files\Primus\boot.mjs")),
+            "file:///C:/Program%20Files/Primus/boot.mjs"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            path_to_file_url(Path::new("/opt/primus\\dir/boot.mjs")),
+            "file:///opt/primus%5Cdir/boot.mjs"
+        );
+    }
+
+    #[test]
+    fn build_cli_command_allows_inspect_prefixed_application_args_after_cli_script() {
+        let tmp = TempDir::new();
+        let layout = fake_layout(&tmp.0, "");
+        let paths = data_paths(&tmp.0);
+        // 应用级参数（在 cli.js 之后）即使以 --inspect 开头也不应触发 Node 调试选项断言
+        let cmd = build_cli_command(&layout, &paths, &["mcp", "remove", "--inspect-tool"], None);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args.last().map(String::as_str), Some("--inspect-tool"));
+    }
+
+    #[test]
+    fn atomic_resource_locks_do_not_commit_partial_set_and_retry_cleanly() {
+        let tmp = TempDir::new();
+        let core = tmp.0.join("agent-core");
+        std::fs::create_dir_all(&core).unwrap();
+        // 先只写 core.dat，缺少 boot.mjs：首次尝试必须失败且不保留部分锁
+        std::fs::write(core.join("core.dat"), b"dummy-dat").unwrap();
+        let mut layout = CoreLayout::new_sealed(&tmp.0.join("runtime"), &core, false)
+            .without_sealed_integrity_check();
+        layout.node = PathBuf::from("node");
+        let sup = Supervisor::new(layout, data_paths(&tmp.0))
+            .unwrap()
+            .with_sealed_key([0x11u8; 32]);
+
+        assert!(matches!(
+            sup.ensure_verified_resource_locks(),
+            Err(SupervisorError::MissingFile(_))
+        ));
+        assert!(sup.resource_locks.lock().unwrap().is_empty());
+
+        // 补齐 boot.mjs 后再次调用应成功锁定全部两个文件
+        std::fs::write(core.join("boot.mjs"), "// ok").unwrap();
+        assert!(sup.ensure_verified_resource_locks().is_ok());
+        assert_eq!(sup.resource_locks.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn verify_installed_core_rpc_succeeds_on_valid_response_and_fails_on_error() {
+        let tmp = TempDir::new();
+        let ok_script = r#"
+const rl = require("node:readline").createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const req = JSON.parse(line);
+  if (req.type === "get_state") {
+    process.stdout.write(JSON.stringify({ id: req.id, type: "response", command: "get_state", success: true, data: {} }) + "\n");
+  }
+});
+"#;
+        let ok_sup = Supervisor::new(fake_layout(&tmp.0, ok_script), data_paths(&tmp.0)).unwrap();
+        ok_sup
+            .verify_installed_core_rpc(Duration::from_secs(10))
+            .expect("valid get_state responder should pass");
+
+        let tmp2 = TempDir::new();
+        let bad_sup = Supervisor::new(
+            fake_layout(&tmp2.0, "process.stderr.write('corrupt'); process.exit(2);"),
+            data_paths(&tmp2.0),
+        )
+        .unwrap();
+        let err = bad_sup
+            .verify_installed_core_rpc(Duration::from_secs(5))
+            .unwrap_err();
+        assert!(err.contains("corrupt"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn sealed_ipc_env_and_parent_registration_are_scoped_to_js_fallback_main_sessions() {
+        let tmp = TempDir::new();
+        let paths = data_paths(&tmp.0);
+        let opts = LaunchOptions {
+            cwd: tmp.0.clone(),
+            session_file: None,
+            session_id: None,
+            approve: false,
+            offline: true,
+            telemetry: false,
+        };
+        let ep = LocalProxyEndpoint::fake_with_sealed_ipc_for_test(18999, "tok-proxy", "tok-ipc");
+
+        // JS 回退模式主会话：注入 PRIMUS_SEALED_IPC_URL / TOKEN
+        let js_layout = CoreLayout::new_sealed(&tmp.0.join("rt"), &tmp.0.join("core"), false);
+        let js_cmd = build_command(&js_layout, &paths, &opts, Some(&ep));
+        assert_eq!(
+            env_of(&js_cmd, "PRIMUS_SEALED_IPC_URL"),
+            Some(Some(
+                "http://127.0.0.1:18999/internal/v1/sealed-pipe".to_owned()
+            ))
+        );
+        assert_eq!(
+            env_of(&js_cmd, "PRIMUS_SEALED_IPC_TOKEN"),
+            Some(Some("tok-ipc".to_owned()))
+        );
+
+        // Native 加载器模式主会话与 CLI 子进程：均移除 PRIMUS_SEALED_IPC_*
+        let native_layout = CoreLayout::new_sealed(&tmp.0.join("rt"), &tmp.0.join("core"), true);
+        let native_cmd = build_command(&native_layout, &paths, &opts, Some(&ep));
+        assert_eq!(env_of(&native_cmd, "PRIMUS_SEALED_IPC_URL"), Some(None));
+        assert_eq!(env_of(&native_cmd, "PRIMUS_SEALED_IPC_TOKEN"), Some(None));
+
+        let cli_cmd = build_cli_command(&js_layout, &paths, &["mcp", "list"], Some(&ep));
+        assert_eq!(env_of(&cli_cmd, "PRIMUS_SEALED_IPC_URL"), Some(None));
+        assert_eq!(env_of(&cli_cmd, "PRIMUS_SEALED_IPC_TOKEN"), Some(None));
+
+        // 活跃主会话 PID 生命周期自动同步到 allowed_parents
+        let parents = Arc::new(Mutex::new(HashSet::new()));
+        let sup = Supervisor::new(fake_layout(&tmp.0, "setInterval(() => {}, 1000);"), paths)
+            .unwrap()
+            .with_sealed_ipc_parents(Some(Arc::clone(&parents)));
+        let pid = sup.spawn("s-ipc", &opts).unwrap();
+        assert!(parents.lock().unwrap().contains(&pid));
+        sup.stop("s-ipc");
+        assert!(!parents.lock().unwrap().contains(&pid));
     }
 }

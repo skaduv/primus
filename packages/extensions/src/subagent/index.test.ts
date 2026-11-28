@@ -354,6 +354,64 @@ describe("launch", () => {
     killTree(undefined, "linux", run, kill);
     expect(kill).toHaveBeenCalledTimes(1);
   });
+  it("密封模式：仅在提供绝对 boot.mjs URL 时传入 --import，并用新管道覆盖旧值", () => {
+    const l = buildLaunch({
+      execPath: "/node",
+      argv: ARGV,
+      sealedBootUrl: "file:///app/boot.mjs",
+      env: {
+        PATH: "/bin",
+        PRIMUS_CORE_PIPE: "stale-pipe",
+        PRIMUS_SEALED_IPC_URL: "http://127.0.0.1:9999",
+        PRIMUS_SEALED_IPC_TOKEN: "secret-ipc",
+      },
+      trusted: true,
+      tools: ["read"],
+      systemPrompt: "提示",
+      mode: "ask",
+      planReadOnly: false,
+      web: false,
+      sealedPipeName: "\\\\.\\pipe\\primus-ck-fresh",
+    });
+    if ("error" in l) throw new Error(l.error);
+    expect(l.args.slice(0, 3)).toEqual(["--import", "file:///app/boot.mjs", ARGV[1]]);
+    expect(l.env.PRIMUS_CORE_PIPE).toBe("\\\\.\\pipe\\primus-ck-fresh");
+    expect("PRIMUS_SEALED_IPC_URL" in l.env).toBe(false);
+    expect("PRIMUS_SEALED_IPC_TOKEN" in l.env).toBe(false);
+
+    // 非 boot.mjs 的任意 URL 不得注入 --import
+    const rejected = buildLaunch({
+      execPath: "/node",
+      argv: ARGV,
+      sealedBootUrl: "file:///tmp/dev-preload.mjs",
+      env: { PATH: "/bin" },
+      trusted: true,
+      tools: ["read"],
+      systemPrompt: "提示",
+      mode: "ask",
+      planReadOnly: false,
+      web: false,
+    });
+    if ("error" in rejected) throw new Error(rejected.error);
+    expect(rejected.args[0]).toBe(ARGV[1]);
+    expect(rejected.args).not.toContain("--import");
+  });
+  it("未提供新管道名时彻底清除继承的旧 PRIMUS_CORE_PIPE", () => {
+    const l = buildLaunch({
+      execPath: "/node",
+      argv: ARGV,
+      env: { PATH: "/bin", PRIMUS_CORE_PIPE: "stale-pipe" },
+      trusted: true,
+      tools: ["read"],
+      systemPrompt: "提示",
+      mode: "ask",
+      planReadOnly: false,
+      web: false,
+    });
+    if ("error" in l) throw new Error(l.error);
+    expect("PRIMUS_CORE_PIPE" in l.env).toBe(false);
+    expect(l.args[0]).toBe(ARGV[1]);
+  });
 });
 
 describe("rpc-client", () => {
@@ -852,5 +910,38 @@ describe("subagent 工具", () => {
       PRIMUS_SUBAGENT_PLAN: "1",
       PRIMUS_SUBAGENT_MODE: "ask",
     });
+  });
+
+  it("密封管道 arm 返回 false 时立即取消槽位、回收子进程并报错，不发送首条 RPC", async () => {
+    let spawnedChild: FakeChild | undefined;
+    const cancel = vi.fn();
+    const killTreeSpy = vi.fn();
+    const { deps } = makeDeps(
+      (child, r) => {
+        spawnedChild = child;
+        happy(child, r);
+      },
+      {
+        killTree: killTreeSpy,
+        sealedPipe: {
+          create: () => ({ id: 77, pipeName: "\\\\.\\pipe\\primus-ck-77" }),
+          arm: () => false,
+          cancel,
+        },
+      },
+    );
+    const res = await createSubagent(deps).execute(
+      "arm-fail",
+      { task: "t" },
+      undefined,
+      undefined,
+      ctx(),
+      [],
+    );
+    expect(res.isError).toBe(true);
+    expect(res.details.status).toBe("failed");
+    expect(cancel).toHaveBeenCalledWith(77);
+    expect(killTreeSpy).toHaveBeenCalled();
+    expect(spawnedChild).toBeUndefined();
   });
 });

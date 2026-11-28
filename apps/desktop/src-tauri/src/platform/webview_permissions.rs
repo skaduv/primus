@@ -65,7 +65,7 @@ pub(crate) fn is_app_origin(uri: &str, dev: bool) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) use windows_impl::grant_microphone;
+pub(crate) use windows_impl::{grant_microphone, harden_webview};
 
 #[cfg(windows)]
 mod windows_impl {
@@ -125,6 +125,93 @@ mod windows_impl {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// 生产构建加固 WebView2（ADR 0028）：
+    /// - 非 `e2e-webdriver` 发布构建锁死 DevTools、状态栏、内置错误页与浏览器快捷键（不禁用默认右键菜单，保留文本复制/粘贴）；
+    /// - 所有发布构建启动时异步清理磁盘 HTTP 缓存与 CacheStorage，不影响 LocalStorage / IndexedDB。
+    pub(crate) fn harden_webview(
+        controller: &ICoreWebView2Controller,
+    ) -> windows::core::Result<()> {
+        #[cfg(not(debug_assertions))]
+        unsafe {
+            use webview2_com::ClearBrowsingDataCompletedHandler;
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE,
+                COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE, ICoreWebView2Profile2,
+            };
+
+            let webview = controller.CoreWebView2()?;
+            let mut first_err: Option<windows::core::Error> = None;
+
+            #[cfg(not(feature = "e2e-webdriver"))]
+            {
+                use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+                let settings = webview.Settings()?;
+                let mut record = |name: &str, res: windows::core::Result<()>| {
+                    if let Err(e) = res {
+                        eprintln!("[webview] 设置 {name} 失败：{e}");
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                };
+                record(
+                    "SetAreDevToolsEnabled(false)",
+                    settings.SetAreDevToolsEnabled(false),
+                );
+                record(
+                    "SetIsStatusBarEnabled(false)",
+                    settings.SetIsStatusBarEnabled(false),
+                );
+                record(
+                    "SetIsBuiltInErrorPageEnabled(false)",
+                    settings.SetIsBuiltInErrorPageEnabled(false),
+                );
+                match settings.cast::<ICoreWebView2Settings3>() {
+                    Ok(settings3) => record(
+                        "SetAreBrowserAcceleratorKeysEnabled(false)",
+                        settings3.SetAreBrowserAcceleratorKeysEnabled(false),
+                    ),
+                    Err(e) => record("cast<ICoreWebView2Settings3>", Err(e)),
+                }
+            }
+
+            match webview
+                .cast::<ICoreWebView2_13>()
+                .and_then(|w| w.Profile())
+                .and_then(|p| p.cast::<ICoreWebView2Profile2>())
+            {
+                Ok(profile2) => {
+                    let handler = ClearBrowsingDataCompletedHandler::create(Box::new(|res| {
+                        if let Err(e) = res {
+                            eprintln!("[webview] ClearBrowsingData 异步清理失败：{e}");
+                        }
+                        Ok(())
+                    }));
+                    if let Err(e) = profile2.ClearBrowsingData(
+                        COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE
+                            | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE,
+                        &handler,
+                    ) {
+                        eprintln!("[webview] 提交 ClearBrowsingData 失败：{e}");
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[webview] 获取 ICoreWebView2Profile2 失败：{e}");
+                }
+            }
+
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+        }
+        #[cfg(debug_assertions)]
+        let _ = controller;
         Ok(())
     }
 }

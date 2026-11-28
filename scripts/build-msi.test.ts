@@ -8,6 +8,8 @@ import {
   ARCHES,
   archInfo,
   authenticodeEnv,
+  buildReleaseRustflags,
+  buildTauriSealedConfig,
   cargoTarget,
   checkExeStamp,
   checkRuntimePlatform,
@@ -278,11 +280,12 @@ describe("build-msi", () => {
     expect(smoke).toContain("(Get-Acl -LiteralPath $linkTarget).Sddl -eq $linkSddl");
   });
 
-  it("wix build 参数与技术方案第 3.3.1 节一致", () => {
+  it("wix build 参数与技术方案第 3.3.1 节一致（含密封 frontend bindpath）", () => {
     const args = wixBuildArgs({
       appDir: "C:/t/release",
-      coreDir: "C:/r/dist/agent-core",
+      coreDir: "C:/r/dist/agent-core-sealed",
       runtimeDir: "C:/r/dist/runtime",
+      frontendDir: "C:/r/dist/frontend-sealed",
       shellDir: "C:/r/apps/desktop/src-tauri",
       webview2Setup: "C:/r/w/MicrosoftEdgeWebview2Setup.exe",
       productVersion: "1.2.399.0",
@@ -306,9 +309,11 @@ describe("build-msi", () => {
       "-bindpath",
       "app=C:/t/release",
       "-bindpath",
-      "core=C:/r/dist/agent-core",
+      "core=C:/r/dist/agent-core-sealed",
       "-bindpath",
       "runtime=C:/r/dist/runtime",
+      "-bindpath",
+      "frontend=C:/r/dist/frontend-sealed",
       "-d",
       "ProductVersion=1.2.399.0",
       "-d",
@@ -322,6 +327,80 @@ describe("build-msi", () => {
       "-o",
       "C:/r/out/Primus_1.2.3_x64_zh-CN.msi",
     ]);
+  });
+
+  it("buildReleaseRustflags 以 \\x1f 编码参数边界，兼容含空格路径并在 Windows 上剥离 PDB 路径", () => {
+    const winFlags = buildReleaseRustflags({
+      repoRoot: "C:\\Primus Work\\primus",
+      env: {
+        USERPROFILE: "C:\\Users\\Build User",
+        RUSTFLAGS: "-C target-feature=+crt-static",
+      },
+      isWindows: true,
+    });
+    const winParts = winFlags.split("\x1f");
+    expect(winParts).toContain("-C");
+    expect(winParts).toContain("target-feature=+crt-static");
+    expect(winParts).toContain("--remap-path-prefix=C:\\Primus Work\\primus=/");
+    expect(winParts).toContain("--remap-path-prefix=C:\\Users\\Build User\\.cargo=/c");
+    expect(winParts).toContain("--remap-path-prefix=C:\\Users\\Build User\\.rustup=/r");
+    expect(winParts.slice(-2)).toEqual(["-C", "link-arg=/DEBUG:NONE"]);
+
+    const unixFlags = buildReleaseRustflags({
+      repoRoot: "/home/dev user/primus",
+      env: {
+        HOME: "/home/dev user",
+        CARGO_ENCODED_RUSTFLAGS: "-D\x1fwarnings",
+      },
+      isWindows: false,
+    });
+    const unixParts = unixFlags.split("\x1f");
+    expect(unixParts.slice(0, 2)).toEqual(["-D", "warnings"]);
+    expect(unixParts).toContain("--remap-path-prefix=/home/dev user/primus=/");
+    expect(unixParts).not.toContain("link-arg=/DEBUG:NONE");
+  });
+
+  it("buildTauriSealedConfig 生成相对路径，避免 Windows 盘符被 Tauri FrontendDist 误解析为 URL", () => {
+    // 复现根因：带盘符路径可被 WHATWG URL.canParse 当作 d: scheme URL
+    expect(URL.canParse("D:\\a\\primus\\primus\\dist\\frontend-sealed-empty")).toBe(true);
+
+    const winCfg = buildTauriSealedConfig({
+      tauriDir: "D:\\a\\primus\\primus\\apps\\desktop\\src-tauri",
+      sealedFrontendEmpty: "D:\\a\\primus\\primus\\dist\\frontend-sealed-empty",
+      versionOverride: true,
+      version: "0.2.9",
+      isWindows: true,
+    });
+    expect(winCfg).toEqual({
+      version: "0.2.9",
+      build: {
+        frontendDist: "../../../dist/frontend-sealed-empty",
+        beforeBuildCommand: "",
+      },
+    });
+    expect(URL.canParse(winCfg.build.frontendDist)).toBe(false);
+
+    const unixCfg = buildTauriSealedConfig({
+      tauriDir: "/home/dev/primus/apps/desktop/src-tauri",
+      sealedFrontendEmpty: "/home/dev/primus/dist/frontend-sealed-empty",
+      isWindows: false,
+    });
+    expect(unixCfg).toEqual({
+      build: {
+        frontendDist: "../../../dist/frontend-sealed-empty",
+        beforeBuildCommand: "",
+      },
+    });
+    expect(URL.canParse(unixCfg.build.frontendDist)).toBe(false);
+
+    // 跨盘符无法转相对路径、仍含盘符前缀时必须直接拒绝
+    expect(() =>
+      buildTauriSealedConfig({
+        tauriDir: "C:\\primus\\apps\\desktop\\src-tauri",
+        sealedFrontendEmpty: "D:\\other\\frontend-sealed-empty",
+        isWindows: true,
+      }),
+    ).toThrow(/非 URL 路径/);
   });
 
   it("只有同时配置证书指纹与时间戳服务器才签名", () => {
@@ -661,31 +740,36 @@ describe("build-msi", () => {
     expect(dry.stdout).toContain("-acceptEula wix7");
     expect(dry.stdout).toContain(`-arch ${HOST_ARCH} `);
     expect(dry.stdout).toContain(`Primus_1.3.0-beta.2_${HOST_ARCH}_zh-CN.msi`);
+    expect(dry.stdout).toContain("seal-frontend.mjs");
+    expect(dry.stdout).toContain("obfuscate-core.mjs");
+    expect(dry.stdout).toContain("seal-core.mjs");
+    expect(dry.stdout).toContain("dist/agent-core-sealed");
+    expect(dry.stdout).toContain("dist/frontend-sealed");
     // 更新服务随后编译（同一 target 目录），版本写进 -d PrimusVersion
     expect(dry.stdout).toMatch(
       /cargo build --release --locked -p primus-update --manifest-path \S+Cargo\.toml/,
     );
     expect(dry.stdout).toContain("PrimusVersion=1.3.0-beta.2 ");
-    // 覆盖版本同步给 tauri build，Primus.exe 与 MSI 同一版本
+    // 密封配置经 --config 同步给 tauri build，且默认严禁开启 e2e-webdriver
     expect(dry.stdout).toMatch(
-      /tauri build --no-bundle --config \S*tauri\.version\.json -- --locked/,
+      /tauri build --no-bundle --config \S*tauri\.sealed\.json -- --locked/,
     );
+    expect(dry.stdout).not.toContain("e2e-webdriver");
   });
 
   it.skipIf(process.platform === "win32")(
-    "--version 与 tauri.conf.json 一致时不加 --config",
+    "--e2e-webdriver 仅显式传入时追加 --features e2e-webdriver，--loader 支持 js 回退",
     () => {
-      const conf = JSON.parse(
-        readFileSync(new URL("../apps/desktop/src-tauri/tauri.conf.json", import.meta.url), "utf8"),
-      );
       const dry = spawnSync(
         process.execPath,
-        [SCRIPT, "--dry-run", "--arch", HOST_ARCH, "--version", conf.version],
+        [SCRIPT, "--dry-run", "--arch", HOST_ARCH, "--e2e-webdriver", "--loader", "js"],
         { encoding: "utf8" },
       );
       expect(dry.status).toBe(0);
-      expect(dry.stdout).toContain("tauri build --no-bundle -- --locked");
-      expect(dry.stdout).not.toContain("--config");
+      expect(dry.stdout).toContain("--loader js");
+      expect(dry.stdout).toMatch(
+        /tauri build --no-bundle --config \S*tauri\.sealed\.json --features e2e-webdriver -- --locked/,
+      );
     },
   );
 
@@ -698,7 +782,12 @@ describe("build-msi", () => {
         encoding: "utf8",
       });
       expect(dry.status).toBe(0);
-      expect(dry.stdout).toContain(`tauri build --no-bundle --target ${triple} -- --locked`);
+      expect(dry.stdout).toMatch(
+        new RegExp(
+          `tauri build --no-bundle --target ${triple} --config \\S*tauri\\.sealed\\.json -- --locked`,
+        ),
+      );
+      expect(dry.stdout).toContain(`--target ${triple}`);
       expect(dry.stdout).toMatch(
         new RegExp(`-p primus-update --manifest-path \\S+ --target ${triple}`),
       );
@@ -841,5 +930,67 @@ describe("build-msi", () => {
     expect(checkExeStamp(legacy, "1.2.3", stat)).toBeNull();
     // 这次不签 .sig：不论 exe 是否内置公钥都可复用
     expect(checkExeStamp(withA, "1.2.3", stat)).toBeNull();
+  });
+
+  it("--skip-tauri 复用 Primus.exe 时必须核对密封资源哈希一致，且构建时在封装前复验混淆后 Core", () => {
+    const stat = { size: 1234, mtimeMs: 1700000000123 };
+    const hashesA = {
+      frontendPak: "a".repeat(64),
+      coreDat: "b".repeat(64),
+      bootMjs: "c".repeat(64),
+      coreLoader: "d".repeat(64),
+    };
+    const stampA = exeStamp("1.2.3", stat, "x64", undefined, hashesA);
+    expect(checkExeStamp(stampA, "1.2.3", stat, { sealedResources: hashesA })).toBeNull();
+    expect(
+      checkExeStamp(stampA, "1.2.3", stat, {
+        sealedResources: { ...hashesA, frontendPak: "e".repeat(64) },
+      }),
+    ).toContain("不一致");
+    expect(
+      checkExeStamp(stampA, "1.2.3", stat, {
+        sealedResources: { ...hashesA, coreDat: "f".repeat(64) },
+      }),
+    ).toContain("不一致");
+    const legacyNoSealed = exeStamp("1.2.3", stat, "x64");
+    expect(checkExeStamp(legacyNoSealed, "1.2.3", stat, { sealedResources: hashesA })).toContain(
+      "未记录密封资源哈希",
+    );
+
+    const dry = spawnSync(process.execPath, [SCRIPT, "--dry-run", "--arch", HOST_ARCH], {
+      encoding: "utf8",
+    });
+    expect(dry.status).toBe(0);
+    const obfIdx = dry.stdout.indexOf("obfuscate-core.mjs");
+    const smokeIdx = dry.stdout.indexOf("smoke-core-rpc.mjs --dist");
+    const contractIdx = dry.stdout.indexOf("contract-core-rpc.mjs --dist");
+    const sealIdx = dry.stdout.indexOf("seal-core.mjs");
+    expect(obfIdx).toBeGreaterThanOrEqual(0);
+    expect(smokeIdx).toBeGreaterThan(obfIdx);
+    expect(contractIdx).toBeGreaterThan(smokeIdx);
+    expect(sealIdx).toBeGreaterThan(contractIdx);
+  });
+
+  it("正式发布工作流严禁启用 --e2e-webdriver，CI 仅 x64 开启且 ARM64 保持完整 WebView2 锁死", () => {
+    const release = readFileSync(
+      new URL("../.github/workflows/release.yml", import.meta.url),
+      "utf8",
+    );
+    const releaseRunLines = release
+      .split(/\r?\n/)
+      .filter((line) => /^\s*run:/.test(line))
+      .join("\n");
+    expect(releaseRunLines).not.toContain("e2e-webdriver");
+
+    const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
+    const winX64 = ci.slice(ci.indexOf("\n  windows:"), ci.indexOf("\n  windows-arm64:"));
+    const winArm64 = ci.slice(ci.indexOf("\n  windows-arm64:"), ci.indexOf("\n  install-matrix:"));
+    const winArm64RunLines = winArm64
+      .split(/\r?\n/)
+      .filter((line) => /^\s*run:/.test(line))
+      .join("\n");
+    expect(winX64).toContain("node scripts/build-msi.mjs --arch x64 --e2e-webdriver");
+    expect(winArm64RunLines).toContain("node scripts/build-msi.mjs --arch arm64");
+    expect(winArm64RunLines).not.toContain("e2e-webdriver");
   });
 });

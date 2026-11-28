@@ -2,6 +2,11 @@
 //!
 //! 排序：90 天有效期的额度先用（过期就作废），每月 1 日重置的 Paraformer 放最后长期兜底；
 //! 同一档里实时识别（边说边出字）在前，整段识别（松开后才出字）在后，8 kHz 电话模型最后。
+//! 模型 ID 在构建期由 `asr/build.rs` 编入流式掩码表，首次使用时惰性还原。
+
+use std::sync::LazyLock;
+
+use crate::sealed::{build_models, decode_asr_string};
 
 /// 模型走的接口。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,75 +44,17 @@ pub struct Model {
     /// 发给模型的采样率（麦克风音频统一是 16 kHz，8 kHz 模型先降采样）
     pub sample_rate: u32,
     pub quota: Quota,
+    /// 实时 run-task 是否支持 `parameters.vocabulary` 即时热词
+    pub supports_vocabulary: bool,
 }
 
-const fn m(id: &'static str, protocol: Protocol, sample_rate: u32, quota: Quota) -> Model {
-    Model {
-        id,
-        protocol,
-        sample_rate,
-        quota,
-    }
+fn leak_model_id(table_index: usize) -> &'static str {
+    let decoded = decode_asr_string(table_index);
+    Box::leak(decoded.as_str().to_owned().into_boxed_str())
 }
 
-/// 使用顺序（第一款可用的先用，额度用完或出错换下一款）。
-pub const MODELS: [Model; 10] = [
-    m(
-        "qwen3-asr-flash-realtime",
-        Protocol::Realtime,
-        16_000,
-        Quota::OneOff,
-    ),
-    m("fun-asr-realtime", Protocol::Duplex, 16_000, Quota::OneOff),
-    m(
-        "qwen-audio-3.1-asr-flash-streaming",
-        Protocol::Duplex,
-        16_000,
-        Quota::OneOff,
-    ),
-    m(
-        "qwen-audio-3.1-asr-flash-message",
-        Protocol::Duplex,
-        16_000,
-        Quota::OneOff,
-    ),
-    m(
-        "qwen3-asr-flash",
-        Protocol::Compatible,
-        16_000,
-        Quota::OneOff,
-    ),
-    m(
-        "fun-asr-flash-2026-06-15",
-        Protocol::Multimodal,
-        16_000,
-        Quota::OneOff,
-    ),
-    m(
-        "qwen-audio-3.1-asr-flash",
-        Protocol::Multimodal,
-        16_000,
-        Quota::OneOff,
-    ),
-    m(
-        "paraformer-realtime-v2",
-        Protocol::Duplex,
-        16_000,
-        Quota::Monthly,
-    ),
-    m(
-        "fun-asr-flash-8k-realtime",
-        Protocol::Duplex,
-        8_000,
-        Quota::OneOff,
-    ),
-    m(
-        "paraformer-realtime-8k-v2",
-        Protocol::Duplex,
-        8_000,
-        Quota::Monthly,
-    ),
-];
+/// 使用顺序（第一款可用的先用，额度用完或出错换下一款）；ID 与参数均由 `asr/build.rs` 同一份规格表生成。
+pub static MODELS: LazyLock<[Model; 10]> = LazyLock::new(|| build_models(leak_model_id));
 
 /// 整段识别的模型一次最多 5 分钟：留出余量，超过 280 秒的录音跳过这些模型
 pub const BATCH_MAX_SECONDS: usize = 280;

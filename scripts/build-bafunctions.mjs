@@ -145,6 +145,7 @@ export function linkArgs({ objects, def, out, libs }) {
     "/GUARD:CF",
     "/DYNAMICBASE",
     "/NXCOMPAT",
+    "/DEBUG:NONE",
     ...objects,
     ...libs,
     ...SYSTEM_LIBS,

@@ -73,7 +73,7 @@ fn names_and_urls() {
     }
     assert_eq!(
         asset_url("index.json").unwrap(),
-        format!("{MARKET_BASE_URL}/index.json")
+        format!("{}/index.json", market_base_url())
     );
     let ok = |u: &str| allowed_url(&reqwest::Url::parse(u).unwrap());
     assert!(ok(

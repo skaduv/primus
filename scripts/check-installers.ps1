@@ -1,4 +1,4 @@
-﻿#requires -Version 7.2
+#requires -Version 7.2
 <#
 .SYNOPSIS
   检查 out/ 中某个架构的 MSI（只发 MSI，ADR 0007），CI 与发布工作流共用（技术方案第 3.1、16.5、22 章）。
@@ -24,7 +24,8 @@
 param(
   [Parameter(Mandatory)] [ValidateSet('x64', 'arm64')] [string] $Arch,
   [string] $AppExe,
-  [string] $OutDir
+  [string] $OutDir,
+  [switch] $AllowMissingDefender
 )
 
 $ErrorActionPreference = 'Stop'
@@ -94,6 +95,44 @@ foreach ($exe in @($AppExe, $ServiceExe)) {
   Assert-True ([BitConverter]::ToUInt32($bytes, $peOffset) -eq 0x00004550) "$exe 是 PE 文件"
   $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
   Assert-True ($machine -eq $expectedMachine) ("$(Split-Path -Leaf $exe) 的 PE Machine 为 0x{0:X4}（期望 0x{1:X4}）" -f $machine, $expectedMachine)
+}
+
+# Windows Defender 静态/启发式扫描门禁（ADR 0028：未签名产物零误报红线）
+# 扫描主程序、更新服务、密封资源包与 MSI；发现威胁（退出码 2）直接阻断 CI / 发版
+$mpCmd = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+if (-not (Test-Path -LiteralPath $mpCmd)) {
+  $mpCmd = Join-Path ${env:ProgramFiles(x86)} 'Windows Defender\MpCmdRun.exe'
+}
+if (Test-Path -LiteralPath $mpCmd) {
+  $scanTargets = [System.Collections.Generic.List[string]]::new()
+  $scanTargets.Add((Resolve-Path -LiteralPath $AppExe).Path)
+  $scanTargets.Add((Resolve-Path -LiteralPath $ServiceExe).Path)
+  $frontendPak = Join-Path $RepoRoot 'dist\frontend-sealed\frontend.pak'
+  if (Test-Path -LiteralPath $frontendPak) { $scanTargets.Add($frontendPak) }
+  $sealedCoreDir = Join-Path $RepoRoot 'dist\agent-core-sealed'
+  if (Test-Path -LiteralPath $sealedCoreDir) { $scanTargets.Add($sealedCoreDir) }
+  $scanTargets.Add($msi.FullName)
+  foreach ($target in $scanTargets) {
+    Write-Host "  扫描（Windows Defender）：$target"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      $output = & $mpCmd -Scan -ScanType 3 -DisableRemediation -File $target 2>&1
+      $code = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $prevEap
+      $global:LASTEXITCODE = 0
+    }
+    if ($code -eq 2) {
+      Write-Host ($output -join "`n") -ForegroundColor Red
+      throw "✗ Windows Defender 在 $target 中检出威胁（退出码 2），已阻断发布"
+    }
+    Assert-True ($code -eq 0) "Windows Defender 扫描通过：$(Split-Path -Leaf $target)（退出码 $code）"
+  }
+} elseif ($AllowMissingDefender -and -not $env:GITHUB_ACTIONS) {
+  Write-Host "  ! 按 -AllowMissingDefender 跳过本机 Defender 扫描（未找到 MpCmdRun.exe）" -ForegroundColor Yellow
+} else {
+  throw "✗ 未找到 Windows Defender 扫描程序 MpCmdRun.exe（CI 与发布环境禁止无扫描放行；本机无 Defender 环境调试需显式传 -AllowMissingDefender）"
 }
 
 if ($env:GITHUB_ENV) {

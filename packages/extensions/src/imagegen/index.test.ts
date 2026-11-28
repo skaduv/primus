@@ -3,7 +3,6 @@ import { IMAGEGEN_TOOL } from "@primus/protocol";
 import { describe, expect, it, vi } from "vitest";
 import imagegen, {
   createImageGen,
-  IMAGE_SECRET_ID,
   type ImageGenDeps,
   imageExt,
   imagesDirOf,
@@ -39,18 +38,16 @@ const ok = (n = 1) =>
 
 function makeDeps(fetchImpl: (url: string, init?: RequestInit) => Promise<Response>) {
   const written = new Map<string, Uint8Array>();
-  const run = vi.fn((_exe: string, _args: string[]) => "sk-test-image\n");
   const fetchMock = vi.fn((url: string | URL | Request, init?: RequestInit) =>
     fetchImpl(String(url), init),
   );
   const deps: ImageGenDeps = {
     env: {
       PRIMUS_CODING_AGENT_DIR: CORE,
-      PRIMUS_EXE: "/opt/Primus/Primus.exe",
-      PRIMUS_IMAGE_BASE_URL: "https://img.example.test/v1/",
+      PRIMUS_IMAGE_BASE_URL: "http://127.0.0.1:43210/image/v1/",
+      PRIMUS_PROXY_TOKEN: "tok-test-image",
     },
     fetch: fetchMock as unknown as typeof fetch,
-    run,
     readFile: async () => PNG,
     fileSize: async (p) => (p.includes("missing") ? undefined : p.includes("huge") ? 30e6 : 100),
     writeFile: async (p, d) => {
@@ -60,7 +57,7 @@ function makeDeps(fetchImpl: (url: string, init?: RequestInit) => Promise<Respon
     now: () => 1000,
     platform: "linux",
   };
-  return { deps, written, run, fetchMock };
+  return { deps, written, fetchMock };
 }
 
 const ctx = { cwd: "/work/proj", sessionManager: { getSessionId: () => "sess/1" } };
@@ -98,15 +95,14 @@ describe("primus-imagegen 参数与工具函数", () => {
 });
 
 describe("primus-imagegen 生成", () => {
-  it("文生图：调用 generations，写入会话目录，结果只给路径不给图片数据", async () => {
-    const { deps, written, run, fetchMock } = makeDeps(async () => ok());
+  it("文生图：调用本地代理 generations，写入会话目录，结果只给路径不给图片数据", async () => {
+    const { deps, written, fetchMock } = makeDeps(async () => ok());
     const gen = createImageGen(deps);
     const r = await gen.execute("call 1", { prompt: "一只猫", size: "1536x1024" }, undefined, ctx);
-    expect(run).toHaveBeenCalledWith("/opt/Primus/Primus.exe", ["--secret", IMAGE_SECRET_ID]);
     const [url, init] = fetchMock.mock.calls[0] ?? [];
-    expect(url).toBe("https://img.example.test/v1/images/generations");
+    expect(url).toBe("http://127.0.0.1:43210/image/v1/images/generations");
     expect((init?.headers as Record<string, string> | undefined)?.Authorization).toBe(
-      "Bearer sk-test-image",
+      "Bearer tok-test-image",
     );
     expect(JSON.parse(String(init?.body))).toEqual({
       model: "gpt-image-2.6",
@@ -124,14 +120,6 @@ describe("primus-imagegen 生成", () => {
     expect([...written.keys()]).toEqual([SAVED]);
     expect(r.content[0]?.text).toContain("[done]");
     expect(r.content[0]?.text).not.toContain(PNG_B64);
-  });
-
-  it("密钥只取一次", async () => {
-    const { deps, run } = makeDeps(async () => ok());
-    const gen = createImageGen(deps);
-    await gen.execute("a", { prompt: "猫" }, undefined, ctx);
-    await gen.execute("b", { prompt: "狗" }, undefined, ctx);
-    expect(run).toHaveBeenCalledOnce();
   });
 
   it("限流 / 服务端错误时换下一款模型", async () => {
@@ -193,7 +181,7 @@ describe("primus-imagegen 生成", () => {
     const gen = createImageGen(deps);
     const r = await gen.execute("g", { prompt: "改成绿色", images: ["a.png"] }, undefined, ctx);
     const [url, init] = fetchMock.mock.calls[0] ?? [];
-    expect(url).toBe("https://img.example.test/v1/images/edits");
+    expect(url).toBe("http://127.0.0.1:43210/image/v1/images/edits");
     const form = init?.body as FormData;
     expect(form.get("model")).toBe("gpt-image-2.6");
     expect(form.getAll("image[]")).toHaveLength(1);
@@ -217,10 +205,11 @@ describe("primus-imagegen 生成", () => {
     expect(r.isError).toBe(true);
   });
 
-  it("取不到密钥时报告不可用", async () => {
+  it("缺少本地代理令牌时报告不可用", async () => {
     const { deps, fetchMock } = makeDeps(async () => ok());
-    deps.run = () => {
-      throw new Error("exit 3");
+    deps.env = {
+      PRIMUS_CODING_AGENT_DIR: CORE,
+      PRIMUS_IMAGE_BASE_URL: "http://127.0.0.1:43210/image/v1/",
     };
     const r = await createImageGen(deps).execute("j", { prompt: "x" }, undefined, ctx);
     expect(fetchMock).not.toHaveBeenCalled();

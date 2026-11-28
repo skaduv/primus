@@ -38,6 +38,8 @@
   "devDependencies": {
     "@biomejs/biome": "2.6.2",
     "esbuild": "0.28.2",
+    "javascript-obfuscator": "5.10.1",
+    "parse5": "8.0.1",
     "typescript": "7.0.2",
     "vitest": "5.0.5",
     "yaml": "2.9.0"
