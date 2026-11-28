@@ -157,4 +157,42 @@ describe("seal-frontend", () => {
     expect(themePlain).not.toContain("Function(");
     expect(themePlain).not.toContain("eval(");
   });
+
+  it("frontend-obfuscate-loader 禁用旋转循环，且多模块同作用域合并后可无冲突执行", async () => {
+    const { createRequire } = await import("node:module");
+    const vm = await import("node:vm");
+    const req = createRequire(import.meta.url);
+    const loader = req("./frontend-obfuscate-loader.cjs") as ((
+      this: { resourcePath?: string },
+      src: string,
+    ) => string) & {
+      BROWSER_OBFUSCATE_OPTIONS: Record<string, unknown>;
+    };
+
+    expect(loader.BROWSER_OBFUSCATE_OPTIONS.selfDefending).toBe(false);
+    expect(loader.BROWSER_OBFUSCATE_OPTIONS.disableConsoleOutput).toBe(false);
+    expect(loader.BROWSER_OBFUSCATE_OPTIONS.stringArrayRotate).toBe(false);
+    expect(loader.BROWSER_OBFUSCATE_OPTIONS.stringArrayWrappersType).toBe("function");
+    expect(loader.BROWSER_OBFUSCATE_OPTIONS.stringArrayThreshold).toBe(1);
+
+    const modA = loader.call(
+      { resourcePath: "/app/a.ts" },
+      '"use client";\nconst labelA = "左侧会话栏标题";\nglobalThis.__resA = labelA;',
+    );
+    const modB = loader.call(
+      { resourcePath: "/app/b.ts" },
+      'const labelB = "展开右侧面板开关";\nglobalThis.__resB = labelB;',
+    );
+    expect(modA.startsWith('"use client";\n')).toBe(true);
+    expect(modA).not.toContain("左侧会话栏标题");
+    expect(modB).not.toContain("展开右侧面板开关");
+
+    // 模拟 Webpack ModuleConcatenationPlugin 将多个混淆模块拼接进同一函数作用域执行
+    const concatenated = `(function() {\n${modA.replace(/^"use client";\n/, "")}\n${modB}\n})();`;
+    const ctx: Record<string, unknown> = {};
+    ctx.globalThis = ctx;
+    vm.runInNewContext(concatenated, ctx, { timeout: 500 });
+    expect(ctx.__resA).toBe("左侧会话栏标题");
+    expect(ctx.__resB).toBe("展开右侧面板开关");
+  });
 });

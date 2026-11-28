@@ -27,15 +27,17 @@ const BROWSER_OBFUSCATE_OPTIONS = {
   stringArrayCallsTransformThreshold: 0.5,
   stringArrayEncoding: ["rc4"],
   stringArrayIndexShift: true,
-  stringArrayRotate: true,
+  stringArrayRotate: false,
   stringArrayShuffle: true,
   stringArrayThreshold: 1,
   stringArrayWrappersCount: 1,
-  stringArrayWrappersType: "variable",
+  stringArrayWrappersType: "function",
   target: "browser",
   transformObjectKeys: false,
   unicodeEscapeSequence: false,
 };
+
+let moduleCounter = 0;
 
 /** 检测并保留文件开头的指令序言（如 "use client"; / "use strict";），避免破坏框架语义 */
 function splitDirectivePrologue(source) {
@@ -64,8 +66,9 @@ function frontendObfuscateLoader(source) {
   if (body.trim().length === 0) {
     return source;
   }
-  // 为每个模块生成独立的标识符前缀，避免多个模块合并到同一 chunk 时字符串数组辅助名冲突
-  const prefix = `_0x${Math.random().toString(16).slice(2, 8)}`;
+  // 为每个模块分配严格递增的唯一标识符前缀，防止 Webpack ModuleConcatenationPlugin 合并作用域时重名冲突
+  moduleCounter += 1;
+  const prefix = `_0xm${moduleCounter.toString(36)}_`;
   const obfuscated = JavaScriptObfuscator.obfuscate(body, {
     ...BROWSER_OBFUSCATE_OPTIONS,
     identifiersPrefix: prefix,

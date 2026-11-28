@@ -20,11 +20,15 @@ afterEach(() => {
 });
 
 describe("obfuscate-core", () => {
-  it("配置项严禁开启 selfDefending 与 disableConsoleOutput", () => {
+  it("配置项严禁开启 selfDefending、disableConsoleOutput 与运行期旋转死循环，且字符串全量入池", () => {
     expect(EXTENSION_OBFUSCATE_OPTIONS.selfDefending).toBe(false);
     expect(EXTENSION_OBFUSCATE_OPTIONS.disableConsoleOutput).toBe(false);
+    expect(EXTENSION_OBFUSCATE_OPTIONS.stringArrayRotate).toBe(false);
+    expect(EXTENSION_OBFUSCATE_OPTIONS.stringArrayThreshold).toBe(1);
     expect(CORE_CHUNK_OBFUSCATE_OPTIONS.selfDefending).toBe(false);
     expect(CORE_CHUNK_OBFUSCATE_OPTIONS.disableConsoleOutput).toBe(false);
+    expect(CORE_CHUNK_OBFUSCATE_OPTIONS.stringArrayRotate).toBe(false);
+    expect(CORE_CHUNK_OBFUSCATE_OPTIONS.stringArrayThreshold).toBe(1);
   });
 
   it("verifyCodemodeWorker 拦截 import.meta 与非内置导入（含紧凑无空格语法与再导出）", () => {
