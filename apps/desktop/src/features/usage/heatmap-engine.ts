@@ -735,14 +735,14 @@ export class HeatmapEngine {
       const centerScreen = projectOrtho(cx, cy, 0, camera);
       const topCenterScreen = projectOrtho(cx, cy, effectiveHeight, camera);
 
-      // 接触阴影（Ambient Occlusion）：紧贴底部并朝右下方轻微偏移，随高度和 3D 变形渐显
-      const shadowShift = 0.07 + Math.min(0.18, effectiveHeight * 0.045);
-      const sPad = BAR_HALF_SIZE + 0.05;
+      // 接触阴影（Ambient Occlusion）：与柱体底座同心、仅向四周等距外扩一圈，
+      // 不再朝某一方向偏移，避免阴影在相邻格上露出一块"错位底座"。
+      const sPad = BAR_HALF_SIZE + 0.04 + Math.min(0.06, effectiveHeight * 0.015);
       const shadowQuad: [Point2D, Point2D, Point2D, Point2D] = [
-        projectOrtho(cx - sPad + shadowShift, cy - sPad + shadowShift, 0, camera),
-        projectOrtho(cx + sPad + shadowShift, cy - sPad + shadowShift, 0, camera),
-        projectOrtho(cx + sPad + shadowShift, cy + sPad + shadowShift, 0, camera),
-        projectOrtho(cx - sPad + shadowShift, cy + sPad + shadowShift, 0, camera),
+        projectOrtho(cx - sPad, cy - sPad, 0, camera),
+        projectOrtho(cx + sPad, cy - sPad, 0, camera),
+        projectOrtho(cx + sPad, cy + sPad, 0, camera),
+        projectOrtho(cx - sPad, cy + sPad, 0, camera),
       ];
       const shadowAlpha =
         cell.outsideRange || effectiveHeight <= FLAT_BASE_HEIGHT + 0.02

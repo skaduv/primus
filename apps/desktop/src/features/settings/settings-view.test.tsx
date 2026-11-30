@@ -290,7 +290,7 @@ describe("设置页", () => {
     window.history.replaceState(null, "", "/");
   });
 
-  it("Agent 页读写聊天权限偏好、回复风格、默认语言、计划模式与自动压缩", async () => {
+  it("Agent 页不再提供任务执行偏好，读写回复风格、默认语言、计划模式与自动压缩", async () => {
     const settingsSet = vi.fn(async () => {});
     setPlatformForTesting({
       settingsGet: async () => ({}),
@@ -318,11 +318,7 @@ describe("设置页", () => {
       return trigger;
     };
 
-    const execution = pickOption(t.agent.execution, t.agent.automaticExecution);
-    expect(useAppStore.getState().permissionMode).toBe("edit");
-    expect(execution.textContent).toContain(t.agent.automaticExecution);
-    pickOption(t.agent.execution, t.agent.confirmFirst);
-    expect(useAppStore.getState().permissionMode).toBe("ask");
+    expect(screen.queryByRole("combobox", { name: "任务执行偏好" })).toBeNull();
 
     const styleSelect = pickOption(t.agent.replyStyle, "简洁");
     expect(styleSelect.textContent).toContain("简洁");
