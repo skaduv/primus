@@ -211,6 +211,22 @@ describe("存储与路径安全", () => {
     ).toEqual(["global"]);
   });
 
+  it("换作用域：只留一份；同一 id 残留在多个作用域时 delete 全部删除", async () => {
+    const m = createMemory(deps());
+    const c = ctxOf(project);
+    const id = await save(m, c, { scope: "workspace", title: "移动" });
+    await save(m, c, { scope: "global", id, title: "移动" });
+    const store = new MemoryStore({ root: memRoot(), cwd: project, env: env() });
+    expect(store.list("global").map((e) => e.id)).toEqual([id]);
+    expect(store.list("workspace")).toEqual([]);
+    // 人为制造两份（如上次删除原文件失败时）：delete 后两边都不再有
+    const dup = readFileSync(join(memRoot(), "global", `${id}.md`), "utf8");
+    writeFileSync(join(memRoot(), "workspaces", store.wsid as string, `${id}.md`), dup);
+    expect(text(await m.run({ action: "delete", id }, c))).toContain("已删除");
+    expect(store.list("global")).toEqual([]);
+    expect(store.list("workspace")).toEqual([]);
+  });
+
   it("save 带 id 时更新，delete 后不再出现；frontmatter 可往返", async () => {
     const m = createMemory(deps());
     const c = ctxOf(project);
@@ -272,6 +288,8 @@ describe("脱敏", () => {
       "TOKEN=abcd1234efgh",
       "api_key: qwerty123456",
       "custom plain-custom-value-42 and zz-custom-header-99",
+      'password="my quoted secret"',
+      "db_token: 'two words here'",
     ].join("\n");
     const m = createMemory(deps());
     const id = await save(m, ctxOf(project), {
@@ -295,6 +313,9 @@ describe("脱敏", () => {
       "qwerty123456",
       "plain-custom-value-42",
       "zz-custom-header-99",
+      "my quoted secret",
+      "quoted secret",
+      "two words here",
     ])
       expect(raw).not.toContain(s);
     expect(raw).toContain("git.example.com/repo.git");

@@ -31,6 +31,11 @@ const SECRET_PATTERNS: [RegExp, string][] = [
   [/\b(glpat-)[A-Za-z0-9_-]{16,}/g, `$1${MASK}`],
   [/\b(xox[abposr]-)[A-Za-z0-9-]{8,}/g, `$1${MASK}`],
   [/\bAKIA[0-9A-Z]{16}\b/g, `AKIA${MASK}`],
+  // 键值里带引号的整段值（值里可能有空格与转义）：password="my secret pass"、api_key: 'a b c'、token='…'
+  [
+    /((?:x-api-key|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|\btoken|secret|password|passwd|credentials?|\b[A-Za-z0-9_.-]*(?:key|token|pwd))["']?\s*[:=]\s*)(["'])(?:\\.|(?!\2)[^\\\r\n])*\2/gi,
+    `$1$2${MASK}$2`,
+  ],
   // 键值：api_key: …、password=…、secret …
   [
     /((?:x-api-key|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|\btoken|secret|password|passwd|credentials?)["']?\s*[:=]\s*["']?)[^\s"',;}]{4,}/gi,

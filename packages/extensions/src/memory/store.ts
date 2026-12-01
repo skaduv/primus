@@ -335,15 +335,26 @@ export class MemoryStore {
     this.ensureDir(input.scope);
     const file = this.fileOf(input.scope, id);
     writeAtomic(file, serialize(entry, body));
-    if (moving && existing) unlinkSync(this.fileOf(existing.scope, id));
+    if (moving && existing) {
+      // 换作用域：删掉原文件；删不掉时撤回新写的文件，保证同一 id 只有一份
+      try {
+        unlinkSync(this.fileOf(existing.scope, id));
+      } catch (e) {
+        rmSync(file, { force: true });
+        throw e;
+      }
+    }
     return { ...entry, scope: input.scope, body, path: file };
   }
 
-  /** 删除；返回被删的条目 */
+  /** 删除（同一 id 在各作用域里的文件都删掉）；返回被删的条目 */
   delete(id: string): MemoryRecord {
     const existing = this.find(id);
     if (!existing) throw new MemoryError(`找不到记忆 ${id}`);
-    unlinkSync(this.fileOf(existing.scope, id));
+    for (const scope of this.scopes()) {
+      const file = this.fileOf(scope, id);
+      if (lstatOrUndefined(file)?.isFile()) unlinkSync(file);
+    }
     return existing;
   }
 }
