@@ -9,6 +9,7 @@
 // 两处例外（ADR 0016）：Core 已加载技能目录内的读取任何模式都放行（目录取自 before_agent_start）；
 // 用户级 MCP 配置 <agentDir>/mcp.json 的读写按工作区外的文件处理（完全访问放行，其他模式询问）。
 // 联网搜索与读取网页（web_search / web_fetch，ADR 0020）任何模式都放行，由设置里的“联网”开关控制。
+// 跨会话记忆（memory，ADR 0029）任何模式（含计划模式）都放行：只写 App 的记忆目录且路径不可控，由设置里的“记忆”开关控制。
 // 强制推送与下载后直接执行的命令在每次询问、自动编辑模式下必定询问，且不能“始终允许”。路径按 Core 的规则解析并跟随符号链接比较。
 // 没有界面（hasUI 为 false）时需要询问的调用一律拒绝；处理出错时 Core 按失败即拦截处理。
 // 当前模式经 setWidget("primus:mode") 告知前端。
@@ -24,6 +25,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { fileURLToPath } from "node:url";
 import {
   IMAGEGEN_TOOL,
+  MEMORY_TOOL,
   SSH_EXEC_TOOL,
   SSH_LS_TOOL,
   SSH_READ_TOOL,
@@ -402,6 +404,7 @@ export function decide(
   if (call.toolName === IMAGEGEN_TOOL) return decideImageGen(mode, call, cwd, ge);
   if (call.toolName === SUBAGENT_TOOL) return decideSubagent(mode, call);
   if (WEB_TOOL_NAMES.has(call.toolName)) return "allow";
+  if (call.toolName === MEMORY_TOOL) return "allow";
   const raw = targetPath(call);
   const abs = raw === undefined ? undefined : resolveToolPath(raw, cwd, ge.platform, ge.home);
   const isRead = READ_TOOLS.has(call.toolName);
@@ -516,6 +519,8 @@ export function decidePlan(
   }
   // 联网搜索与读取网页只读：交给常规规则（放行）
   if (WEB_TOOL_NAMES.has(call.toolName)) return undefined;
+  // 跨会话记忆只写 App 的记忆目录（ADR 0029）：交给常规规则（放行）
+  if (call.toolName === MEMORY_TOOL) return undefined;
   // 远程 SSH（ADR 0027）：计划模式禁止写远程文件与修改类远程命令；只读远程命令与读/列仍需每次确认
   if (call.toolName === SSH_WRITE_TOOL) return "deny";
   if (call.toolName === SSH_EXEC_TOOL) {

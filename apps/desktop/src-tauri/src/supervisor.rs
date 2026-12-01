@@ -6,7 +6,7 @@
 //! - 环境变量（第 4.4 节、ADR 0028）：`PRIMUS_CODING_AGENT_DIR`、`PRIMUS_CODING_AGENT_SESSION_DIR`、`TEMP`/`TMP` 指向
 //!   `data/users/<SID>`，`PRIMUS_SKIP_VERSION_CHECK=1`、`PRIMUS_TELEMETRY`、`PRIMUS_OFFLINE`，内置服务本地代理的
 //!   `PRIMUS_IMAGE_BASE_URL`、`PRIMUS_SEARCH_BASE_URL`、`PRIMUS_PROXY_TOKEN`，`PRIMUS_EXE`、`PRIMUS_WEB_SETTINGS`、
-//!   `PRIMUS_SUBAGENT_SETTINGS`、`PRIMUS_APP_SETTINGS`，并清空 `NODE_OPTIONS` 与所有 TLS/调试注入环境变量；
+//!   `PRIMUS_MEMORY_SETTINGS`、`PRIMUS_SUBAGENT_SETTINGS`、`PRIMUS_APP_SETTINGS`，并清空 `NODE_OPTIONS` 与所有 TLS/调试注入环境变量；
 //!   开着 Windows 系统代理时另设 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`（`platform::proxy`，始终放行回环）。
 //!   其余环境变量（如 `PATH`）照常继承，工具命令需要它们。
 //! - 内置 Python（ADR 0010）：`resources/runtime/python` 存在时把它与用户包的 `bin/` 放到 `PATH` 最前，
@@ -595,6 +595,11 @@ fn apply_core_env(
         .env(
             "PRIMUS_WEB_SETTINGS",
             crate::web_settings::settings_file(paths),
+        )
+        // 记忆设置（ADR 0029）：primus-memory 每轮开始前读取
+        .env(
+            "PRIMUS_MEMORY_SETTINGS",
+            crate::memory_settings::settings_file(paths),
         )
         // 子 Agent 设置（ADR 0025）：primus-subagent 每次调用时读取
         .env(
@@ -2093,6 +2098,14 @@ Module.registerHooks({
             ))
         );
         assert_eq!(
+            env_of(&cmd, "PRIMUS_MEMORY_SETTINGS"),
+            Some(Some(
+                crate::memory_settings::settings_file(&paths)
+                    .to_string_lossy()
+                    .into_owned()
+            ))
+        );
+        assert_eq!(
             env_of(&cmd, "PRIMUS_SUBAGENT_SETTINGS"),
             Some(Some(
                 crate::subagent_settings::settings_file(&paths)
@@ -2159,6 +2172,7 @@ Module.registerHooks({
             "PRIMUS_SEARCH_BASE_URL",
             "PRIMUS_PROXY_TOKEN",
             "PRIMUS_WEB_SETTINGS",
+            "PRIMUS_MEMORY_SETTINGS",
             "PRIMUS_SUBAGENT_SETTINGS",
             "PRIMUS_APP_SETTINGS",
             "PRIMUS_EXE",

@@ -463,6 +463,7 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
   const history = new Map<string, AgentMessage[]>();
   /** 联网设置（浏览器预览只存在内存里） */
   const webSettings = { enabled: true };
+  const memorySettings = { enabled: true };
   let subagentSettings: SubagentSettings = {
     thinking: "low",
     maxConcurrency: 3,
@@ -1218,6 +1219,11 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
     webSettingsSet: async (enabled) => {
       webSettings.enabled = enabled;
       return { ...webSettings };
+    },
+    memorySettingsGet: async () => ({ ...memorySettings }),
+    memorySettingsSet: async (enabled) => {
+      memorySettings.enabled = enabled;
+      return { ...memorySettings };
     },
     workspaceTrust: async (path, trusted) => {
       const ws = workspaces.get(path);

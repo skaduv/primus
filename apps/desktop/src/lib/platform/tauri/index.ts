@@ -39,6 +39,8 @@ export function createTauriPlatform(): Platform {
     subagentSettingsSet: (settings) => call("subagentSettingsSet", { settings }),
     webSettingsGet: () => call("webSettingsGet"),
     webSettingsSet: (enabled) => call("webSettingsSet", { enabled }),
+    memorySettingsGet: () => call("memorySettingsGet"),
+    memorySettingsSet: (enabled) => call("memorySettingsSet", { enabled }),
     notificationSettingsGet: () => call("notificationSettingsGet"),
     notificationSettingsSet: (settings) =>
       call("notificationSettingsSet", {

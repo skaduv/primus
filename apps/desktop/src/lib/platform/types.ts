@@ -2,6 +2,7 @@ import type {
   CoreBatch,
   MarketKind,
   MarketPluginConnector,
+  MemorySettings,
   RpcCommand,
   SshConnectResult,
   SubagentSettings,
@@ -358,6 +359,11 @@ export interface Platform {
   webSettingsGet(): Promise<WebSettings>;
   /** 修改联网设置；下一轮对话开始时生效，不需要重启内核 */
   webSettingsSet(enabled: boolean): Promise<WebSettings>;
+
+  /** 记忆设置（ADR 0029）：是否允许 AI 读写跨会话记忆；没有设置时为默认（开启） */
+  memorySettingsGet(): Promise<MemorySettings>;
+  /** 修改记忆设置；下一轮对话开始时生效，不需要重启内核，关闭不删除已有记忆 */
+  memorySettingsSet(enabled: boolean): Promise<MemorySettings>;
 
   /** 通知与提示音设置（ADR 0023）；没有设置时为默认值 */
   notificationSettingsGet(): Promise<NotificationSettings>;
@@ -796,6 +802,8 @@ export const COMMANDS = {
   subagentSettingsSet: "subagent_settings_set",
   webSettingsGet: "web_settings_get",
   webSettingsSet: "web_settings_set",
+  memorySettingsGet: "memory_settings_get",
+  memorySettingsSet: "memory_settings_set",
   notificationSettingsGet: "notification_settings_get",
   notificationSettingsSet: "notification_settings_set",
   notificationShow: "notification_show",

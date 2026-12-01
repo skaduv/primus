@@ -18,6 +18,7 @@ mod job;
 mod local_proxy;
 mod market;
 mod mcp_config;
+mod memory_settings;
 mod model_catalog;
 mod notifications;
 mod open_path;
@@ -518,6 +519,8 @@ pub fn run() {
             commands::subagent_settings_set,
             commands::web_settings_get,
             commands::web_settings_set,
+            commands::memory_settings_get,
+            commands::memory_settings_set,
             commands::notification_settings_get,
             commands::notification_settings_set,
             commands::notification_show,

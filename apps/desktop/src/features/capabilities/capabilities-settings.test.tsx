@@ -670,6 +670,40 @@ describe("设置·能力中心·联网（ADR 0020）", () => {
   });
 });
 
+describe("设置·能力中心·记忆（ADR 0029）", () => {
+  afterEach(() => setPlatformForTesting(undefined));
+  const tmem = t.memory;
+
+  it("默认开启；关闭后写入设置，重新打开后恢复", async () => {
+    const platform = setup();
+    const set = vi.spyOn(platform, "memorySettingsSet");
+    const toggle = await screen.findByRole("switch", { name: tmem.enabled });
+    await waitFor(() => expect((toggle as HTMLInputElement).disabled).toBe(false));
+    expect((toggle as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(set).toHaveBeenCalledWith(false));
+    await waitFor(() => expect((toggle as HTMLInputElement).checked).toBe(false));
+    await waitFor(() => expect((toggle as HTMLInputElement).disabled).toBe(false));
+    fireEvent.click(toggle);
+    await waitFor(() => expect(set).toHaveBeenCalledWith(true));
+    await waitFor(() => expect((toggle as HTMLInputElement).checked).toBe(true));
+  });
+
+  it("读取失败时不显示为已关闭，支持显式关闭记忆", async () => {
+    const set = vi.fn(async (enabled: boolean) => ({ enabled }));
+    setup({
+      memorySettingsGet: async () => Promise.reject(new Error("文件被占用")),
+      memorySettingsSet: set,
+    });
+    expect(await screen.findByText("文件被占用")).toBeTruthy();
+    expect(screen.queryByRole("switch", { name: tmem.enabled })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: tmem.disable }));
+    await waitFor(() => expect(set).toHaveBeenCalledWith(false));
+    const toggle = await screen.findByRole("switch", { name: tmem.enabled });
+    expect((toggle as HTMLInputElement).checked).toBe(false);
+  });
+});
+
 describe("设置·能力中心·MCP：来自市场的服务器（ADR 0024 M2）", () => {
   afterEach(() => setPlatformForTesting(undefined));
 
