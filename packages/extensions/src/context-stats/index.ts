@@ -1,6 +1,6 @@
 // primus-context-stats：上下文卡片的清单（只读，不改动上下文；上下文管理仍只用 Core 内置机制，第 11 章）。
 // 前端在会话打开后发一次 `/primus-context-stats`，这里从 Core 公开的扩展 API 读取当前声明给模型的工具、
-// 系统提示词里列出的技能与记忆文件（AGENTS.md 等），只给名称；并从会话记录统计本会话实际调用过的工具，
+// 系统提示词里列出的技能与记忆文件（AGENTS.md 等，以及 primus-memory 本会话注入的记忆条目，ADR 0029），只给名称；并从会话记录统计本会话实际调用过的工具，
 // 经 setWidget("primus:context-stats") 推给前端。之后每轮结束（agent_end）、切换模型（model_select）时主动重推。
 // 不给任何 token 数：Core 不提供分项 token 统计，上下文的 token 数只以 Core 的 contextUsage 为准，不做估算。
 
@@ -11,6 +11,7 @@ import {
   type ContextStatsGroup,
   type ContextStatsUsedTool,
 } from "@primus/protocol";
+import { memoryInjection } from "../memory/index.ts";
 
 /** 扩展 API 中这里用到的部分（类型不从上游包导入，见 AGENTS.md 第 2.2 节） */
 export interface StatsTool {
@@ -115,6 +116,8 @@ export function collectContextStats(
   tools: StatsTools = {},
   /** 事件上下文没有 getSystemPromptOptions：沿用上一次命令里取到的 */
   fallbackOptions?: StatsPromptOptions,
+  /** primus-memory 本会话已注入 `<memory>` 的记忆文件（ADR 0029） */
+  injectedMemory: readonly string[] = memoryInjection.files,
 ): ContextStatsData {
   const prompt = ctx.getSystemPrompt?.() ?? "";
   const options = ctx.getSystemPromptOptions?.() ?? fallbackOptions ?? {};
@@ -124,7 +127,10 @@ export function collectContextStats(
     path: f.path,
     block: `<project_instructions path="${f.path}">\n${f.content}\n</project_instructions>`,
   }));
-  const memory = files.filter((f) => prompt.includes(f.block)).map((f) => f.path);
+  const memory = [
+    ...files.filter((f) => prompt.includes(f.block)).map((f) => f.path),
+    ...injectedMemory,
+  ];
   // 技能：系统提示词 <available_skills> 里实际列出的条目（不给模型调用的不列；
   // read / bash 都关闭时 Core 不列技能，项目文件里碰巧出现技能名也不算）。
   // 先去掉项目文件块再找技能段：项目文件里写的 <available_skills> 示例不算；Core 的技能段排在最后

@@ -365,6 +365,28 @@ pub(crate) fn web_settings_set(
     Ok(settings)
 }
 
+/// 记忆设置（ADR 0029）：是否允许 AI 读写跨会话记忆。文件不存在或无效时为默认（开启），读取失败时报错。
+#[tauri::command]
+pub(crate) fn memory_settings_get(
+    paths: State<'_, DataPaths>,
+) -> Result<crate::memory_settings::MemorySettings, String> {
+    crate::memory_settings::MemorySettings::load(&crate::memory_settings::settings_file(&paths))
+        .map_err(|e| format!("读取记忆设置失败：{e}"))
+}
+
+/// 修改记忆设置并保存；Core 的 primus-memory 在下一轮对话开始前读取，不需要重启 Core。
+#[tauri::command]
+pub(crate) fn memory_settings_set(
+    paths: State<'_, DataPaths>,
+    enabled: bool,
+) -> Result<crate::memory_settings::MemorySettings, String> {
+    let settings = crate::memory_settings::MemorySettings { enabled };
+    settings
+        .save(&crate::memory_settings::settings_file(&paths))
+        .map_err(|e| format!("保存记忆设置失败：{e}"))?;
+    Ok(settings)
+}
+
 /// 通知与提示音设置（ADR 0023）。文件不存在或无效时为默认值，读取失败时报错。
 #[tauri::command]
 pub(crate) fn notification_settings_get(

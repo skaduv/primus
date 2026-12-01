@@ -457,6 +457,17 @@ export interface WebSettings {
   enabled: boolean;
 }
 
+// ---------- primus-memory：跨会话记忆（ADR 0029） ----------
+
+/** 记忆工具名（primus-memory 注册的自定义工具） */
+export const MEMORY_TOOL = "memory";
+
+/** 记忆设置（薄壳 `memory_settings_get` / `memory_settings_set`，文件 `users/<SID>/app/memory.json`） */
+export interface MemorySettings {
+  /** 允许 AI 读写跨会话记忆（默认开） */
+  enabled: boolean;
+}
+
 // ---------- primus-subagent：子 Agent（技术方案第 14.1 节、ADR 0025） ----------
 
 /** 子 Agent 工具名（primus-subagent 注册的自定义工具） */

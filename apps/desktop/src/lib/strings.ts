@@ -812,6 +812,15 @@ export const strings = {
         retry: "重试",
         disable: "关闭联网",
       },
+      memory: {
+        title: "记忆",
+        enabled: "允许 AI 记住跨会话的信息",
+        hint: "开启后，你让 AI 记住的事会保存在本机，新会话里也能想起来。关闭后从下一条消息起生效，已保存的记忆不会删除。",
+        loadFailed: "读取记忆设置失败",
+        saveFailed: "保存记忆设置失败",
+        retry: "重试",
+        disable: "关闭记忆",
+      },
       subagent: {
         title: "子 Agent",
         hint: "主 Agent 可以把调研或修改任务交给子 Agent 在独立上下文里完成。改动从下一次调用子 Agent 起生效。",
