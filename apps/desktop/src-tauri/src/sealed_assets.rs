@@ -97,11 +97,12 @@ impl SealedAssetsHandle {
     pub(crate) fn release_lock(&self) {
         let mut guard = self.inner.file.write().unwrap_or_else(|e| e.into_inner());
         guard.take();
-        *self
-            .inner
+        // 在持有文件写锁时清空并推进代次：在途读取（释放前开始）不会再写回缓存
+        self.inner
             .cache
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = PlainCache::default();
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// 更新取消或未进入安装流程时重新获取 `frontend.pak` 只读锁并复核整包 SHA-256。
@@ -258,21 +259,24 @@ impl<R: tauri::Runtime> tauri::Assets<R> for SealedAssets {
     fn get(&self, key: &AssetKey) -> Option<Cow<'_, [u8]>> {
         let key_hash: [u8; 32] = Sha256::digest(key.as_ref().as_bytes()).into();
         let entry = self.inner.entries.get(&key_hash)?;
-        let cached = self
-            .inner
-            .cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&key_hash);
+        let (cached, generation) = {
+            let mut cache = self
+                .inner
+                .cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (cache.get(&key_hash), cache.generation())
+        };
         if let Some(plain) = cached {
             return Some(Cow::Owned(plain.to_vec()));
         }
         let plain = self.read_entry_bytes(&key_hash, entry)?;
+        // 读取期间若 release_lock 清空过缓存（代次变了），结果不写回；超过单条上限的也不复制
         self.inner
             .cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(key_hash, Arc::from(plain.as_slice()));
+            .insert(generation, key_hash, &plain);
         Some(Cow::Owned(plain))
     }
 

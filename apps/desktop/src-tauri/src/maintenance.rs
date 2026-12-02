@@ -13,8 +13,10 @@
 //!   （[`RUNNING`]），跨进程用 `primus-maintenance.lock`（创建失败即跳过，超过一小时视为残留）。
 //! - 启动时的例行维护只在仓库空闲（最近 [`REPO_IDLE`] 内没有会话索引写入）时做，且每个仓库每天最多一次；
 //!   删除会话后的清理只做 `git prune`（删掉该会话引用后变得不可达、且已过宽限期的松散对象）。
-//! - 临时目录只删修改时间超过 [`TMP_MAX_AGE`] 的普通文件与随之变空的目录，不跟随符号链接 / 目录联接；
-//!   正在使用、删不掉的文件跳过。
+//! - 临时目录只删修改时间超过 [`TMP_MAX_AGE`] 的普通文件与随之变空的目录，不跟随符号链接 / 目录联接：
+//!   进入子目录前先以不跟随链接的方式打开并固定它（[`PinnedDir`]，Windows 上持有期间不能被重命名或换成联接），
+//!   检查之后被替换的不进入；正在使用、删不掉的文件跳过。代价：扫描某个子目录期间，工具进程重命名或删除它会遇到
+//!   共享冲突（`ERROR_SHARING_VIOLATION`），扫描很快结束、且只在启动维护时做，按可接受处理。
 
 use std::collections::HashSet;
 use std::fs;
@@ -24,6 +26,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
+
+use crate::platform::PinnedDir;
 
 /// 启动后等这么久再开始维护：让出启动、首屏与首个会话的 I/O
 pub(crate) const STARTUP_DELAY: Duration = Duration::from_secs(60);
@@ -132,6 +136,19 @@ pub(crate) trait GitRunner {
 /// 系统 git：PATH 上的 `git`（与检查点扩展一致），GIT_DIR 指向影子仓库，去掉继承的 GIT_* 变量
 struct GitCli;
 
+/// 去掉继承的全部 `GIT_*` 环境变量（`GIT_OBJECT_DIRECTORY`、`GIT_INDEX_FILE` 等仓库定位变量会让命令落到别的仓库），
+/// 再指定 `GIT_DIR` 与不读系统配置、不弹凭据提示
+fn git_env(cmd: &mut Command, repo: &Path) {
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.env("GIT_DIR", repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+}
+
 impl GitRunner for GitCli {
     fn run(&self, repo: &Path, args: &[&str]) -> io::Result<()> {
         let mut cmd = Command::new("git");
@@ -143,14 +160,7 @@ impl GitRunner for GitCli {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
-                cmd.env_remove(k);
-            }
-        }
-        cmd.env("GIT_DIR", repo)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_TERMINAL_PROMPT", "0");
+        git_env(&mut cmd, repo);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -247,7 +257,8 @@ fn repo_idle(repo: &Path, idle: Duration, now: SystemTime) -> bool {
         .any(|e| recently_modified(&e.path(), idle, now))
 }
 
-/// 仓库里有进行中的 git 锁文件（顶层与 `refs/` 下的 `*.lock`）
+/// 仓库里有进行中的 git 锁文件（顶层、会话索引 `primus-index/` 与 `refs/` 下的 `*.lock`；
+/// 会话索引由 `GIT_INDEX_FILE` 指向 `primus-index/<会话>`，git 写它时创建 `primus-index/<会话>.lock`）
 fn has_git_lock(repo: &Path) -> bool {
     fn walk(dir: &Path, depth: usize) -> bool {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -266,7 +277,7 @@ fn has_git_lock(repo: &Path) -> bool {
         }
         false
     }
-    walk(repo, 0) || walk(&repo.join("refs"), 8)
+    walk(repo, 0) || walk(&repo.join("primus-index"), 0) || walk(&repo.join("refs"), 8)
 }
 
 /// 一个仓库的维护权：本进程内互斥 + 跨进程锁文件；仓库里有进行中的 git 锁时拿不到
@@ -346,6 +357,10 @@ pub(crate) fn clean_tmp(dir: &Path, max_age: Duration, now: SystemTime) -> usize
     let Some(cutoff) = now.checked_sub(max_age) else {
         return 0;
     };
+    // 根目录同样固定住（不是链接、清理期间不被替换）
+    let Ok(Some(_root)) = PinnedDir::open(dir) else {
+        return 0;
+    };
     let mut removed = 0;
     clean_dir(dir, cutoff, &mut removed, 0);
     removed
@@ -378,7 +393,17 @@ fn clean_dir(dir: &Path, cutoff: SystemTime, removed: &mut usize, depth: usize) 
         };
         let ft = meta.file_type();
         if ft.is_dir() {
+            // 进入前以不跟随链接的方式打开并固定：检查之后被换成链接 / 联接的不进入，
+            // 持有期间（Windows）这个路径不能被替换，枚举与删除都落在同一个目录上
+            let pin = match PinnedDir::open(&path) {
+                Ok(Some(pin)) if pin.still_at(&path) => pin,
+                _ => {
+                    empty = false;
+                    continue;
+                }
+            };
             let child_empty = clean_dir(&path, cutoff, removed, depth + 1);
+            drop(pin);
             // 目录的修改时间在删掉子项后会更新，用清理前读到的时间判断
             if child_empty && is_old(&meta, cutoff) && fs::remove_dir(&path).is_ok() {
                 *removed += 1;
@@ -502,6 +527,16 @@ mod tests {
         fs::write(locked.join("refs/primus/s1/head.lock"), b"").unwrap();
         assert!(!gc_repo(&git, &locked, SystemTime::now()));
         assert!(!prune_repo(&git, &locked));
+        // 会话索引正在写入（primus-index/<会话>.lock）
+        let indexing = bare_repo(&tmp.0, "indexing");
+        fs::create_dir_all(indexing.join("primus-index")).unwrap();
+        fs::write(indexing.join("primus-index/s1.lock"), b"").unwrap();
+        assert!(!prune_repo(&git, &indexing));
+        assert!(!gc_repo(
+            &git,
+            &indexing,
+            later(REPO_IDLE + Duration::from_secs(1))
+        ));
         // 另一个维护者持有锁
         let held = bare_repo(&tmp.0, "held");
         fs::write(held.join(MAINTENANCE_LOCK), b"").unwrap();
@@ -590,15 +625,16 @@ mod tests {
             eprintln!("没有 git，跳过");
             return;
         }
+        // 不读开发者的全局配置（commit.gpgsign、init.defaultObjectFormat 等会改变结果）
+        const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let tmp = TempDir::new("realgit");
         let repo = tmp.0.join("r");
         let run = |args: &[&str], input: Option<&str>| -> String {
             let mut cmd = Command::new("git");
-            cmd.args(args)
-                .env("GIT_DIR", &repo)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped());
+            cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
+            // 与生产相同：清掉调用环境里的 GIT_OBJECT_DIRECTORY 等，再指向测试仓库
+            git_env(&mut cmd, &repo);
+            cmd.env("GIT_CONFIG_GLOBAL", NULL_DEVICE);
             let mut child = cmd.spawn().unwrap();
             if let Some(text) = input {
                 use std::io::Write;
@@ -615,11 +651,11 @@ mod tests {
             assert!(out.status.success(), "git {args:?}");
             String::from_utf8(out.stdout).unwrap().trim().to_owned()
         };
-        Command::new("git")
-            .args(["init", "--bare", "-q"])
-            .arg(&repo)
-            .status()
-            .unwrap();
+        let mut init = Command::new("git");
+        init.args(["init", "--bare", "-q"]).arg(&repo);
+        git_env(&mut init, &repo);
+        init.env("GIT_CONFIG_GLOBAL", NULL_DEVICE);
+        assert!(init.status().unwrap().success(), "git init");
         let hash = |text: &str| run(&["hash-object", "-w", "--stdin"], Some(text));
         let kept = hash("reachable");
         let tree = run(&["mktree"], Some(&format!("100644 blob {kept}\tf\n")));
@@ -678,5 +714,46 @@ mod tests {
             "不跟随链接删外面的文件"
         );
         assert!(!tmp.0.join("link").exists(), "过期的链接本身删掉");
+    }
+
+    /// 检查之后目录被换成指向外部的链接：固定住的目录能发现（Unix 复核设备号与 inode），清理不进入
+    #[cfg(unix)]
+    #[test]
+    fn pinned_dir_detects_replacement_with_link() {
+        let tmp = TempDir::new("pin");
+        let outside = TempDir::new("pin-outside");
+        let dir = tmp.0.join("work");
+        fs::create_dir_all(&dir).unwrap();
+        let pin = PinnedDir::open(&dir).unwrap().expect("真实目录可以固定");
+        assert!(pin.still_at(&dir));
+        fs::rename(&dir, tmp.0.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside.0, &dir).unwrap();
+        assert!(!pin.still_at(&dir), "换成链接后不再是同一个目录");
+        assert!(PinnedDir::open(&dir).unwrap().is_none(), "链接不能固定");
+        drop(pin);
+        // 根目录本身是链接时整个清理跳过
+        fs::write(outside.0.join("precious"), b"x").unwrap();
+        assert_eq!(
+            clean_tmp(
+                &dir,
+                TMP_MAX_AGE,
+                later(TMP_MAX_AGE + Duration::from_secs(60))
+            ),
+            0
+        );
+        assert!(outside.0.join("precious").exists());
+    }
+
+    /// Windows：固定期间目录不能被重命名（因而也不能被换成目录联接）
+    #[cfg(windows)]
+    #[test]
+    fn pinned_dir_cannot_be_renamed_while_held() {
+        let tmp = TempDir::new("pin");
+        let dir = tmp.0.join("work");
+        fs::create_dir_all(&dir).unwrap();
+        let pin = PinnedDir::open(&dir).unwrap().expect("真实目录可以固定");
+        assert!(fs::rename(&dir, tmp.0.join("moved")).is_err());
+        drop(pin);
+        fs::rename(&dir, tmp.0.join("moved")).unwrap();
     }
 }
