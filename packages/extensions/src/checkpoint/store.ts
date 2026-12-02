@@ -106,6 +106,39 @@ export function parseNumstat(out: string): Map<string, { add?: number; del?: num
   return map;
 }
 
+/**
+ * 解析 `git log --first-parent --raw -z --no-renames --format=%x01%H%x00%P%x00%B%x00`：
+ * 每个提交是 `\x01<id>\0<父>\0<正文>\0`，随后是它相对第一个父提交的 raw 项 `:mode mode sha sha X\0path\0`。
+ * 返回所有 after 快照（有父提交）里变了的路径，去掉 gitlink；与逐对 `diff-tree <before> <after>` 的结果相同。
+ * 按 NUL 分段顺序扫描，路径紧跟在 raw 头之后整段读取，路径里出现 `\x01` 或 `:` 也不会被误认成提交或 raw 头
+ */
+export function parseTouchedLog(out: string): string[] {
+  const parts = out.split("\0");
+  const paths: string[] = [];
+  let inAfter = false;
+  let i = 0;
+  while (i < parts.length) {
+    const token = (parts[i] ?? "").replace(/^\n/, "");
+    if (token.startsWith("\x01")) {
+      const parent = parts[i + 1] ?? "";
+      const body = parts[i + 2] ?? "";
+      inAfter = parent !== "" && parseMessage(body).kind === "after";
+      i += 3;
+      continue;
+    }
+    if (token.startsWith(":")) {
+      const path = parts[i + 1];
+      i += 2;
+      if (!inAfter || !path) continue;
+      const [srcMode = "", dstMode = ""] = token.slice(1).split(" ");
+      if (srcMode !== GITLINK && dstMode !== GITLINK) paths.push(path);
+      continue;
+    }
+    i += 1;
+  }
+  return paths;
+}
+
 const statusOf = (s: string): ChangeStatus =>
   s === "A" ? "added" : s === "D" ? "deleted" : "modified";
 
@@ -278,7 +311,10 @@ export class CheckpointStore {
     });
   }
 
-  /** 历轮 Agent 改过的文件：按提交链里每对 before→after 重建（会话恢复后第一次用到时） */
+  /**
+   * 历轮 Agent 改过的文件：按提交链里每对 before→after 重建（会话恢复后第一次用到时）。
+   * 一次 `git log --raw` 取回全部 after 快照相对其 before 的改动，不再每轮起一个 diff-tree 子进程
+   */
   private async touchedFiles(): Promise<Set<string>> {
     if (this.touched) return this.touched;
     const set = new Set<string>();
@@ -288,15 +324,15 @@ export class CheckpointStore {
         "log",
         `--max-count=${MAX_REPLAY_TURNS * 2}`,
         "--first-parent",
-        "--format=%H%x00%P%x00%B%x01",
+        "--no-color",
+        "--raw",
+        "-z",
+        "--no-renames",
+        "--no-abbrev",
+        "--format=%x01%H%x00%P%x00%B%x00",
         head,
       ]);
-      for (const rec of out.split("\x01")) {
-        const [id, parent, body] = rec.replace(/^\n/, "").split("\0");
-        if (!id || !parent || parseMessage(body ?? "").kind !== "after") continue;
-        for (const e of await this.changedBetween(`${parent}^{tree}`, `${id}^{tree}`))
-          set.add(e.path);
-      }
+      for (const path of parseTouchedLog(out)) set.add(path);
     }
     this.touched = set;
     return set;

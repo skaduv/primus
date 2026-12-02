@@ -24,7 +24,7 @@ export const GIT_TIMEOUT_MS = 60_000;
 /** 输出上限：大仓库的 diff-tree / ls-tree 也够用 */
 const MAX_BUFFER = 256 * 1024 * 1024;
 
-/** 盖掉用户配置：不改换行、不走 fsmonitor、不自动 gc、提交不签名、路径不转义、支持长路径 */
+/** 盖掉用户配置：不改换行、不走 fsmonitor、不自动 gc、提交不签名、log 不验签、路径不转义、支持长路径 */
 export const GIT_CONFIG = [
   "core.autocrlf=false",
   "core.safecrlf=false",
@@ -35,6 +35,7 @@ export const GIT_CONFIG = [
   "core.untrackedCache=false",
   "core.symlinks=false",
   "gc.auto=0",
+  "log.showSignature=false",
   "commit.gpgsign=false",
   "safe.directory=*",
   "user.name=Primus",

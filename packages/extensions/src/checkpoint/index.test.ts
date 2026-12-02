@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -20,7 +21,7 @@ import {
 } from "@primus/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import checkpoint, { checkpointsDir, mayWrite, TEXT, tooBroad } from "./index.ts";
-import { parseNumstat, parseRaw, sessionKey, workspaceKey } from "./store.ts";
+import { parseNumstat, parseRaw, parseTouchedLog, sessionKey, workspaceKey } from "./store.ts";
 
 type Handler = (event: never, ctx: never) => unknown;
 
@@ -92,6 +93,17 @@ const write = (rel: string, text: string) => {
 };
 const read = (rel: string) => readFileSync(join(ws, rel), "utf8");
 
+/**
+ * 会话开始：session_start 本身立即返回（不等 git），变更清单在后台推送；等推送到了再继续，
+ * 与原先“await 完 session_start 就有数据”的断言保持一致
+ */
+async function start(f: ReturnType<typeof fakePi>, c: ReturnType<typeof makeCtx>) {
+  await f.emit("session_start", {}, c.ctx);
+  await vi.waitFor(() => {
+    if (!c.widgets.has(CHANGES_WIDGET)) throw new Error("变更清单还没推送");
+  });
+}
+
 /** 模拟一轮：放行一次会修改文件的工具调用，执行 mutate，然后结束这一轮 */
 async function turn(
   f: ReturnType<typeof fakePi>,
@@ -154,7 +166,7 @@ describe("primus-checkpoint", () => {
     const f = fakePi();
     checkpoint(f.pi, { env, findGit: async () => undefined });
     const c = makeCtx();
-    await f.emit("session_start", {}, c.ctx);
+    await start(f, c);
     expect(c.changes()).toMatchObject({ available: false, reason: "no-git", message: TEXT.noGit });
     await turn(f, c, () => write("a.txt", "x"));
     expect(c.changes().available).toBe(false);
@@ -164,7 +176,7 @@ describe("primus-checkpoint", () => {
     const f = fakePi();
     checkpoint(f.pi, { env, home: ws });
     const c = makeCtx();
-    await f.emit("session_start", {}, c.ctx);
+    await start(f, c);
     expect(c.changes()).toMatchObject({ available: false, reason: "workspace" });
   });
 
@@ -175,7 +187,7 @@ describe("primus-checkpoint", () => {
     const f = fakePi();
     checkpoint(f.pi, { env });
     const c = makeCtx();
-    await f.emit("session_start", {}, c.ctx);
+    await start(f, c);
     expect(c.changes()).toEqual({ available: true, files: [], checkpoints: [] });
 
     // 只读工具不建快照
@@ -207,7 +219,7 @@ describe("primus-checkpoint", () => {
     const f = fakePi();
     checkpoint(f.pi, { env });
     const c = makeCtx();
-    await f.emit("session_start", {}, c.ctx);
+    await start(f, c);
     await turn(f, c, () => {
       write("a.txt", "uno\n");
       write("dir/new.txt", "n\n");
@@ -235,7 +247,7 @@ describe("primus-checkpoint", () => {
     const f = fakePi();
     checkpoint(f.pi, { env });
     const c = makeCtx();
-    await f.emit("session_start", {}, c.ctx);
+    await start(f, c);
     await turn(f, c, () => write("a.txt", "two\n"));
     write("other.txt", "user\n");
 
@@ -255,7 +267,7 @@ describe("primus-checkpoint", () => {
     const f = fakePi();
     checkpoint(f.pi, { env });
     const c = makeCtx();
-    await f.emit("session_start", {}, c.ctx);
+    await start(f, c);
     await turn(f, c, () => write("a.txt", "v1\n"));
     c.setLeaf("e2");
     await turn(f, c, () => {
@@ -280,7 +292,7 @@ describe("primus-checkpoint", () => {
 
     // 另一个会话不能恢复到这个会话的检查点
     const other = makeCtx("sess-2");
-    await f.emit("session_start", {}, other.ctx);
+    await start(f, other);
     await turn(f, other, () => write("c.txt", "c\n"));
     await f.command(RESTORE_COMMAND, second.id, other.ctx);
     expect(other.notes.at(-1)?.message).toBe(TEXT.noCheckpoint(second.id));
@@ -291,7 +303,7 @@ describe("primus-checkpoint", () => {
     const f = fakePi();
     checkpoint(f.pi, { env });
     const c = makeCtx();
-    await f.emit("session_start", {}, c.ctx);
+    await start(f, c);
     await turn(f, c, () => write("a.txt", "by subagent\n"), "subagent", {
       task: "改 a",
       tools: ["read", "edit"],
@@ -302,7 +314,7 @@ describe("primus-checkpoint", () => {
     const f2 = fakePi();
     checkpoint(f2.pi, { env });
     const c2 = makeCtx();
-    await f2.emit("session_start", {}, c2.ctx);
+    await start(f2, c2);
     expect(c2.changes().files.map((x) => x.path)).toEqual(["a.txt"]);
     expect(c2.changes().checkpoints).toHaveLength(1);
   });
@@ -312,7 +324,7 @@ describe("primus-checkpoint", () => {
     const f = fakePi();
     checkpoint(f.pi, { env });
     const c = makeCtx();
-    await f.emit("session_start", {}, c.ctx);
+    await start(f, c);
     await f.emit("turn_start", {}, c.ctx);
     await Promise.all([
       f.emit("tool_call", { toolName: "edit", input: {} }, c.ctx),
@@ -326,7 +338,7 @@ describe("primus-checkpoint", () => {
     const spy = vi.fn(async () => "/nonexistent/git-binary");
     checkpoint(broken.pi, { env, findGit: spy });
     const b = makeCtx("sess-9");
-    await broken.emit("session_start", {}, b.ctx);
+    await start(broken, b);
     await expect(turn(broken, b, () => write("a.txt", "c\n"))).resolves.toBeUndefined();
     expect(b.changes()).toMatchObject({ available: false, reason: "error" });
   });
@@ -337,7 +349,7 @@ describe("primus-checkpoint", () => {
     const f = fakePi();
     checkpoint(f.pi, { env });
     const c = makeCtx();
-    await f.emit("session_start", {}, c.ctx);
+    await start(f, c);
     await turn(f, c, () => write("crlf.txt", "line1\r\nchanged\r\n"));
 
     await f.command(CHANGE_DIFF_COMMAND, "crlf.txt", c.ctx);
@@ -360,11 +372,162 @@ describe("primus-checkpoint", () => {
     const f2 = fakePi();
     checkpoint(f2.pi, { env });
     const c2 = makeCtx("sess-2");
-    await f2.emit("session_start", {}, c2.ctx);
+    await start(f2, c2);
     await turn(f2, c2, () => write("crlf.txt", "line1\r\nsecond\r\n"));
     expect(existsSync(attrs)).toBe(true);
     await f2.command(REVERT_FILE_COMMAND, "crlf.txt", c2.ctx);
     expect(readFileSync(join(ws, "crlf.txt"))).toEqual(Buffer.from("line1\r\nline2\r\n"));
+  });
+
+  it("session_start 不等 git 就返回；初始化完成前到来的 tool_call 仍先建快照", async () => {
+    write("a.txt", "a\n");
+    let release: (git: string | undefined) => void = () => undefined;
+    const gate = new Promise<string | undefined>((r) => {
+      release = r;
+    });
+    const f = fakePi();
+    checkpoint(f.pi, { env, findGit: () => gate });
+    const c = makeCtx();
+    // 找 git 被卡住时 session_start 也立即完成（Core 的 RPC 不被阻塞）
+    await expect(f.emit("session_start", {}, c.ctx)).resolves.toBeUndefined();
+    expect(c.widgets.has(CHANGES_WIDGET)).toBe(false);
+
+    // 初始化还没完成就来了修改文件的调用：它要等初始化与 before 快照，不能当成“不可用”直接放行
+    await f.emit("turn_start", {}, c.ctx);
+    let toolDone = false;
+    const tool = f.emit("tool_call", { toolName: "edit", input: {} }, c.ctx).then(() => {
+      toolDone = true;
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(toolDone).toBe(false);
+    release("git");
+    await tool;
+    write("a.txt", "changed\n");
+    await f.emit("turn_end", {}, c.ctx);
+    await vi.waitFor(() => {
+      expect(c.changes().files.map((x) => x.path)).toEqual(["a.txt"]);
+    });
+    expect(c.changes().checkpoints).toHaveLength(1);
+  });
+
+  it("切换会话后，上一个会话迟到的后台结果不覆盖当前会话", async () => {
+    write("a.txt", "a\n");
+    let release: (git: string | undefined) => void = () => undefined;
+    const gate = new Promise<string | undefined>((r) => {
+      release = r;
+    });
+    const f = fakePi();
+    checkpoint(f.pi, { env, findGit: () => gate });
+    const shared = makeCtx("sess-old");
+    await f.emit("session_start", {}, shared.ctx);
+    // 同一个 Core 换到另一个会话（ctx 复用同一个 UI）
+    const sid = { id: "sess-new" };
+    const next = {
+      ...shared.ctx,
+      sessionManager: { getSessionId: () => sid.id, getLeafId: () => "e1" },
+    };
+    await f.emit("session_start", {}, next);
+    release("git");
+    await vi.waitFor(() => {
+      expect(shared.widgets.has(CHANGES_WIDGET)).toBe(true);
+    });
+    // 只推送了一次（新会话的），旧会话的后台结果被丢弃
+    const all = shared.widgets.get(CHANGES_WIDGET) as ChangesData;
+    expect(all).toEqual({ available: true, files: [], checkpoints: [] });
+  });
+
+  it("一次 git log 重建的“Agent 改过的文件”与逐轮 diff-tree 的旧算法一致", async () => {
+    write("a.txt", "a\n");
+    write("keep.txt", "k\n");
+    write("dir/old.txt", "o\n");
+    const f = fakePi();
+    checkpoint(f.pi, { env });
+    const c = makeCtx();
+    await start(f, c);
+    // Windows 文件名不允许 `:` 与控制字符；解析器对这类路径的处理另有纯函数用例
+    const weird = process.platform === "win32" ? "weird name.txt" : ":colon\u0001name.txt";
+    await turn(f, c, () => {
+      write("a.txt", "a2\n");
+      write("带 空格/新 文件.txt", "n\n");
+      write(weird, "weird\n");
+    });
+    write("user-between.txt", "u\n");
+    await turn(f, c, () => {
+      rmSync(join(ws, "dir", "old.txt"));
+      write("b.txt", "b\n");
+    });
+    // 没有改动的一轮（before 与 after 相同）
+    await turn(f, c, () => undefined);
+    await turn(f, c, () => write("a.txt", "a3\n"), "bash");
+
+    const gitDir = join(root, "data", "users", "S-1", "checkpoints", workspaceKey(ws));
+    const git = (args: string[]) =>
+      execFileSync("git", args, {
+        env: { ...process.env, GIT_DIR: gitDir, GIT_WORK_TREE: ws },
+        encoding: "utf8",
+        maxBuffer: 64 * 1024 * 1024,
+      });
+    const head = "refs/primus/sess-1/head";
+
+    // 旧算法：逐个 after 提交与它的父提交做 diff-tree
+    const expected = new Set<string>();
+    const log = git(["log", "--first-parent", "--format=%H%x00%P%x00%B%x01", head]);
+    for (const rec of log.split("\x01")) {
+      const [id, parent, body] = rec.replace(/^\n/, "").split("\0");
+      if (!id || !parent || !/kind: after/.test(body ?? "")) continue;
+      const raw = git([
+        "diff-tree",
+        "-r",
+        "-z",
+        "--no-renames",
+        "--raw",
+        `${parent}^{tree}`,
+        `${id}^{tree}`,
+      ]);
+      for (const e of parseRaw(raw)) expected.add(e.path);
+    }
+
+    const batched = parseTouchedLog(
+      git([
+        "log",
+        "--first-parent",
+        "--no-color",
+        "--raw",
+        "-z",
+        "--no-renames",
+        "--no-abbrev",
+        "--format=%x01%H%x00%P%x00%B%x00",
+        head,
+      ]),
+    );
+    expect(new Set(batched)).toEqual(expected);
+    expect([...expected].sort()).toEqual(
+      [weird, "a.txt", "b.txt", "dir/old.txt", "带 空格/新 文件.txt"].sort(),
+    );
+
+    // 会话重新打开（新进程）时按提交链重建的变更清单同样不含用户两轮之间改的文件
+    const f2 = fakePi();
+    checkpoint(f2.pi, { env });
+    const c2 = makeCtx();
+    await start(f2, c2);
+    expect(c2.changes().files.map((x) => x.path)).toEqual(
+      ["a.txt", "b.txt", "dir/old.txt", weird, "带 空格/新 文件.txt"].sort(),
+    );
+  });
+
+  it("parseTouchedLog 跳过 before 快照、根提交与 gitlink", () => {
+    const rec = (id: string, parent: string, kind: string, raw: string) =>
+      `\x01${id}\0${parent}\0Primus checkpoint\n\nkind: ${kind}\n\0\0${raw ? `\n${raw}` : ""}`;
+    const out =
+      rec(
+        "c3",
+        "c2",
+        "after",
+        ":100644 100644 a b M\0x.txt\0:100644 100644 a b A\0\x01:odd\0:160000 160000 a b M\0sub\0",
+      ) +
+      rec("c2", "c1", "before", ":100644 100644 a b M\0user.txt\0") +
+      rec("c1", "", "after", ":000000 100644 0 b A\0root.txt\0");
+    expect(parseTouchedLog(out)).toEqual(["x.txt", "\x01:odd"]);
   });
 
   it("API 不完整时不注册", () => {

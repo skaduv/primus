@@ -24,7 +24,12 @@
    被 guard 放行后、执行前建 **before** 快照（检查点，提交信息记会话 ID 与当前会话条目 ID）；同一轮其余调用等同一个快照。
    这一轮结束（`turn_end`，被停止时 `agent_end`）建 **after** 快照。本会话第一个 before 快照是 **base**。
 5. **变更清单只列 Agent 的改动**：历轮 before→after 之间变了的文件（含命令与子 Agent 造成的改动）里，与 base 相比仍有差异的那些；
-   用户在两轮之间自己改的文件不计入。会话重新打开时按提交链重建。推送 `primus:changes`（文件、增删行数、检查点列表）。
+   用户在两轮之间自己改的文件不计入。会话重新打开时按提交链重建：一次 `git log --first-parent --raw -z` 取回全部
+   after 快照相对其 before 的改动（不再每轮起一个 `diff-tree` 子进程，最多回看 500 轮）。推送 `primus:changes`（文件、增删行数、检查点列表）。
+   **`session_start` 不等 git**（2026-12-02 修订）：Core 在 RPC 模式下启动 / 切换会话时逐个 await 扩展的 `session_start`，
+   这里若等找 git、`git add --all` 与重建清单，整个 RPC（含 `get_messages`）都被卡住，打开大工作区的历史会话会卡死。
+   现在 `session_start` 立即返回，变更清单在后台算好再推送；之后的 `tool_call` / `turn_end` 等同一个初始化（`activeFor` 的 ready），
+   git 操作仍经 store 的串行队列，before 快照不会被跳过；会话已切换或已有更新结果时丢弃迟到的后台结果。
 6. **撤销**：`/primus-revert-file <路径>` 把文件恢复到 base（base 里没有的删除，连带删掉变空的上级目录）；
    `/primus-restore <检查点 | base>` 把 Agent 改过的文件恢复到某个检查点。只在 Agent 空闲时执行，只动变更清单里的文件，
    路径必须在工作区内。`/primus-change-diff <路径>` 推送 `primus:change-diff`（统一格式，最多 256 KB）。
