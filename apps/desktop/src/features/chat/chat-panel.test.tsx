@@ -496,6 +496,95 @@ describe("对话区（mock 事件流）", () => {
     );
   });
 
+  /** 先用 mock 建一个有一条历史消息的会话，返回它的索引条目 */
+  async function seedHistory(platform: ReturnType<typeof createMockPlatform>) {
+    const first = await platform.sessionOpen("C:\\work\\demo", undefined, () => {});
+    await platform.coreSend(first.sessionKey, { id: "h1", type: "prompt", message: "上次的问题" });
+    await waitFor(async () => expect((await platform.sessionList(null)).items).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 50));
+    await platform.sessionClose(first.sessionKey);
+    const [entry] = (await platform.sessionList(null)).items;
+    if (!entry) throw new Error("缺少索引条目");
+    return entry;
+  }
+
+  it("打开历史会话：get_messages 与打开后的设置并行，不等权限模式同步完成", async () => {
+    const base = createMockPlatform({ intervalMs: 1, batchSize: 50 });
+    const entry = await seedHistory(base);
+    const sent: string[] = [];
+    const held: (() => void)[] = [];
+    setPlatformForTesting({
+      ...base,
+      coreSend: async (sessionKey, record) => {
+        const r = record as { type: string; message?: string };
+        sent.push(r.type === "prompt" ? `prompt:${r.message?.split(" ")[0]}` : r.type);
+        // 打开后的设置（权限模式同步等扩展命令）卡住：历史仍应先显示
+        if (r.type === "prompt" && r.message?.startsWith("/primus-")) {
+          held.push(() => void base.coreSend(sessionKey, record));
+          return;
+        }
+        return base.coreSend(sessionKey, record);
+      },
+    });
+    render(
+      <ChatPanel
+        tab={{
+          id: "tab-p",
+          sessionPath: entry.path,
+          sessionId: entry.id,
+          workspace: entry.workspace,
+          running: false,
+          opening: false,
+        }}
+      />,
+    );
+    // 打开后的设置被卡住（还没有任何一条释放）期间：get_messages 已发出，历史已显示
+    expect(await screen.findByText("上次的问题")).toBeTruthy();
+    expect(held.length).toBeGreaterThan(0);
+    expect(sent).toContain("get_messages");
+    for (const release of held.splice(0)) release();
+  });
+
+  it("打开历史会话：历史到达前显示加载骨架，到达后换成消息", async () => {
+    const base = createMockPlatform({ intervalMs: 1, batchSize: 50 });
+    const entry = await seedHistory(base);
+    let releaseHistory: (() => void) | undefined;
+    setPlatformForTesting({
+      ...base,
+      coreSend: async (sessionKey, record) => {
+        if ((record as { type: string }).type === "get_messages") {
+          releaseHistory = () => void base.coreSend(sessionKey, record);
+          return;
+        }
+        return base.coreSend(sessionKey, record);
+      },
+    });
+    render(
+      <ChatPanel
+        tab={{
+          id: "tab-s",
+          sessionPath: entry.path,
+          sessionId: entry.id,
+          workspace: entry.workspace,
+          running: false,
+          opening: false,
+        }}
+      />,
+    );
+    const skeleton = screen.getByRole("status", { name: t.historyLoading });
+    expect(skeleton).toBeTruthy();
+    await waitFor(() => expect(releaseHistory).toBeDefined());
+    expect(screen.queryByText("上次的问题")).toBeNull();
+    releaseHistory?.();
+    expect(await screen.findByText("上次的问题")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByTestId("history-skeleton")).toBeNull());
+  });
+
+  it("新会话不显示历史加载骨架", () => {
+    render(<ChatPanel />);
+    expect(screen.queryByTestId("history-skeleton")).toBeNull();
+  });
+
   it("历史会话打开失败后，下一次发送前重新打开并加载历史", async () => {
     const platform = createMockPlatform({ intervalMs: 1, batchSize: 50 });
     setPlatformForTesting(platform);

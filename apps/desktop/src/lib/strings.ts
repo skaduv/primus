@@ -371,6 +371,7 @@ export const strings = {
     modelConfigUnavailable: "没有可用的模型，暂时无法发送消息",
     openModelSettings: "去设置添加渠道",
     resyncFailed: "重建会话状态失败",
+    historyLoading: "正在加载历史消息",
     responseTimeout: "内核超过 10 秒没有回应",
     sessionNotOpen: "会话未打开",
     modeSyncFailed: "权限模式未能同步到内核，已暂停发送",

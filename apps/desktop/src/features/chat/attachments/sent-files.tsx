@@ -8,6 +8,7 @@ import { useContext, useState } from "react";
 import { FileIcon } from "@/components/icons";
 import { Tooltip } from "@/components/ui/tooltip";
 import { showPreview } from "@/features/files/preview-store";
+import { imageDataUrl, useImageObjectUrl } from "@/lib/image-object-url";
 import { strings } from "@/lib/strings";
 import { fileIconForName, resolveFileRefPath } from "../file-ref";
 import { FileRefBase } from "../file-ref-actions";
@@ -79,23 +80,37 @@ export function SentImages({ images }: { images: readonly ImageContent[] }) {
       {images.map((img, i) => (
         // biome-ignore lint/suspicious/noArrayIndexKey: 列表只随消息整体替换，不会重排
         <li key={i} className="overflow-hidden rounded-[9px] ring-1 ring-tile-ring">
-          <button
-            type="button"
-            aria-label={t.open.replace("{name}", t.sentImage)}
-            onClick={() => setOpen(`data:${img.mimeType};base64,${img.data}`)}
-            className="block cursor-zoom-in outline-none focus-visible:ring-2 focus-visible:ring-accent"
-          >
-            {/* biome-ignore lint/performance/noImgElement: 静态导出，图片是消息里的 base64 */}
-            <img
-              src={`data:${img.mimeType};base64,${img.data}`}
-              alt={t.sentImage}
-              draggable={false}
-              className="block size-16 bg-tile object-cover"
-            />
-          </button>
+          <SentImage image={img} onOpen={() => setOpen(imageDataUrl(img))} />
         </li>
       ))}
       <ImageLightbox src={open} alt={t.sentImage} onClose={() => setOpen(null)} />
     </ul>
+  );
+}
+
+/** 一张缩略图：挂载后才解码成 Blob URL，异步解码，不把 base64 塞进 DOM 属性 */
+function SentImage({ image, onOpen }: { image: ImageContent; onOpen: () => void }) {
+  const src = useImageObjectUrl(image);
+  return (
+    <button
+      type="button"
+      aria-label={t.open.replace("{name}", t.sentImage)}
+      onClick={onOpen}
+      className="block cursor-zoom-in outline-none focus-visible:ring-2 focus-visible:ring-accent"
+    >
+      {src ? (
+        // biome-ignore lint/performance/noImgElement: 静态导出，图片是消息里的 base64 转成的 Blob URL
+        <img
+          src={src}
+          alt={t.sentImage}
+          draggable={false}
+          loading="lazy"
+          decoding="async"
+          className="block size-16 bg-tile object-cover"
+        />
+      ) : (
+        <span aria-hidden className="block size-16 bg-tile" />
+      )}
+    </button>
   );
 }

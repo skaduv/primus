@@ -61,6 +61,7 @@ import {
 import { ContextButton } from "./context-card";
 import type { ErrorActions } from "./error-card";
 import { FileRefBase } from "./file-ref-actions";
+import { HistorySkeleton } from "./history-skeleton";
 import { ThinkingIndicator } from "./message-content";
 import { type IndexItem, MessageIndex } from "./message-index";
 import { ModelPicker, withCoreCaps } from "./model-picker";
@@ -277,6 +278,7 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
     refreshModels,
     pendingModel,
     modelLocked,
+    historyLoading,
     connected,
     refreshStats,
     requestContextStats,
@@ -1053,6 +1055,8 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
                 />
               </div>
             )}
+            {/* 历史会话：历史消息到达前先显示骨架，不留白屏；出错时让位给错误提示 */}
+            {historyLoading && !error && state.messages.length === 0 && <HistorySkeleton />}
             {!welcomeLeaving &&
               turns.map((turn, ti) => {
                 const lastTurn = ti === turns.length - 1;

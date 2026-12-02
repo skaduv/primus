@@ -788,10 +788,20 @@ html.window-effects.solid-window body {
   animation: think-shimmer 2.6s linear infinite;
 }
 
+/*
+ * 打开历史会话时的加载骨架（history-skeleton.tsx）：整块一层透明度呼吸，提升为独立图层交给合成器，
+ * 不逐帧重绘；只在历史到达前的短暂时间里存在。
+ */
+.history-skeleton {
+  animation: text-pulse 1.8s ease-in-out infinite;
+  will-change: opacity;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .msg-in,
   .welcome-out,
   .text-pulse,
+  .history-skeleton,
   .shimmer-text,
   .step-in,
   .think-wave-dot {
