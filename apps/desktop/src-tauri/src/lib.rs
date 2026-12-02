@@ -32,6 +32,7 @@ mod rpc_bridge;
 mod scheduler;
 mod schedules;
 mod sealed_assets;
+mod sealed_cache;
 mod sealed_pipe;
 mod session_index;
 mod sessions;

@@ -4,6 +4,7 @@
 //! 1. 启动时以非可继承只读句柄打开 `frontend.pak`，流式校验整包 SHA-256 与构建期固化值一致；
 //! 2. 仅将路径哈希索引（`SHA-256(assetKey) -> 元数据 + 内联 <script> CSP 哈希`）解密驻留内存，
 //!    文件内容按 WebView2 请求实时定位读取、ChaCha20-Poly1305 验签解密并 Brotli 解压；
+//!    解密结果进有界内存缓存（`sealed_cache.rs`，单条 ≤ 2 MiB、总量 ≤ 24 MiB），同一文件不重复解密；
 //! 3. `csp_hashes` 只返回 `CspHash::Script`，绝不返回 `CspHash::Style`（防止破坏 `style-src 'unsafe-inline'`）；
 //! 4. 提供 `SealedAssetsHandle::release_lock()` 在触发热更新前释放只读文件锁，并在更新取消时支持自动重开。
 
@@ -12,11 +13,13 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use sha2::{Digest, Sha256};
 use tauri::utils::assets::{AssetKey, AssetsIter, CspHash};
+
+use crate::sealed_cache::PlainCache;
 
 const PAK_MAGIC: &[u8; 4] = b"PRFP";
 const PAK_VERSION: u32 = 1;
@@ -53,6 +56,8 @@ struct SealedAssetsInner {
     file: RwLock<Option<File>>,
     key: LessSafeKey,
     entries: HashMap<[u8; 32], SealedEntry>,
+    /// 解密后明文的有界缓存（sealed_cache.rs）：no-store 下重载与路由切换不再重复解密同一文件
+    cache: Mutex<PlainCache>,
 }
 
 /// 供 `Context::set_assets` 使用的密封前端资产提供者。
@@ -88,9 +93,15 @@ pub(crate) struct SealedAssetsHandle {
 
 impl SealedAssetsHandle {
     /// 释放 `frontend.pak` 的只读文件锁，允许 Windows Installer 无冲突替换文件。
+    /// 同时清空明文缓存：之后的读取都经重开时的整包 SHA-256 复核。
     pub(crate) fn release_lock(&self) {
         let mut guard = self.inner.file.write().unwrap_or_else(|e| e.into_inner());
         guard.take();
+        *self
+            .inner
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = PlainCache::default();
     }
 
     /// 更新取消或未进入安装流程时重新获取 `frontend.pak` 只读锁并复核整包 SHA-256。
@@ -182,6 +193,7 @@ impl SealedAssets {
             file: RwLock::new(Some(file)),
             key,
             entries,
+            cache: Mutex::new(PlainCache::default()),
         });
         let handle = SealedAssetsHandle {
             inner: Arc::clone(&inner),
@@ -246,7 +258,21 @@ impl<R: tauri::Runtime> tauri::Assets<R> for SealedAssets {
     fn get(&self, key: &AssetKey) -> Option<Cow<'_, [u8]>> {
         let key_hash: [u8; 32] = Sha256::digest(key.as_ref().as_bytes()).into();
         let entry = self.inner.entries.get(&key_hash)?;
+        let cached = self
+            .inner
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key_hash);
+        if let Some(plain) = cached {
+            return Some(Cow::Owned(plain.to_vec()));
+        }
         let plain = self.read_entry_bytes(&key_hash, entry)?;
+        self.inner
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key_hash, Arc::from(plain.as_slice()));
         Some(Cow::Owned(plain))
     }
 
@@ -592,7 +618,15 @@ mod tests {
             0
         );
 
-        // 释放只读锁后，若未退出继续访问可自动重开
+        // 再次读取命中缓存，内容一致
+        let cached_js = <SealedAssets as Assets<tauri::Wry>>::get(
+            &assets,
+            &AssetKey::from("/_next/static/chunks/app.js"),
+        )
+        .expect("app.js 应可再次读取");
+        assert_eq!(cached_js.as_ref(), js);
+
+        // 释放只读锁（同时清空缓存）后，若未退出继续访问可自动重开
         handle.release_lock();
         let got_again =
             <SealedAssets as Assets<tauri::Wry>>::get(&assets, &AssetKey::from("index.html"))

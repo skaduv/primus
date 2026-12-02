@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useRouter } from "next/navigation";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { setInspectorTab } from "@/features/changes/changes-store";
 import { showPreview, usePreviewStore } from "@/features/files/preview-store";
 import {
@@ -11,7 +11,7 @@ import {
 import { createMockPlatform } from "@/lib/platform/mock";
 import { strings } from "@/lib/strings";
 import { initialAppState, useAppStore } from "@/stores/app-store";
-import { AppShell } from "./app-shell";
+import { AppShell, inspectorPanel } from "./app-shell";
 
 function setViewport(width: number, height: number) {
   Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
@@ -40,6 +40,8 @@ function fakeWindowControls(): WindowControls {
 
 describe("主界面外壳", () => {
   const original = { width: window.innerWidth, height: window.innerHeight };
+  // 右栏按需加载：先预取，用例里同步渲染（与启动后空闲预取一致）
+  beforeAll(() => inspectorPanel.preload());
   beforeEach(() => {
     // 以下用例多数检查右栏：先展开它（默认收起，见下一条用例）
     useAppStore.setState({ ...initialAppState, inspectorPanelOpen: true });

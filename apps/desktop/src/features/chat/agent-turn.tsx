@@ -13,6 +13,7 @@ import {
 } from "@primus/protocol";
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { FileIcon, Icon, type IconName } from "@/components/icons";
+import { preloadable } from "@/lib/preloadable";
 import { strings } from "@/lib/strings";
 import { cn } from "@/lib/utils";
 import type { SessionState, TimelineContent, ToolRun } from "@/stores/session-store";
@@ -20,13 +21,24 @@ import { CopyButton, revealOnTurnHover } from "./copy-button";
 import { formatElapsed } from "./elapsed";
 import { type ErrorActions, ErrorCard, RetryNotice } from "./error-card";
 import { fileIconForName } from "./file-ref";
-import { ImageGenCard } from "./image-gen-card";
 import { MarkdownText } from "./message-content";
 import { PlanCard } from "./plan-card";
 import { SubagentGroup } from "./subagent-card";
 import { ElapsedTimer, ThinkingWave } from "./thinking-wave";
 import { WebTrail } from "./web-trail";
 import { Collapse, StepButton } from "./work-step";
+
+/**
+ * 图片生成卡片（含粒子动画）只在有出图调用的轮次出现：按需加载，主界面空闲时预取（preloadTurnExtras），
+ * 已加载时同步渲染
+ */
+const imageGenCard = preloadable(() => import("./image-gen-card").then((m) => m.ImageGenCard));
+const ImageGenCard = imageGenCard.Component;
+
+/** 预取时间线里按需加载的卡片 */
+export function preloadTurnExtras(): Promise<void> {
+  return imageGenCard.preload();
+}
 
 // 一轮回复（一条用户消息之后的全部助手消息与工具结果）按“工作过程 + 总结”展示：
 // 业界一般叫 Chain of Thought / 推理与工具调用分组（Vercel AI Elements 的 ChainOfThought、
