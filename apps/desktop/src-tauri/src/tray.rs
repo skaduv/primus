@@ -186,6 +186,11 @@ pub(crate) fn keep_in_tray_on_close(window: &tauri::WebviewWindow) -> bool {
             let _ = window.hide();
             return true;
         }
+        if schedules {
+            // 托盘没建成时不能隐藏：保留窗口，询问是否退出（退出后任务不再按时运行）
+            request_quit(window.app_handle());
+            return true;
+        }
         return false;
     }
     if TRAY_READY.load(Ordering::Acquire) {
@@ -208,10 +213,14 @@ fn request_quit(app: &AppHandle) {
         app.exit(0);
         return;
     }
-    let message = if running > 0 {
-        quit_confirm_message(running)
-    } else {
-        schedule_quit_message(schedules)
+    let message = match (running > 0, schedules > 0) {
+        (true, true) => format!(
+            "{}\n{}",
+            quit_confirm_message(running),
+            schedule_quit_message(schedules)
+        ),
+        (true, false) => quit_confirm_message(running),
+        _ => schedule_quit_message(schedules),
     };
     let handle = app.clone();
     app.dialog()

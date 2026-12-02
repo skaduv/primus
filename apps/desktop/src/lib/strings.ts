@@ -1627,6 +1627,8 @@ export const strings = {
     next: "下次",
     history: "运行记录",
     noRuns: "还没有运行记录",
+    runsLoading: "正在读取运行记录…",
+    runsFailed: "读取运行记录失败",
     openSession: "打开会话",
     enable: "启用",
     loadFailed: "读取定时任务失败",

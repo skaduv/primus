@@ -275,9 +275,9 @@ impl Scheduler {
             }
         };
         let before = state.last_due.len();
-        state
-            .last_due
-            .retain(|id, _| tasks.iter().any(|t| &t.id == id));
+        state.last_due.retain(|id, _| {
+            tasks.iter().any(|t| &t.id == id) || schedules::task_exists(&self.dir, id)
+        });
         let mut dirty = state.last_due.len() != before;
         let mut fire = Vec::new();
         for task in &tasks {
@@ -323,6 +323,8 @@ impl Scheduler {
 
     /// 没有任务在跑时取出队首开始运行；任务已删除或排队太久的跳过。
     fn pump(self: &Arc<Self>, app: &AppHandle) {
+        // 本次因暂时读不了而放到队尾的个数：全都读不了时停下，等下一轮
+        let mut deferred = 0usize;
         loop {
             // 取出队首并在同一次加锁内占住“运行中”：计时线程与运行线程同时调用时只会开始一个
             let next = {
@@ -351,14 +353,31 @@ impl Scheduler {
                     Some(reason.into()),
                 );
             };
-            let Some(task) = schedules::load_task(&self.dir, &next.task_id) else {
-                skip("任务已删除");
-                continue;
-            };
             if next.since.elapsed() > QUEUE_LIMIT {
                 skip("排队超过 30 分钟");
                 continue;
             }
+            let Some(task) = schedules::load_task(&self.dir, &next.task_id) else {
+                if schedules::task_exists(&self.dir, &next.task_id) {
+                    // 文件还在但暂时读不了：放到队尾，下一轮再试（仍受 30 分钟期限约束），不挡后面的任务
+                    let mut inner = lock(&self.inner);
+                    let stopped = inner.active.as_ref().is_some_and(|a| a.cancelled);
+                    inner.active = None;
+                    if !stopped {
+                        inner.queue.push_back(next);
+                        deferred += 1;
+                        if deferred >= inner.queue.len() {
+                            return;
+                        }
+                        continue;
+                    }
+                    drop(inner);
+                    skip("已停止");
+                    continue;
+                }
+                skip("任务已删除");
+                continue;
+            };
             if next.version.as_ref().is_some_and(|v| v != &task.updated_at) {
                 skip("排队期间任务已修改");
                 continue;

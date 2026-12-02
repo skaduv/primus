@@ -9,6 +9,7 @@
 import {
   SCHEDULE_TOOL,
   SCHEDULES_DIR_ENV,
+  type SchedulePermission,
   type ScheduleRun,
   type ScheduleTask,
 } from "@primus/protocol";
@@ -35,6 +36,7 @@ const TEXT = {
   ].join(""),
   snippet: "创建和管理定时任务",
   confirmTitle: "允许这个定时任务以「完全访问」运行？",
+  confirmOutsideTitle: "允许这个定时任务在其他工作区运行？",
   unavailable: "定时任务不可用（缺少数据目录）",
   noUi: "需要用户确认，但当前没有可以确认的界面",
   declined: "用户没有同意，任务未保存",
@@ -158,7 +160,14 @@ export function createSchedule(deps: ScheduleDeps = { env: process.env, now: () 
     return dir ? new ScheduleStore(dir) : undefined;
   };
 
-  async function confirmFull(
+  const MODE_TEXT: Record<SchedulePermission, string> = {
+    full: "到点后无人值守运行，可直接修改文件、执行命令、联网，不会再询问。",
+    edit: "到点后无人值守运行，可读写该工作区内的文件、联网，需要询问的操作会被拒绝。",
+    ask: "到点后无人值守运行，可读取该工作区内的文件、联网，需要询问的操作会被拒绝。",
+  };
+
+  /** 请用户确认：完全访问，或工作区不是当前会话的目录。确认框展示完整提示词（按完整内容执行）。 */
+  async function confirmTask(
     task: ScheduleTask,
     ctx: ScheduleCtx | undefined,
   ): Promise<string | undefined> {
@@ -166,11 +175,12 @@ export function createSchedule(deps: ScheduleDeps = { env: process.env, now: () 
     const message = [
       `「${task.name}」${describeSpec(task.schedule)}`,
       `工作区：${task.workspace || "闲聊目录"}`,
-      "到点后无人值守运行，可直接修改文件、执行命令、联网，不会再询问。",
+      MODE_TEXT[task.permissionMode],
       "",
-      task.prompt.length > 400 ? `${task.prompt.slice(0, 400)}…` : task.prompt,
+      task.prompt,
     ].join("\n");
-    const yes = await ctx.ui.confirm(TEXT.confirmTitle, message, { signal: ctx.signal });
+    const title = task.permissionMode === "full" ? TEXT.confirmTitle : TEXT.confirmOutsideTitle;
+    const yes = await ctx.ui.confirm(title, message, { signal: ctx.signal });
     return yes ? undefined : TEXT.declined;
   }
 
@@ -221,8 +231,10 @@ export function createSchedule(deps: ScheduleDeps = { env: process.env, now: () 
             createdAt: now.toISOString(),
             updatedAt: now.toISOString(),
           };
-          if (task.permissionMode === "full") {
-            const refused = await confirmFull(task, ctx);
+          // 工作区不是当前会话目录时也要确认：否则可绕过交互会话里对工作区外读写的询问
+          const outside = task.workspace !== "" && task.workspace !== cwd;
+          if (task.permissionMode === "full" || outside) {
+            const refused = await confirmTask(task, ctx);
             if (refused) return fail(refused);
             if (expired(task)) return fail("单次任务的时间在确认期间已经过去");
           }
@@ -249,20 +261,25 @@ export function createSchedule(deps: ScheduleDeps = { env: process.env, now: () 
             enabled: typeof params.enabled === "boolean" ? params.enabled : old.enabled,
             updatedAt: now.toISOString(),
           };
+          const cwd = ctx?.cwd ?? "";
           const risky =
-            task.permissionMode === "full" &&
-            (old.permissionMode !== "full" ||
-              task.prompt !== old.prompt ||
-              task.workspace !== old.workspace);
+            (task.permissionMode === "full" &&
+              (old.permissionMode !== "full" ||
+                task.prompt !== old.prompt ||
+                task.workspace !== old.workspace)) ||
+            // 在当前会话目录之外的任务：改工作区、提示词或权限都要确认（确认框按新权限说明）
+            (task.workspace !== "" &&
+              task.workspace !== cwd &&
+              (task.workspace !== old.workspace ||
+                task.prompt !== old.prompt ||
+                task.permissionMode !== old.permissionMode));
           if (risky) {
-            const refused = await confirmFull(task, ctx);
+            const refused = await confirmTask(task, ctx);
             if (refused) return fail(refused);
-            // 等确认期间任务可能已在别处被修改、停用或删除：不覆盖
-            if (JSON.stringify(store.get(old.id)) !== JSON.stringify(old))
-              return fail("确认期间任务已被修改或删除，请重新查看后再改");
             if (expired(task)) return fail("单次任务的时间在确认期间已经过去");
           }
-          store.save(task);
+          // 读出之后任务可能已在别处（设置页、确认期间）被修改、停用或删除：不覆盖
+          if (!store.saveIf(task, old)) return fail("任务刚在别处被修改或删除，请重新查看后再改");
           return ok(`已更新定时任务：\n${describeTask(task)}`, { task });
         }
         case "delete": {

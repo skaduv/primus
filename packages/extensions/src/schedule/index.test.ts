@@ -38,7 +38,7 @@ const make = () =>
 const uiCtx = (answer: boolean) => ({
   cwd: ws,
   hasUI: true,
-  ui: { confirm: vi.fn(async () => answer) },
+  ui: { confirm: vi.fn(async (_title: string, _message: string, _opts?: unknown) => answer) },
 });
 
 describe("parseSpec", () => {
@@ -139,6 +139,52 @@ describe("schedule 工具", () => {
     expect(isError(r)).toBe(false);
     expect(ctx.ui.confirm).not.toHaveBeenCalled();
     expect(new ScheduleStore(dir).list()[0]?.workspace).toBe("");
+  });
+
+  it("工作区不是当前目录时，非完全访问也要确认；确认框展示完整提示词", async () => {
+    const s = make();
+    const other = join(root, "other");
+    mkdirSync(other);
+    const prompt = `${"无害".repeat(300)}末尾的指令`;
+    const ctx = uiCtx(false);
+    const r = await s.run(
+      {
+        action: "create",
+        name: "x",
+        prompt,
+        workspace: other,
+        schedule: { kind: "interval", minutes: 30 },
+        permissionMode: "ask",
+      },
+      ctx,
+    );
+    expect(isError(r)).toBe(true);
+    expect(ctx.ui.confirm).toHaveBeenCalledOnce();
+    expect(ctx.ui.confirm.mock.calls[0]?.[1]).toContain("末尾的指令");
+    expect(new ScheduleStore(dir).list()).toHaveLength(0);
+  });
+
+  it("工作区外的任务提升权限也要确认", async () => {
+    const s = make();
+    const other = join(root, "other");
+    mkdirSync(other);
+    const args = {
+      action: "create",
+      name: "x",
+      prompt: "y",
+      workspace: other,
+      schedule: { kind: "interval", minutes: 30 },
+      permissionMode: "ask",
+    } as const;
+    expect(isError(await s.run(args, uiCtx(true)))).toBe(false);
+    const id = new ScheduleStore(dir).list()[0]?.id;
+    const c1 = uiCtx(false);
+    expect(isError(await s.run({ action: "update", id, permissionMode: "edit" }, c1))).toBe(true);
+    expect(c1.ui.confirm).toHaveBeenCalledOnce();
+    expect(new ScheduleStore(dir).get(id ?? "")?.permissionMode).toBe("ask");
+    const c2 = uiCtx(true);
+    expect(isError(await s.run({ action: "update", id, name: "z" }, c2))).toBe(false);
+    expect(c2.ui.confirm).not.toHaveBeenCalled();
   });
 
   it("update：改成完全访问或改完全访问任务的提示词要确认，只改名字不确认", async () => {

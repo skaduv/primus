@@ -177,6 +177,16 @@ export class ScheduleStore {
     writeAtomic(this.fileOf(task.id, "json"), `${JSON.stringify(task, null, 2)}\n`);
   }
 
+  /**
+   * 磁盘上的任务仍与 `expected` 完全相同时才保存，返回是否保存：不覆盖别处刚存的修改，
+   * 也不复活已删的任务。比较与写入之间不加跨进程锁（窗口极小，见 ADR 0030）。
+   */
+  saveIf(task: ScheduleTask, expected: ScheduleTask): boolean {
+    if (JSON.stringify(this.get(expected.id)) !== JSON.stringify(expected)) return false;
+    this.save(task);
+    return true;
+  }
+
   delete(id: string): boolean {
     const file = this.fileOf(id, "json");
     // 目录是链接时不删（否则会删到链接目标里的文件）

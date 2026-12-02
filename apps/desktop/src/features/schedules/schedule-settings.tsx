@@ -57,6 +57,9 @@ export function formatTime(iso: string): string {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+/** 工作区选项里“闲聊目录”的值：Radix Select 不接受空字符串，草稿里仍存 "" */
+const CHAT_DIR = "__chat_dir__";
+
 /** `<input type="datetime-local">` 的值（本地时间） */
 function toLocalInput(iso: string): string {
   const d = new Date(iso);
@@ -79,7 +82,13 @@ interface Draft {
   model: string;
   enabled: boolean;
   /** 打开编辑时的权限与内容：完全访问只有在新建、改成完全访问或改了内容时才要再次确认 */
-  original?: { permissionMode: SchedulePermission; prompt: string; workspace: string };
+  original?: {
+    permissionMode: SchedulePermission;
+    prompt: string;
+    workspace: string;
+    /** 单次任务原来的完整时刻（含秒）：没改时间时原样保存，不截到整分钟 */
+    at?: string;
+  };
 }
 
 function emptyDraft(workspace: string): Draft {
@@ -119,6 +128,7 @@ function draftOf(item: ScheduleItem): Draft {
       permissionMode: task.permissionMode,
       prompt: task.prompt,
       workspace: task.workspace,
+      ...(s.kind === "once" ? { at: s.at } : {}),
     },
   };
 }
@@ -126,6 +136,8 @@ function draftOf(item: ScheduleItem): Draft {
 function specOf(d: Draft): ScheduleSpec {
   if (d.kind === "daily") return { kind: "daily", time: d.time, weekdays: d.weekdays };
   if (d.kind === "interval") return { kind: "interval", minutes: d.minutes };
+  const orig = d.original?.at;
+  if (orig && d.at === toLocalInput(orig)) return { kind: "once", at: orig };
   const at = new Date(d.at);
   return { kind: "once", at: Number.isNaN(at.getTime()) ? d.at : at.toISOString() };
 }
@@ -152,7 +164,12 @@ export function ScheduleSettings() {
     setDraft(d);
   };
   const [expanded, setExpanded] = useState<string | null>(null);
-  const [runs, setRuns] = useState<ScheduleRun[]>([]);
+  /** 运行记录连同所属任务：只显示当前展开任务的记录 */
+  const [runs, setRuns] = useState<{
+    id: string;
+    list: ScheduleRun[] | null;
+    failed: boolean;
+  } | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
   /** 每次重新拉取任务列表加一：展开的运行记录随之刷新 */
   const [version, setVersion] = useState(0);
@@ -194,12 +211,18 @@ export function ScheduleSettings() {
   useEffect(() => {
     if (!expanded || version < 0) return;
     let active = true;
+    const id = expanded;
+    // 换了任务先显示读取中；同一任务刷新时保留旧记录
+    setRuns((prev) => (prev?.id === id ? prev : { id, list: null, failed: false }));
     void getPlatform()
-      .then((p) => p.scheduleRuns(expanded))
+      .then((p) => p.scheduleRuns(id))
       .then((list) => {
-        if (active) setRuns(list.slice(0, 10));
+        if (active) setRuns({ id, list: list.slice(0, 10), failed: false });
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active)
+          setRuns((prev) => ({ id, list: prev?.id === id ? prev.list : null, failed: true }));
+      });
     return () => {
       active = false;
     };
@@ -345,10 +368,14 @@ export function ScheduleSettings() {
                 </Row>
                 {expanded === task.id && (
                   <ul className="flex flex-col gap-1 px-4 pb-3.5 pl-[60px] text-xs text-muted">
-                    {runs.length === 0 ? (
+                    {runs?.id !== task.id || (runs.list === null && !runs.failed) ? (
+                      <li>{t.runsLoading}</li>
+                    ) : runs.list === null || runs.failed ? (
+                      <li>{t.runsFailed}</li>
+                    ) : runs.list.length === 0 ? (
                       <li>{t.noRuns}</li>
                     ) : (
-                      runs.map((run) => (
+                      runs.list.map((run) => (
                         <li key={run.runId} className="flex min-w-0 items-baseline gap-2">
                           <span className="shrink-0 tabular-nums">{formatTime(run.due)}</span>
                           <span
@@ -414,7 +441,7 @@ function ScheduleEditor({
     draft.name.trim() !== "" && draft.prompt.trim() !== "" && (!mustAck || ack) && !saving;
 
   const workspaceOptions = [
-    { value: "", label: f.chatDir },
+    { value: CHAT_DIR, label: f.chatDir },
     ...workspaces.map((w) => ({ value: w.path, label: w.name || w.path })),
     ...(draft.workspace && !workspaces.some((w) => w.path === draft.workspace)
       ? [{ value: draft.workspace, label: draft.workspace }]
@@ -471,8 +498,8 @@ function ScheduleEditor({
         <Row label={f.workspace}>
           <SettingsSelect
             aria-label={f.workspace}
-            value={draft.workspace}
-            onValueChange={(value) => set({ workspace: value })}
+            value={draft.workspace || CHAT_DIR}
+            onValueChange={(value) => set({ workspace: value === CHAT_DIR ? "" : value })}
             options={workspaceOptions}
           />
         </Row>

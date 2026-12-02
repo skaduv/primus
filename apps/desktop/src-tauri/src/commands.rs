@@ -1279,7 +1279,15 @@ pub(crate) fn schedule_save(
     // 单次任务只在时间改动过时检查是否已过去（只改名字不因时间已过而失败）
     let check_past = old.as_ref().is_none_or(|t| t.schedule != task.schedule);
     schedules::validate(&task, check_past.then_some(now))?;
-    schedules::save_task(dir, &task).map_err(|e| format!("保存定时任务失败：{e}"))?;
+    let saved = match &old {
+        // 读出之后别处又改过（AI 工具或另一处设置）：不覆盖
+        Some(old) => schedules::save_task_if(dir, &task, old),
+        None => schedules::save_task(dir, &task).map(|()| true),
+    }
+    .map_err(|e| format!("保存定时任务失败：{e}"))?;
+    if !saved {
+        return Err("任务刚在别处被修改或删除，请刷新后重试".into());
+    }
     scheduler.changed();
     Ok(task)
 }
@@ -1302,13 +1310,20 @@ pub(crate) fn schedule_set_enabled(
     id: String,
     enabled: bool,
 ) -> Result<(), String> {
+    use crate::schedules;
     let dir = scheduler.dir();
-    let mut task = crate::schedules::load_task(dir, &id).ok_or("找不到这个定时任务")?;
-    task.enabled = enabled;
-    task.updated_at = crate::schedules::iso(chrono::Utc::now().timestamp_millis());
-    crate::schedules::save_task(dir, &task).map_err(|e| e.to_string())?;
-    scheduler.changed();
-    Ok(())
+    // 读出—改启用—带版本写回；中间被别处改过就重读再改，不覆盖别人的修改
+    for _ in 0..3 {
+        let expected = schedules::load_task(dir, &id).ok_or("找不到这个定时任务")?;
+        let mut task = expected.clone();
+        task.enabled = enabled;
+        task.updated_at = schedules::iso(chrono::Utc::now().timestamp_millis());
+        if schedules::save_task_if(dir, &task, &expected).map_err(|e| e.to_string())? {
+            scheduler.changed();
+            return Ok(());
+        }
+    }
+    Err("任务正在被别处修改，请稍后再试".into())
 }
 
 /// 立即运行一次。

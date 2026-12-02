@@ -396,6 +396,24 @@ pub(crate) fn load_task(dir: &Path, id: &str) -> Option<Task> {
     (task.id == id && validate(&task, None).is_ok()).then_some(task)
 }
 
+/// 任务文件是否还在（读不了、内容不合法、查不了元数据都算在，只有确定不存在才算删了）：用来区分“已删除”与“暂时读不了”。
+pub(crate) fn task_exists(dir: &Path, id: &str) -> bool {
+    task_file(dir, id).is_some_and(
+        |f| !matches!(fs::symlink_metadata(f), Err(e) if e.kind() == io::ErrorKind::NotFound),
+    )
+}
+
+/// 磁盘上的任务仍与 `expected` 完全相同时才保存，返回是否保存；被改过或已删除时不覆盖。
+/// 用于“读出—修改—写回”，避免把别处（设置页或 AI 工具）刚存的修改覆盖回旧内容、或复活已删的任务。
+/// 比较与写入之间不加跨进程锁：两处在同一瞬间改同一个任务的窗口极小，不值得引入锁文件（ADR 0030）。
+pub(crate) fn save_task_if(dir: &Path, task: &Task, expected: &Task) -> io::Result<bool> {
+    let same = load_task(dir, &task.id).is_some_and(|cur| &cur == expected);
+    if same {
+        save_task(dir, task)?;
+    }
+    Ok(same)
+}
+
 pub(crate) fn save_task(dir: &Path, task: &Task) -> io::Result<()> {
     ensure_dir(dir)?;
     let file = task_file(dir, &task.id).ok_or_else(|| io::Error::other("无效的任务 id"))?;
@@ -732,6 +750,17 @@ mod tests {
         let t = task(Spec::Interval { minutes: 30 });
         save_task(&dir, &t).unwrap();
         assert_eq!(load_tasks(&dir), vec![t.clone()]);
+        // 带快照保存：磁盘上已被改过就不覆盖
+        let mut renamed = t.clone();
+        renamed.name = "改名".into();
+        let mut stale = t.clone();
+        stale.enabled = false;
+        assert!(save_task_if(&dir, &renamed, &t).unwrap());
+        assert!(!save_task_if(&dir, &stale, &t).unwrap());
+        assert_eq!(load_task(&dir, &t.id), Some(renamed));
+        save_task(&dir, &t).unwrap();
+        assert!(task_exists(&dir, &t.id));
+        assert!(!task_exists(&dir, "t_00000000"));
         // 不合法的文件跳过
         fs::write(dir.join("t_zzzzzzzz.json"), "{").unwrap();
         fs::write(dir.join("notes.json"), "{}").unwrap();
