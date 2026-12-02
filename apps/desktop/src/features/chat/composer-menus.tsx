@@ -89,6 +89,10 @@ export function WorkspacePicker({
     },
     [],
   );
+  // 列表请求序号：移除成功后作废它之前发出的列表请求，晚到的旧列表不会把已移除的行带回来
+  const listSeq = useRef(0);
+  // 正在打开的路径：打开请求在途时不允许移除同一路径，避免选中后信任记录又被删掉
+  const opening = useRef<string | null>(null);
   const canPick = useCanPickFiles();
   // 菜单内显示（菜单仍开着时），同时交给外层显示（选择后菜单已关闭）
   const fail = (message: string) => {
@@ -100,14 +104,20 @@ export function WorkspacePicker({
     if (!open) return;
     setQuery("");
     setError(null);
+    const seq = ++listSeq.current;
     getPlatform()
       .then((p) => p.workspaceList())
-      .then(setItems)
-      .catch((e) => setError(failure(t.workspaceListFailed, e)));
+      .then((list) => {
+        if (seq === listSeq.current) setItems(list);
+      })
+      .catch((e) => {
+        if (seq === listSeq.current) setError(failure(t.workspaceListFailed, e));
+      });
   };
 
   const open = (path: string) => {
     const seq = ++openSeq.current;
+    opening.current = path;
     return getPlatform()
       .then((p) => p.workspaceOpen(path))
       .then((ws) => {
@@ -119,18 +129,24 @@ export function WorkspacePicker({
       })
       .catch((e) => {
         if (seq === openSeq.current) fail(failure(t.workspaceOpenFailed, e));
+      })
+      .finally(() => {
+        if (seq === openSeq.current) opening.current = null;
       });
   };
 
   // 只从最近列表移除记录（连同信任状态），不删目录；当前工作区不提供移除，避免界面与薄壳的信任状态不一致
-  const remove = (path: string) =>
-    getPlatform()
+  const remove = (path: string) => {
+    if (opening.current === path) return Promise.resolve();
+    return getPlatform()
       .then((p) => p.workspaceRemove(path))
       .then(() => {
+        listSeq.current++;
         setError(null);
         setItems((list) => list.filter((w) => w.path !== path));
       })
       .catch((e) => setError(failure(t.workspaceRemoveFailed, e)));
+  };
 
   const browse = () =>
     getPlatform()

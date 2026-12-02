@@ -72,6 +72,33 @@ describe("工作区选择器", () => {
     await waitFor(() => expect(workspaceRemove).toHaveBeenCalledWith(B.path));
   });
 
+  it("打开请求在途时不能移除同一工作区", async () => {
+    const base = createMockPlatform();
+    const workspaceRemove = vi.fn(async (_path: string) => {});
+    setPlatformForTesting({
+      ...base,
+      workspaceList: async () => [A, B],
+      workspaceRemove,
+      workspaceOpen: () => new Promise<WorkspaceInfo>(() => {}),
+    });
+    render(
+      <WorkspacePicker current={null} onPicked={() => {}}>
+        <button type="button">工作区</button>
+      </WorkspacePicker>,
+    );
+    const trigger = screen.getByRole("button", { name: "工作区" });
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: /xunjian/ }));
+    await waitFor(() => expect(screen.queryByRole("menuitem", { name: /xunjian/ })).toBeNull());
+
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    await screen.findByRole("menuitem", { name: /xunjian/ });
+    fireEvent.click(removeButton("xunjian") as HTMLElement);
+    fireEvent.click(removeButton("tihu") as HTMLElement);
+    await waitFor(() => expect(workspaceRemove).toHaveBeenCalledWith(A.path));
+    expect(workspaceRemove).not.toHaveBeenCalledWith(B.path);
+  });
+
   it("移除失败时提示原因并保留该行", async () => {
     const base = createMockPlatform();
     setPlatformForTesting({
