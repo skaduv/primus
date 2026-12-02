@@ -466,7 +466,11 @@ export function useChatSession(options: ChatSessionOptions = {}): ChatSession {
       if (!disposed.current) optionsRef.current.onOpening?.(false);
     });
     // 连接建好即完成；在那之前打开失败则以同一错误失败
-    connecting.current = Promise.race([connected, opening.current]);
+    const race = Promise.race([connected, opening.current]);
+    // 新会话不经 ensureConnected 等它：单独观察拒绝，免得打开失败时多出一个未处理的拒绝；
+    // connecting 仍是原来的 Promise，等历史的调用方照样收到连接错误
+    race.catch(() => {});
+    connecting.current = race;
     return opening.current;
   }, [enqueue, setError, clearError, syncUnresponsive, applySession, fail, requestContextStats]);
 
