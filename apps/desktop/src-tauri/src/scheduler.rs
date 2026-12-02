@@ -364,13 +364,7 @@ impl Scheduler {
             outcome.session_file.clone(),
             summary.clone(),
         );
-        notify(
-            app,
-            task,
-            title,
-            summary.as_deref().unwrap_or(""),
-            outcome.session_file.as_deref(),
-        );
+        notify(app, task, title, summary.as_deref().unwrap_or(""), run_id);
     }
 
     fn run_session(&self, app: &AppHandle, task: &Task) -> Outcome {
