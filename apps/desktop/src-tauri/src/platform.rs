@@ -105,11 +105,18 @@ pub(crate) struct AceEntry {
     pub sid: Vec<u8>,
 }
 
-/// CREATOR OWNER / CREATOR GROUP / CREATOR OWNER SERVER / CREATOR GROUP SERVER（S-1-3-0 ~ S-1-3-3）：
-/// 继承到子项时换成实际的所有者 / 组，无法按 SID 对应。
+/// CREATOR OWNER / CREATOR GROUP / CREATOR OWNER SERVER / CREATOR GROUP SERVER（S-1-3-0 ~ S-1-3-3）
+/// 继承到子项时换成子项的实际所有者 / 主要组：返回对应的子项 SID，其他 SID 返回 `None`
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn is_creator_sid(sid: &[u8]) -> bool {
-    sid.len() == 12 && sid[..8] == [1, 1, 0, 0, 0, 0, 0, 3] && sid[8] < 4 && sid[9..] == [0, 0, 0]
+fn creator_target<'a>(sid: &[u8], owner: &'a [u8], group: &'a [u8]) -> Option<&'a [u8]> {
+    if sid.len() != 12 || sid[..8] != [1, 1, 0, 0, 0, 0, 0, 3] || sid[9..] != [0, 0, 0] {
+        return None;
+    }
+    match sid[8] {
+        0 | 2 => Some(owner),
+        1 | 3 => Some(group),
+        _ => None,
+    }
 }
 
 /// `ACCESS_DENIED_ACE_TYPE`（winnt.h）
@@ -124,27 +131,36 @@ const ADMINISTRATORS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20,
 /// （类型与受托人 SID 相同；掩码会因通用权限映射与仅继承拆分而不同，不比）。不能解释的就是同卷移入时保留下来的
 /// 过期继承 ACE（Windows 同卷移动保留原权限，例如原位置给 Users / Everyone 的权限）：根 DACL 仍然匹配，
 /// 需要在根上重设受保护 DACL、向子树重新传播来清除。显式 ACE（用户或其他程序自行添加的）不在此列，
-/// 与重设时的传播行为一致（传播不覆盖显式 ACE，其下级照常继承它们）。上级有 CREATOR 类 ACE 时无法对应，按可解释处理。
-/// 不放宽访问的继承 ACE 不算过期：拒绝 ACE，以及给 Administrators 的允许 ACE（管理员本可取得所有权；
-/// 从用户 `%TEMP%` 等位置改名移入的文件都带它，算作过期会让每次启动都重新传播）。
+/// 与重设时的传播行为一致（传播不覆盖显式 ACE，其下级照常继承它们）。
+/// - `child` 为 `None` 表示 NULL DACL（任何人完全访问，不同于空 DACL）：未受保护的子项有它一定要重设；
+/// - 上级的 CREATOR 类 ACE 只解释子项上对应的实际所有者 / 主要组（`owner` / `group`）与其仅继承副本；
+/// - 不放宽访问的继承 ACE 不算过期：拒绝 ACE，以及给 Administrators 的允许 ACE（管理员本可取得所有权；
+///   从用户 `%TEMP%` 等位置改名移入的文件都带它，算作过期会让每次启动都重新传播）。
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub(crate) fn inherited_aces_explained(parent: &[AceEntry], child: &[AceEntry]) -> bool {
-    const INHERITABLE: u8 = ACE_FLAGS_INHERITABLE;
+pub(crate) fn inherited_aces_explained(
+    parent: &[AceEntry],
+    child: Option<&[AceEntry]>,
+    owner: &[u8],
+    group: &[u8],
+) -> bool {
+    let Some(child) = child else {
+        return false;
+    };
     let inheritable: Vec<&AceEntry> = parent
         .iter()
-        .filter(|a| a.flags & INHERITABLE != 0)
+        .filter(|a| a.flags & ACE_FLAGS_INHERITABLE != 0)
         .collect();
-    if inheritable.iter().any(|a| is_creator_sid(&a.sid)) {
-        return true;
-    }
     child
         .iter()
         .filter(|c| c.flags & ACE_FLAG_INHERITED != 0)
         .filter(|c| c.ace_type != ACE_TYPE_DENIED && c.sid != ADMINISTRATORS_SID)
         .all(|c| {
-            inheritable
-                .iter()
-                .any(|p| p.ace_type == c.ace_type && p.sid == c.sid)
+            inheritable.iter().any(|p| {
+                p.ace_type == c.ace_type
+                    && (p.sid == c.sid
+                        || creator_target(&p.sid, owner, group)
+                            .is_some_and(|t| !t.is_empty() && t == c.sid.as_slice()))
+            })
         })
 }
 
@@ -423,10 +439,10 @@ mod windows_impl {
     };
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
-        EqualSid, GetAce, GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation,
-        InitializeSecurityDescriptor, NO_INHERITANCE, OWNER_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
+        EqualSid, GROUP_SECURITY_INFORMATION, GetAce, GetLengthSid, GetSecurityDescriptorControl,
+        GetTokenInformation, InitializeSecurityDescriptor, NO_INHERITANCE,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
         SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetSecurityDescriptorControl,
         SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser,
         WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinBuiltinUsersSid,
@@ -1072,6 +1088,10 @@ mod windows_impl {
         let (_sd, _, dacl) = get_security(&root, DACL_SECURITY_INFORMATION)?;
         let root_aces = ace_entries(dacl)?;
         drop(root);
+        let Some(root_aces) = root_aces else {
+            // 根是 NULL DACL：secure_user_dir 本应已纠正，这里直接重设
+            return secure_user_dir_with(dir, true);
+        };
         let Some(stale) = find_stale_inheritance(dir, &root_aces, 0)? else {
             return Ok(());
         };
@@ -1113,14 +1133,20 @@ mod windows_impl {
             }
             let path = entry.path();
             // 受保护（不继承上级，传播也不改它及其下级）、被占用、无权读取：跳过，不进入
-            let Ok(Some(aces)) = inheritable_dacl(&path) else {
+            let Ok(Some(child)) = inheritable_dacl(&path) else {
                 continue;
             };
-            if !super::inherited_aces_explained(parent, &aces) {
+            if !super::inherited_aces_explained(
+                parent,
+                child.aces.as_deref(),
+                &child.owner,
+                &child.group,
+            ) {
                 return Ok(Some(path));
             }
             if meta.is_dir()
-                && let Some(found) = find_stale_inheritance(&path, &aces, depth + 1)?
+                && let Some(aces) = &child.aces
+                && let Some(found) = find_stale_inheritance(&path, aces, depth + 1)?
             {
                 return Ok(Some(found));
             }
@@ -1128,8 +1154,15 @@ mod windows_impl {
         Ok(None)
     }
 
-    /// 一个子项的 DACL 摘要；DACL 受保护时返回 `None`
-    fn inheritable_dacl(path: &Path) -> io::Result<Option<Vec<super::AceEntry>>> {
+    /// 子项的 DACL 摘要（`None` 为 NULL DACL）与所有者、主要组 SID（解释上级的 CREATOR 类 ACE 用）
+    struct ChildSecurity {
+        aces: Option<Vec<super::AceEntry>>,
+        owner: Vec<u8>,
+        group: Vec<u8>,
+    }
+
+    /// 一个子项的安全信息；DACL 受保护时返回 `None`
+    fn inheritable_dacl(path: &Path) -> io::Result<Option<ChildSecurity>> {
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
         // std 的打开处理长路径；只要 READ_CONTROL，不跟随重解析点，共享全部访问不妨碍 Core
@@ -1138,17 +1171,52 @@ mod windows_impl {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        let (sd, _, dacl) = get_security_raw(file.as_raw_handle(), DACL_SECURITY_INFORMATION)?;
+        let mut owner: PSID = null_mut();
+        let mut group: PSID = null_mut();
+        let mut dacl: *mut ACL = null_mut();
+        let mut sd = null_mut();
+        // SAFETY: 输出参数指向有效局部变量；安全描述符由 LocalFree 释放
+        let code = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                &mut group,
+                &mut dacl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if code != ERROR_SUCCESS {
+            return Err(win32_err(code));
+        }
+        let sd = LocalBox(sd);
         if dacl_protected(sd.0)? {
             return Ok(None);
         }
-        Ok(Some(ace_entries(dacl)?))
+        Ok(Some(ChildSecurity {
+            aces: ace_entries(dacl)?,
+            owner: sid_bytes(owner),
+            group: sid_bytes(group),
+        }))
     }
 
-    /// DACL 中各 ACE 的类型、标志与 SID（NULL DACL 为空表）
-    fn ace_entries(dacl: *mut ACL) -> io::Result<Vec<super::AceEntry>> {
+    /// SID 的原始字节（空指针为空）
+    fn sid_bytes(sid: PSID) -> Vec<u8> {
+        if sid.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: sid 指向有效 SID（来自安全描述符或 ACE 内部）
+        let len = unsafe { GetLengthSid(sid) } as usize;
+        // SAFETY: SID 占 len 字节
+        unsafe { std::slice::from_raw_parts(sid as *const u8, len) }.to_vec()
+    }
+
+    /// DACL 中各 ACE 的类型、标志与 SID；NULL DACL（任何人完全访问，不同于空 DACL）返回 `None`
+    fn ace_entries(dacl: *mut ACL) -> io::Result<Option<Vec<super::AceEntry>>> {
         if dacl.is_null() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         // SAFETY: dacl 非空且指向有效的安全描述符内部
         let count = unsafe { (*dacl).AceCount };
@@ -1168,11 +1236,7 @@ mod windows_impl {
                 // 允许与拒绝 ACE 布局相同：Header、Mask，SID 从 SidStart 开始
                 let allowed = ace as *const ACCESS_ALLOWED_ACE;
                 // SAFETY: 见上
-                let psid = unsafe { std::ptr::addr_of!((*allowed).SidStart) as PSID };
-                // SAFETY: psid 指向 ACE 内的有效 SID
-                let len = unsafe { GetLengthSid(psid) } as usize;
-                // SAFETY: SID 占 len 字节，位于 ACE 内
-                unsafe { std::slice::from_raw_parts(psid as *const u8, len) }.to_vec()
+                sid_bytes(unsafe { std::ptr::addr_of!((*allowed).SidStart) as PSID })
             } else {
                 Vec::new()
             };
@@ -1182,7 +1246,7 @@ mod windows_impl {
                 sid,
             });
         }
-        Ok(aces)
+        Ok(Some(aces))
     }
 
     /// 在现有 DACL 上为 Users 组追加可继承的“修改”权限（等价 icacls `(OI)(CI)M`，与 MSI 的 data 授权一致）。
@@ -1973,6 +2037,11 @@ mod tests {
         let system = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
         let user = [1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 7, 0, 0, 0];
         let users = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 2, 0, 0];
+        // 子项所有者为当前用户；主要组示意
+        let group = [1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 2, 0, 0];
+        let ok = |parent: &[AceEntry], child: &[AceEntry]| {
+            inherited_aces_explained(parent, Some(child), &user, &group)
+        };
         let root = [
             entry(0, ACE_FLAGS_INHERITABLE, &user),
             entry(0, ACE_FLAGS_INHERITABLE, &system),
@@ -1982,13 +2051,10 @@ mod tests {
             entry(0, ACE_FLAGS_INHERITABLE | ACE_FLAG_INHERITED, &user),
             entry(0, ACE_FLAGS_INHERITABLE | ACE_FLAG_INHERITED, &system),
         ];
-        assert!(inherited_aces_explained(&root, &dir));
-        assert!(inherited_aces_explained(
-            &root,
-            &[entry(0, ACE_FLAG_INHERITED, &user)]
-        ));
+        assert!(ok(&root, &dir));
+        assert!(ok(&root, &[entry(0, ACE_FLAG_INHERITED, &user)]));
         // 用户自己加的显式 ACE 不算过期
-        assert!(inherited_aces_explained(
+        assert!(ok(
             &root,
             &[entry(0, ACE_FLAG_INHERITED, &user), entry(0, 0, &users)]
         ));
@@ -1997,18 +2063,15 @@ mod tests {
             entry(0, ACE_FLAGS_INHERITABLE | ACE_FLAG_INHERITED, &user),
             entry(0, ACE_FLAGS_INHERITABLE | ACE_FLAG_INHERITED, &users),
         ];
-        assert!(!inherited_aces_explained(&root, &moved));
+        assert!(!ok(&root, &moved));
         // 继承来的拒绝 ACE、给 Administrators 的允许 ACE 不放宽访问（例如从 %TEMP% 改名移入），不算过期
-        assert!(inherited_aces_explained(
-            &root,
-            &[entry(1, ACE_FLAG_INHERITED, &users)]
-        ));
-        assert!(inherited_aces_explained(
+        assert!(ok(&root, &[entry(1, ACE_FLAG_INHERITED, &users)]));
+        assert!(ok(
             &root,
             &[entry(0, ACE_FLAG_INHERITED, &ADMINISTRATORS_SID)]
         ));
         // Everyone（S-1-1-0）不是
-        assert!(!inherited_aces_explained(
+        assert!(!ok(
             &root,
             &[entry(
                 0,
@@ -2021,29 +2084,48 @@ mod tests {
             entry(0, ACE_FLAGS_INHERITABLE | ACE_FLAG_INHERITED, &user),
             entry(0, ACE_FLAGS_INHERITABLE, &users),
         ];
-        assert!(inherited_aces_explained(&root, &custom[..1]));
-        assert!(inherited_aces_explained(
-            &custom,
-            &[entry(0, ACE_FLAG_INHERITED, &users)]
-        ));
+        assert!(ok(&root, &custom[..1]));
+        assert!(ok(&custom, &[entry(0, ACE_FLAG_INHERITED, &users)]));
         // 上级的不可继承 ACE 不能解释下级的继承 ACE
         let no_inherit = [entry(0, 0, &users)];
-        assert!(!inherited_aces_explained(
-            &no_inherit,
-            &[entry(0, ACE_FLAG_INHERITED, &users)]
+        assert!(!ok(&no_inherit, &[entry(0, ACE_FLAG_INHERITED, &users)]));
+        // NULL DACL（任何人完全访问）一定要重设
+        assert!(!inherited_aces_explained(&root, None, &user, &group));
+        // 上级有 CREATOR OWNER（S-1-3-0）：只解释子项实际所有者与仅继承副本，不放行其他主体
+        let creator_owner = [1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0];
+        let creator = [
+            entry(0, ACE_FLAGS_INHERITABLE, &creator_owner),
+            entry(0, ACE_FLAGS_INHERITABLE, &system),
+        ];
+        assert!(ok(&creator, &[entry(0, ACE_FLAG_INHERITED, &user)]));
+        assert!(ok(
+            &creator,
+            &[entry(
+                0,
+                ACE_FLAGS_INHERITABLE | 0x08 | ACE_FLAG_INHERITED,
+                &creator_owner
+            )]
         ));
-        // 上级有 CREATOR OWNER（S-1-3-0）：继承后换成实际所有者，不判定
-        let creator = [entry(
+        assert!(!ok(
+            &creator,
+            &[
+                entry(0, ACE_FLAG_INHERITED, &user),
+                entry(0, ACE_FLAG_INHERITED, &users)
+            ]
+        ));
+        // CREATOR GROUP（S-1-3-1）对应主要组，不对应所有者
+        let creator_group = [entry(
             0,
             ACE_FLAGS_INHERITABLE,
-            &[1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0],
+            &[1, 1, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0],
         )];
-        assert!(inherited_aces_explained(
-            &creator,
-            &[entry(0, ACE_FLAG_INHERITED, &users)]
-        ));
+        assert!(ok(&creator_group, &[entry(0, ACE_FLAG_INHERITED, &group)]));
+        assert!(!ok(&creator_group, &[entry(0, ACE_FLAG_INHERITED, &user)]));
         // OWNER RIGHTS（S-1-3-4）不是 CREATOR 类
-        assert!(!is_creator_sid(&[1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0]));
+        assert_eq!(
+            creator_target(&[1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0], &user, &group),
+            None
+        );
     }
 
     #[test]
