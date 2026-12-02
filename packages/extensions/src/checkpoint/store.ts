@@ -107,7 +107,7 @@ export function parseNumstat(out: string): Map<string, { add?: number; del?: num
 }
 
 /**
- * 解析 `git log --first-parent --raw -z --no-renames --format=%x01%H%x00%P%x00%B%x00`：
+ * 解析 `git log --raw -z --no-renames --format=%x01%H%x00%P%x00%B%x00`（`--no-walk` 列出的若干提交，或沿 `--first-parent`）：
  * 每个提交是 `\x01<id>\0<父>\0<正文>\0`，随后是它相对第一个父提交的 raw 项 `:mode mode sha sha X\0path\0`。
  * 返回所有 after 快照（有父提交）里变了的路径，去掉 gitlink；与逐对 `diff-tree <before> <after>` 的结果相同。
  * 按 NUL 分段顺序扫描，路径紧跟在 raw 头之后整段读取，路径里出现 `\x01` 或 `:` 也不会被误认成提交或 raw 头
@@ -138,6 +138,29 @@ export function parseTouchedLog(out: string): string[] {
   }
   return paths;
 }
+
+/**
+ * 解析 `git log --first-parent --format=%H%x00%P%x00%B%x01`（不带差异）：有父提交的 after 快照 id，从新到旧
+ */
+export function parseAfterCommits(out: string): string[] {
+  const ids: string[] = [];
+  for (const rec of out.split("\x01")) {
+    const [id, parent, body] = rec.replace(/^\n/, "").split("\0");
+    if (!id || !parent) continue;
+    if (parseMessage(body ?? "").kind === "after") ids.push(id);
+  }
+  return ids;
+}
+
+/**
+ * 重建“Agent 改过的文件”时一次 `git log --no-walk --raw` 处理的 after 快照数：每批输出只含这几轮 Agent 的改动，
+ * 不随会话长度增长，也不含用户在两轮之间的改动（before 快照的差异根本不输出）
+ */
+export const TOUCHED_BATCH = 25;
+
+/** execFile 输出超过 maxBuffer */
+const isMaxBuffer = (e: unknown) =>
+  (e as { code?: unknown }).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
 
 const statusOf = (s: string): ChangeStatus =>
   s === "A" ? "added" : s === "D" ? "deleted" : "modified";
@@ -355,31 +378,59 @@ export class CheckpointStore {
 
   /**
    * 历轮 Agent 改过的文件：按提交链里每对 before→after 重建（会话恢复后第一次用到时）。
-   * 一次 `git log --raw` 取回全部 after 快照相对其 before 的改动，不再每轮起一个 diff-tree 子进程
+   * 先列出最近 MAX_REPLAY_TURNS 轮的提交（不带差异），再按 TOUCHED_BATCH 个 after 快照一批，
+   * 用 `git log --no-walk --raw` 取回它们相对各自 before 的改动：不再每轮起一个 diff-tree 子进程，
+   * 也不输出 before 快照相对上一轮的差异（用户在两轮之间切分支等大改动），每批输出只与这几轮 Agent 的改动量有关
    */
   private async touchedFiles(): Promise<Set<string>> {
     if (this.touched) return this.touched;
     const set = new Set<string>();
     const head = await this.resolveRef(this.headRef);
     if (head) {
-      // 输出量：每个 raw 项约 100 字节 + 路径，500 轮各改 1000 个文件也只有几十 MB，
-      // 在 runGit 的 maxBuffer（git.ts 的 MAX_BUFFER = 256 MB）之内，不会被拒绝或截断
-      const out = await this.text([
+      const afters = parseAfterCommits(
+        await this.text([
+          "log",
+          `--max-count=${MAX_REPLAY_TURNS * 2}`,
+          "--first-parent",
+          "--format=%H%x00%P%x00%B%x01",
+          head,
+        ]),
+      );
+      for (let i = 0; i < afters.length; i += TOUCHED_BATCH) {
+        await this.collectTouched(afters.slice(i, i + TOUCHED_BATCH), set);
+      }
+    }
+    this.touched = set;
+    return set;
+  }
+
+  /**
+   * 一批 after 快照相对其 before 改了的路径并入 into。个别轮次改了极多文件、这一批输出超过 runGit 的 maxBuffer 时
+   * 对半拆开再取；单个 after 快照仍超限才报错（与旧的逐轮 diff-tree 同样的上限）
+   */
+  private async collectTouched(ids: string[], into: Set<string>): Promise<void> {
+    let out: string;
+    try {
+      out = await this.text([
         "log",
-        `--max-count=${MAX_REPLAY_TURNS * 2}`,
-        "--first-parent",
+        "--no-walk=unsorted",
         "--no-color",
         "--raw",
         "-z",
         "--no-renames",
-        "--no-abbrev",
         "--format=%x01%H%x00%P%x00%B%x00",
-        head,
+        ...ids,
       ]);
-      for (const path of parseTouchedLog(out)) set.add(path);
+    } catch (e) {
+      if (ids.length > 1 && isMaxBuffer(e)) {
+        const mid = Math.ceil(ids.length / 2);
+        await this.collectTouched(ids.slice(0, mid), into);
+        await this.collectTouched(ids.slice(mid), into);
+        return;
+      }
+      throw e;
     }
-    this.touched = set;
-    return set;
+    for (const path of parseTouchedLog(out)) into.add(path);
   }
 
   /** 本会话的检查点（before 快照），从早到晚 */

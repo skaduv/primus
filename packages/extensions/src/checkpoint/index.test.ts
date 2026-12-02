@@ -21,10 +21,11 @@ import {
   REVERT_FILE_COMMAND,
 } from "@primus/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Git } from "./git.ts";
+import { type Git, gitEnv, runGit } from "./git.ts";
 import checkpoint, { checkpointsDir, mayWrite, TEXT, tooBroad } from "./index.ts";
 import {
   CheckpointStore,
+  parseAfterCommits,
   parseNumstat,
   parseRaw,
   parseTouchedLog,
@@ -504,7 +505,7 @@ describe("primus-checkpoint", () => {
     expect(peak).toBe(2);
   });
 
-  it("一次 git log 重建的“Agent 改过的文件”与逐轮 diff-tree 的旧算法一致", async () => {
+  it("按批 git log --no-walk 重建的“Agent 改过的文件”与逐轮 diff-tree 的旧算法一致；输出超限时拆批", async () => {
     write("a.txt", "a\n");
     write("keep.txt", "k\n");
     write("dir/old.txt", "o\n");
@@ -555,17 +556,21 @@ describe("primus-checkpoint", () => {
       for (const e of parseRaw(raw)) expected.add(e.path);
     }
 
+    // 新算法：先列提交（不带差异），再对 after 快照批量 git log --no-walk --raw
+    const afters = parseAfterCommits(
+      git(["log", "--first-parent", "--format=%H%x00%P%x00%B%x01", head]),
+    );
+    expect(afters).toHaveLength(4);
     const batched = parseTouchedLog(
       git([
         "log",
-        "--first-parent",
+        "--no-walk=unsorted",
         "--no-color",
         "--raw",
         "-z",
         "--no-renames",
-        "--no-abbrev",
         "--format=%x01%H%x00%P%x00%B%x00",
-        head,
+        ...afters,
       ]),
     );
     expect(new Set(batched)).toEqual(expected);
@@ -581,6 +586,41 @@ describe("primus-checkpoint", () => {
     expect(c2.changes().files.map((x) => x.path)).toEqual(
       ["a.txt", "b.txt", "dir/old.txt", weird, "带 空格/新 文件.txt"].sort(),
     );
+
+    // 一批输出超过 maxBuffer（个别轮次改了极多文件）时对半拆开重取，结果不变；
+    // 列提交那一步不带差异，before 快照（用户两轮之间的改动）的差异从不输出
+    const real: Git = (args, opts) =>
+      runGit(
+        "git",
+        gitEnv(process.env, {
+          GIT_DIR: gitDir,
+          GIT_WORK_TREE: ws,
+          GIT_INDEX_FILE: join(gitDir, "primus-index", "sess-1"),
+        }),
+        ws,
+        args,
+        opts,
+      );
+    const batches: number[] = [];
+    const split: Git = async (args, opts) => {
+      if (args[0] === "log") {
+        expect(args.includes("--raw")).toBe(args.includes("--no-walk=unsorted"));
+      }
+      if (args[1] === "--no-walk=unsorted") {
+        const n = args.filter((a) => /^[0-9a-f]{40,64}$/.test(a)).length;
+        batches.push(n);
+        if (n > 1) {
+          throw Object.assign(new Error("stdout maxBuffer length exceeded"), {
+            code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+          });
+        }
+      }
+      return real(args, opts);
+    };
+    const store = new CheckpointStore({ git: split, gitDir, workTree: ws, sessionId: "sess-1" });
+    expect((await store.changes()).files.map((x) => x.path).sort()).toEqual([...expected].sort());
+    expect(batches[0]).toBe(4);
+    expect(batches.filter((n) => n === 1)).toHaveLength(4);
   });
 
   it("parseTouchedLog 跳过 before 快照、根提交与 gitlink", () => {
