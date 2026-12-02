@@ -326,6 +326,8 @@ export interface Platform {
 
   workspaceOpen(path: string): Promise<WorkspaceInfo>;
   workspaceList(): Promise<WorkspaceInfo[]>;
+  /** 从最近工作区移除（连同信任状态），不删除磁盘上的目录；再次打开需重新确认信任 */
+  workspaceRemove(path: string): Promise<void>;
   /** 信任确认要展示的 AGENTS.md 与 `.primus/` 下的扩展、技能、MCP 配置 */
   workspaceInspect(path: string): Promise<TrustDetails>;
   /**
@@ -792,6 +794,7 @@ export const COMMANDS = {
   appInfo: "app_info",
   workspaceOpen: "workspace_open",
   workspaceList: "workspace_list",
+  workspaceRemove: "workspace_remove",
   workspaceInspect: "workspace_inspect",
   workspaceTrust: "workspace_trust",
   dialogPickFolder: "dialog_pick_folder",

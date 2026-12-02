@@ -1158,6 +1158,9 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
       return ws;
     },
     workspaceList: async () => [...workspaces.values()],
+    workspaceRemove: async (path) => {
+      workspaces.delete(path);
+    },
     dialogPickFolder: async () => "C:\\Users\\mock\\新项目",
     dialogPickFiles: async () => [
       `${MOCK_WORKSPACE}\\README.md`,

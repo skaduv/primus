@@ -227,6 +227,15 @@ pub(crate) fn workspace_list(
     workspaces.list().map_err(|e| e.to_string())
 }
 
+/// 从最近工作区移除一条记录（连同信任状态），不删除磁盘上的目录。
+#[tauri::command(async)]
+pub(crate) fn workspace_remove(
+    workspaces: State<'_, Workspaces>,
+    path: String,
+) -> Result<(), String> {
+    workspaces.remove(&path).map_err(|e| e.to_string())
+}
+
 /// 信任确认需要展示的项目内容：`AGENTS.md` 与 `.primus/` 下的扩展、技能、MCP 配置。
 #[tauri::command(async)]
 pub(crate) fn workspace_inspect(path: String) -> Result<TrustDetails, String> {
