@@ -139,10 +139,10 @@ impl Scheduler {
             let mut inner = lock(&self.inner);
             let before = inner.queue.len();
             let removed: Vec<Queued> = {
-                let (drop, keep): (Vec<_>, Vec<_>) =
+                let (matched, keep): (Vec<_>, Vec<_>) =
                     inner.queue.drain(..).partition(|q| q.task_id == task_id);
                 inner.queue = keep.into();
-                drop
+                matched
             };
             if before != inner.queue.len() {
                 drop(inner);
@@ -282,6 +282,7 @@ impl Scheduler {
     /// 没有任务在跑时取出队首开始运行；任务已删除或排队太久的跳过。
     fn pump(self: &Arc<Self>, app: &AppHandle) {
         loop {
+            // 取出队首并在同一次加锁内占住“运行中”：计时线程与运行线程同时调用时只会开始一个
             let next = {
                 let mut inner = lock(&self.inner);
                 if inner.active.is_some() {
@@ -290,46 +291,45 @@ impl Scheduler {
                 let Some(q) = inner.queue.pop_front() else {
                     return;
                 };
+                inner.active = Some(Active {
+                    task_id: q.task_id.clone(),
+                    session_key: None,
+                });
                 q
             };
-            let Some(task) = schedules::load_task(&self.dir, &next.task_id) else {
+            let skip = |reason: &str| {
+                lock(&self.inner).active = None;
                 self.record(
                     &next.task_id,
                     &next.run_id,
                     &next.due,
                     "skipped",
                     None,
-                    Some("任务已删除".into()),
+                    Some(reason.into()),
                 );
+            };
+            let Some(task) = schedules::load_task(&self.dir, &next.task_id) else {
+                skip("任务已删除");
                 continue;
             };
             if next.since.elapsed() > QUEUE_LIMIT {
-                self.record(
-                    &task.id,
-                    &next.run_id,
-                    &next.due,
-                    "skipped",
-                    None,
-                    Some("排队超过 30 分钟".into()),
-                );
+                skip("排队超过 30 分钟");
                 continue;
             }
-            lock(&self.inner).active = Some(Active {
-                task_id: task.id.clone(),
-                session_key: None,
-            });
             let this = Arc::clone(self);
             let handle = app.clone();
+            let run_id = next.run_id.clone();
+            let due = next.due.clone();
             let spawned = std::thread::Builder::new()
                 .name("primus-schedule-run".into())
                 .spawn(move || {
-                    this.execute(&handle, &task, &next.run_id, &next.due);
+                    this.execute(&handle, &task, &run_id, &due);
                     lock(&this.inner).active = None;
                     this.pump(&handle);
                     this.notify_listener();
                 });
             if spawned.is_err() {
-                lock(&self.inner).active = None;
+                skip("无法启动运行线程");
                 return;
             }
             self.notify_listener();
