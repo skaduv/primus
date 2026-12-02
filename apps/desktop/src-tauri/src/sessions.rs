@@ -235,6 +235,50 @@ impl<S: BatchSink + Clone> Sessions<S> {
         approve: bool,
         sink: S,
     ) -> Result<String, SessionError> {
+        self.open_inner(
+            supervisor,
+            paths,
+            workspace,
+            session_file,
+            approve,
+            None,
+            sink,
+        )
+    }
+
+    /// 打开定时运行的新会话（ADR 0030）：以 `scheduled` 权限模式无人值守运行；拉起时只用空闲名额，
+    /// 不淘汰任何其他会话（进程已满时返回 LimitReached）。
+    pub(crate) fn open_scheduled(
+        &self,
+        supervisor: &Supervisor,
+        paths: &DataPaths,
+        workspace: &str,
+        approve: bool,
+        mode: &str,
+        sink: S,
+    ) -> Result<String, SessionError> {
+        self.open_inner(
+            supervisor,
+            paths,
+            workspace,
+            None,
+            approve,
+            Some(mode.to_owned()),
+            sink,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_inner(
+        &self,
+        supervisor: &Supervisor,
+        paths: &DataPaths,
+        workspace: &str,
+        session_file: Option<&str>,
+        approve: bool,
+        scheduled: Option<String>,
+        sink: S,
+    ) -> Result<String, SessionError> {
         let cwd = if workspace.trim().is_empty() {
             let dir = default_workspace_dir(paths);
             std::fs::create_dir_all(&dir)?;
@@ -266,6 +310,7 @@ impl<S: BatchSink + Clone> Sessions<S> {
             approve,
             offline: false,
             telemetry: false,
+            scheduled,
         };
         // 先登记（标记启动中）再拉起：拉起期间若被其他会话的拉起淘汰，标记能落到这一条上；
         // 期间被关闭则结束新进程
@@ -358,6 +403,22 @@ impl<S: BatchSink + Clone> Sessions<S> {
             }
         }
         Ok(())
+    }
+
+    /// 会话的 Core 进程是否还在（定时运行据此发现内核意外退出，ADR 0030）。
+    pub(crate) fn is_alive(&self, supervisor: &Supervisor, key: &str) -> bool {
+        let entries = self.entries();
+        let Some(entry) = entries.get(key) else {
+            return false;
+        };
+        if entry.restarting {
+            return true;
+        }
+        !entry.evicted
+            && entry.bridge.is_some()
+            && supervisor
+                .with_process(key, |p| !matches!(p.try_wait(), Ok(Some(_))))
+                .unwrap_or(false)
     }
 
     /// 测试用：是否有会话忙碌（正在运行一轮，或正在打开 / 重启）。自动更新用 [`Sessions::hold_for_update`] 在同一把锁内检查并置位。
@@ -598,11 +659,12 @@ impl<S: BatchSink + Clone> Sessions<S> {
         key: &str,
         reservation: Reservation<'_>,
         process: CoreProcess,
+        evict: bool,
     ) -> Result<(), SessionError> {
         let committed = {
             let mut entries = self.entries();
             if entries.contains_key(key) {
-                let committed = reservation.commit(process, |k| is_busy(&entries, k));
+                let committed = reservation.commit(process, |k| !evict || is_busy(&entries, k));
                 if let Ok((_, evicted)) = &committed {
                     mark_gone(&mut entries, evicted);
                 }
@@ -640,7 +702,10 @@ impl<S: BatchSink + Clone> Sessions<S> {
             if !entries.contains_key(key) {
                 return Err(SessionError::NotFound(key.to_owned()));
             }
-            let reservation = supervisor.reserve(key, |k| is_busy(&entries, k), &mut gone);
+            // 定时运行（opts.scheduled）只用空闲名额，不淘汰其他会话（ADR 0030）
+            let evict = opts.scheduled.is_none();
+            let reservation =
+                supervisor.reserve(key, |k| !evict || is_busy(&entries, k), &mut gone);
             mark_gone(&mut entries, &gone);
             reservation
         };
@@ -648,7 +713,7 @@ impl<S: BatchSink + Clone> Sessions<S> {
         let reservation = reservation?;
         // 失败时预留随 drop 归还，不影响其他会话
         let process = reservation.launch(opts)?;
-        self.register(key, reservation, process)?;
+        self.register(key, reservation, process, opts.scheduled.is_none())?;
         let pipes = supervisor.with_process(key, |p| (p.take_stdin(), p.take_stdout()));
         let Some((Some(stdin), Some(stdout))) = pipes else {
             supervisor.stop(key);
@@ -682,6 +747,7 @@ impl<S: BatchSink + Clone> Sessions<S> {
             approve: false,
             offline: false,
             telemetry: false,
+            scheduled: None,
         };
         let file_keys = session_file
             .map(|p| crate::platform::file_keys(Path::new(p)))
@@ -960,6 +1026,7 @@ process.stdin.on("data", (chunk) => {
                 approve: false,
                 offline: false,
                 telemetry: false,
+                scheduled: None,
             },
             file_keys: session_file
                 .map(|p| crate::platform::file_keys(Path::new(p)))
@@ -1510,7 +1577,7 @@ process.stdin.on("data", (chunk) => {
         sessions.close(&supervisor, &a);
         // 登记前复查：不登记、结束新进程、归还名额
         assert!(matches!(
-            sessions.register(&a, reservation, process),
+            sessions.register(&a, reservation, process, true),
             Err(SessionError::NotFound(_))
         ));
         assert!(supervisor.running_keys().is_empty());
@@ -1548,6 +1615,7 @@ process.stdin.on("data", (chunk) => {
             approve: false,
             offline: false,
             telemetry: false,
+            scheduled: None,
         }
     }
 
@@ -1580,6 +1648,7 @@ process.stdin.on("data", (chunk) => {
                     approve: false,
                     offline: false,
                     telemetry: false,
+                    scheduled: None,
                 },
                 file_keys: Vec::new(),
                 sink: Collect::default(),

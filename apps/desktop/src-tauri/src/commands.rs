@@ -1162,6 +1162,202 @@ pub(crate) fn ssh_clear_secret(
     }
 }
 
+// ---------- 定时任务（ADR 0030） ----------
+
+/// `schedule_list` 的一项：任务、下次触发时间与最近一次运行。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScheduleItem {
+    task: crate::schedules::Task,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_due: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_run: Option<crate::schedules::Run>,
+    /// 正在运行 / 排队中
+    running: bool,
+    queued: bool,
+}
+
+/// 界面新建或修改的任务（`schedule_save`）：`id` 为空时新建。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ScheduleInput {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    prompt: String,
+    #[serde(default)]
+    workspace: String,
+    schedule: crate::schedules::Spec,
+    permission_mode: String,
+    #[serde(default)]
+    model: String,
+    enabled: bool,
+}
+
+fn schedule_items(scheduler: &crate::scheduler::Scheduler) -> Vec<ScheduleItem> {
+    let dir = scheduler.dir();
+    let running = scheduler.running_task();
+    let queued = scheduler.queued_tasks();
+    let now = chrono::Utc::now();
+    let runs = crate::schedules::read_runs(dir);
+    crate::schedules::load_tasks(dir)
+        .into_iter()
+        .map(|task| {
+            let next_due = task
+                .enabled
+                .then(|| {
+                    crate::schedules::parse_time(&task.created_at).and_then(|anchor| {
+                        crate::schedules::next_due(&task.schedule, anchor, now, &chrono::Local)
+                    })
+                })
+                .flatten()
+                .map(crate::schedules::iso);
+            let last_run = runs.iter().find(|r| r.schedule_id == task.id).cloned();
+            ScheduleItem {
+                running: running.as_deref() == Some(task.id.as_str()),
+                queued: queued.contains(&task.id),
+                task,
+                next_due,
+                last_run,
+            }
+        })
+        .collect()
+}
+
+/// 全部定时任务。
+#[tauri::command(async)]
+pub(crate) fn schedule_list(
+    scheduler: State<'_, Arc<crate::scheduler::Scheduler>>,
+) -> Vec<ScheduleItem> {
+    schedule_items(&scheduler)
+}
+
+/// 新建或修改定时任务；返回保存后的任务。完全访问由界面先请用户确认。
+#[tauri::command(async)]
+pub(crate) fn schedule_save(
+    scheduler: State<'_, Arc<crate::scheduler::Scheduler>>,
+    input: ScheduleInput,
+) -> Result<crate::schedules::Task, String> {
+    use crate::schedules::{self, Task};
+    let dir = scheduler.dir();
+    let now = chrono::Utc::now();
+    let stamp = schedules::iso(now.timestamp_millis());
+    let old = match input.id.as_deref().filter(|id| !id.is_empty()) {
+        Some(id) => Some(schedules::load_task(dir, id).ok_or("找不到这个定时任务")?),
+        None => {
+            if schedules::load_tasks(dir).len() >= schedules::MAX_TASKS {
+                return Err(format!("定时任务最多 {} 个", schedules::MAX_TASKS));
+            }
+            None
+        }
+    };
+    let workspace = input.workspace.trim().to_owned();
+    if !workspace.is_empty() && !Path::new(&workspace).is_dir() {
+        return Err(format!("工作区不存在：{workspace}"));
+    }
+    let task = Task {
+        v: 1,
+        id: old
+            .as_ref()
+            .map_or_else(schedules::new_id, |t| t.id.clone()),
+        name: input.name.trim().to_owned(),
+        prompt: input.prompt.trim().to_owned(),
+        workspace,
+        schedule: input.schedule,
+        permission_mode: input.permission_mode,
+        model: input.model.trim().to_owned(),
+        enabled: input.enabled,
+        created_by: old
+            .as_ref()
+            .map_or_else(|| "user".to_owned(), |t| t.created_by.clone()),
+        created_at: old
+            .as_ref()
+            .map_or_else(|| stamp.clone(), |t| t.created_at.clone()),
+        updated_at: stamp,
+    };
+    // 单次任务只在时间改动过时检查是否已过去（只改名字不因时间已过而失败）
+    let check_past = old.as_ref().is_none_or(|t| t.schedule != task.schedule);
+    schedules::validate(&task, check_past.then_some(now))?;
+    schedules::save_task(dir, &task).map_err(|e| format!("保存定时任务失败：{e}"))?;
+    scheduler.changed();
+    Ok(task)
+}
+
+/// 删除定时任务（运行记录保留）。
+#[tauri::command(async)]
+pub(crate) fn schedule_delete(
+    scheduler: State<'_, Arc<crate::scheduler::Scheduler>>,
+    id: String,
+) -> Result<(), String> {
+    crate::schedules::delete_task(scheduler.dir(), &id).map_err(|e| e.to_string())?;
+    scheduler.changed();
+    Ok(())
+}
+
+/// 启用或停用（重新启用前错过的触发不补跑）。
+#[tauri::command(async)]
+pub(crate) fn schedule_set_enabled(
+    scheduler: State<'_, Arc<crate::scheduler::Scheduler>>,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    let dir = scheduler.dir();
+    let mut task = crate::schedules::load_task(dir, &id).ok_or("找不到这个定时任务")?;
+    task.enabled = enabled;
+    task.updated_at = crate::schedules::iso(chrono::Utc::now().timestamp_millis());
+    crate::schedules::save_task(dir, &task).map_err(|e| e.to_string())?;
+    scheduler.changed();
+    Ok(())
+}
+
+/// 立即运行一次。
+#[tauri::command(async)]
+pub(crate) fn schedule_run_now(
+    scheduler: State<'_, Arc<crate::scheduler::Scheduler>>,
+    id: String,
+) -> Result<(), String> {
+    let dir = scheduler.dir();
+    crate::schedules::load_task(dir, &id).ok_or("找不到这个定时任务")?;
+    crate::schedules::write_trigger(dir, &id).map_err(|e| e.to_string())?;
+    scheduler.changed();
+    Ok(())
+}
+
+/// 停止正在运行（或取消排队中）的这个任务。
+#[tauri::command(async)]
+pub(crate) fn schedule_stop(
+    app: tauri::AppHandle,
+    scheduler: State<'_, Arc<crate::scheduler::Scheduler>>,
+    id: String,
+) -> bool {
+    scheduler.stop(&app, &id)
+}
+
+/// 最近的运行（新的在前，最多 50 条）；给出 id 时只看这个任务。
+#[tauri::command(async)]
+pub(crate) fn schedule_runs(
+    scheduler: State<'_, Arc<crate::scheduler::Scheduler>>,
+    id: Option<String>,
+) -> Vec<crate::schedules::Run> {
+    crate::schedules::read_runs(scheduler.dir())
+        .into_iter()
+        .filter(|r| id.as_deref().is_none_or(|id| r.schedule_id == id))
+        .take(50)
+        .collect()
+}
+
+/// 订阅任务或运行的变化：每次变化推送一次（无内容，前端重新拉取）。再次调用替换旧的订阅。
+#[tauri::command]
+pub(crate) fn schedule_watch(
+    scheduler: State<'_, Arc<crate::scheduler::Scheduler>>,
+    on_event: Channel<()>,
+) {
+    scheduler.set_listener(move || {
+        let _ = on_event.send(());
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::check_external_url;

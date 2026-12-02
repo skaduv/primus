@@ -4,6 +4,7 @@
 //!   有运行中的会话时附上会话数；菜单第一行（不可点）同样显示会话数，之后是“打开乾元”“退出”。
 //! - 左键单击（Windows 上也包括双击）打开并聚焦主窗口；右键弹出菜单。
 //! - 有会话正在运行时关闭主窗口：窗口隐藏到托盘，Agent 继续运行（[`keep_in_tray_on_close`]）；没有运行中的会话时照常退出。
+//!   有启用的定时任务（ADR 0030）时同样留在托盘，提示文字与菜单第一行显示启用数，“退出”前先询问。
 //!   托盘没有创建成功（只记日志、不阻止启动）时不隐藏，改为按“退出”的流程询问。
 //! - “退出”：没有运行中的会话时直接退出；否则先询问，确认后给运行中的会话发 `abort`，最多等 3 秒再退出。
 //!   退出走 `app.exit`，由 `RunEvent::Exit` 统一保存窗口位置、结束全部 Core（与更新安装的处理）。
@@ -45,21 +46,34 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 /// 托盘图标、菜单与刷新线程都已创建：只有这时关闭窗口才隐藏到托盘
 static TRAY_READY: AtomicBool = AtomicBool::new(false);
 
-fn running_status(running: usize) -> String {
-    if running == 0 {
-        IDLE_STATUS.to_owned()
-    } else {
-        format!("{running} 个会话正在运行")
+fn running_status(running: usize, schedules: usize) -> String {
+    match (running, schedules) {
+        (0, 0) => IDLE_STATUS.to_owned(),
+        (0, n) => format!("{n} 个定时任务已启用"),
+        (r, _) => format!("{r} 个会话正在运行"),
     }
 }
 
-/// 托盘提示文字：应用名，有运行中的会话时另起一行附上会话数。
-fn tooltip(running: usize) -> String {
-    if running == 0 {
+/// 托盘提示文字：应用名，有运行中的会话（或启用的定时任务）时另起一行附上数目。
+fn tooltip(running: usize, schedules: usize) -> String {
+    if running == 0 && schedules == 0 {
         APP_NAME.to_owned()
     } else {
-        format!("{APP_NAME}\n{}", running_status(running))
+        format!("{APP_NAME}\n{}", running_status(running, schedules))
     }
+}
+
+fn schedule_quit_message(schedules: usize) -> String {
+    format!(
+        "{schedules} 个定时任务已启用。退出后到点不会运行，下次启动只补跑 12 小时内错过的一次。确定退出吗？"
+    )
+}
+
+/// 启用中的定时任务数（ADR 0030）
+fn schedule_count(app: &AppHandle) -> usize {
+    app.try_state::<std::sync::Arc<crate::scheduler::Scheduler>>()
+        .map(|s| s.enabled_count())
+        .unwrap_or(0)
 }
 
 fn quit_confirm_message(running: usize) -> String {
@@ -89,14 +103,20 @@ fn running_count(app: &AppHandle) -> usize {
 
 /// 创建托盘图标与菜单，并在后台线程刷新运行中会话数。主窗口创建之后在 setup 中调用。
 pub(crate) fn init(app: &AppHandle) -> tauri::Result<()> {
-    let status = MenuItem::with_id(app, MENU_STATUS, running_status(0), false, None::<&str>)?;
+    let status = MenuItem::with_id(
+        app,
+        MENU_STATUS,
+        running_status(0, schedule_count(app)),
+        false,
+        None::<&str>,
+    )?;
     let open = MenuItem::with_id(app, MENU_OPEN, OPEN_LABEL, true, None::<&str>)?;
     let quit = MenuItem::with_id(app, MENU_QUIT, QUIT_LABEL, true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&status, &separator, &open, &quit])?;
     let tray = TrayIconBuilder::with_id(TRAY_ID)
         .icon(tauri::include_image!("icons/32x32.png"))
-        .tooltip(tooltip(0))
+        .tooltip(tooltip(0, schedule_count(app)))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -123,14 +143,14 @@ pub(crate) fn init(app: &AppHandle) -> tauri::Result<()> {
     std::thread::Builder::new()
         .name("primus-tray".into())
         .spawn(move || {
-            let mut shown = 0;
+            let mut shown = (0, schedule_count(&handle));
             loop {
                 std::thread::sleep(POLL_INTERVAL);
-                let running = running_count(&handle);
-                if running != shown {
-                    shown = running;
-                    let _ = tray.set_tooltip(Some(tooltip(running)));
-                    let _ = status.set_text(running_status(running));
+                let now = (running_count(&handle), schedule_count(&handle));
+                if now != shown {
+                    shown = now;
+                    let _ = tray.set_tooltip(Some(tooltip(now.0, now.1)));
+                    let _ = status.set_text(running_status(now.0, now.1));
                 }
             }
         })?;
@@ -160,7 +180,9 @@ pub(crate) fn keep_in_tray_on_close(window: &tauri::WebviewWindow) -> bool {
         .try_state::<crate::app_settings::AppSettings>()
         .is_some_and(|s| s.minimize_to_tray());
     if running == 0 {
-        if always_tray && TRAY_READY.load(Ordering::Acquire) {
+        // 有启用的定时任务时同样留在托盘：应用退出后到点不会运行（ADR 0030）
+        let schedules = schedule_count(window.app_handle()) > 0;
+        if (always_tray || schedules) && TRAY_READY.load(Ordering::Acquire) {
             let _ = window.hide();
             return true;
         }
@@ -180,14 +202,20 @@ fn request_quit(app: &AppHandle) {
         return;
     }
     let running = running_count(app);
-    if running == 0 {
+    let schedules = schedule_count(app);
+    if running == 0 && schedules == 0 {
         QUITTING.store(true, Ordering::Release);
         app.exit(0);
         return;
     }
+    let message = if running > 0 {
+        quit_confirm_message(running)
+    } else {
+        schedule_quit_message(schedules)
+    };
     let handle = app.clone();
     app.dialog()
-        .message(quit_confirm_message(running))
+        .message(message)
         .title(QUIT_CONFIRM_TITLE)
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom(
@@ -231,10 +259,12 @@ mod tests {
 
     #[test]
     fn tooltip_shows_running_count_only_when_running() {
-        assert_eq!(tooltip(0), "乾元 Primus");
-        assert_eq!(tooltip(2), "乾元 Primus\n2 个会话正在运行");
-        assert_eq!(running_status(0), "没有运行中的会话");
-        assert_eq!(running_status(1), "1 个会话正在运行");
+        assert_eq!(tooltip(0, 0), "乾元 Primus");
+        assert_eq!(tooltip(2, 1), "乾元 Primus\n2 个会话正在运行");
+        assert_eq!(tooltip(0, 3), "乾元 Primus\n3 个定时任务已启用");
+        assert_eq!(running_status(0, 0), "没有运行中的会话");
+        assert_eq!(running_status(1, 0), "1 个会话正在运行");
+        assert!(schedule_quit_message(2).starts_with("2 个定时任务已启用"));
     }
 
     #[test]

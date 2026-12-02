@@ -18,6 +18,8 @@
 // 子 Agent（subagent，ADR 0025）：只读 / 联网的直接放行；申请修改文件或命令时计划模式下拒绝（不起进程），
 // 每次询问模式下申请命令时先确认一次，其余交给子进程里的 guard 按实际操作逐次把关（decideSubagent）。
 // 本进程是子 Agent 时（PRIMUS_SUBAGENT=1）以父会话的权限模式启动，“始终允许”只在本子任务内有效。
+// 定时运行（PRIMUS_SCHEDULED=1，ADR 0030）以 PRIMUS_SCHEDULED_MODE 启动，叠加无人值守硬限制（deniedUnattended），
+// 需要询问的操作直接拒绝，不弹对话框。
 
 import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -26,6 +28,7 @@ import { fileURLToPath } from "node:url";
 import {
   IMAGEGEN_TOOL,
   MEMORY_TOOL,
+  SCHEDULE_TOOL,
   SSH_EXEC_TOOL,
   SSH_LS_TOOL,
   SSH_READ_TOOL,
@@ -37,6 +40,7 @@ import {
 } from "@primus/protocol";
 import { type PlanGate, planGate } from "../plan/gate.ts";
 import { classifyCommand, shellWords, splitSegments } from "../plan/readonly.ts";
+import { isScheduledProcess, scheduledMode } from "../schedule/env.ts";
 import {
   hostKeyId,
   loadAppSshSettings,
@@ -405,6 +409,8 @@ export function decide(
   if (call.toolName === SUBAGENT_TOOL) return decideSubagent(mode, call);
   if (WEB_TOOL_NAMES.has(call.toolName)) return "allow";
   if (call.toolName === MEMORY_TOOL) return "allow";
+  // 定时任务（ADR 0030）：只写 App 的定时任务目录且路径不可控，完全访问的任务由工具自己确认
+  if (call.toolName === SCHEDULE_TOOL) return "allow";
   const raw = targetPath(call);
   const abs = raw === undefined ? undefined : resolveToolPath(raw, cwd, ge.platform, ge.home);
   const isRead = READ_TOOLS.has(call.toolName);
@@ -495,6 +501,42 @@ export function subagentRequests(call: ToolCall): { edit: boolean; command: bool
  */
 function decideSubagent(mode: PermissionMode, call: ToolCall): Decision {
   return mode === "ask" && subagentRequests(call).command ? "ask" : "allow";
+}
+
+/** 无人值守（定时运行）时拒绝的原因 */
+export const UNATTENDED_DENY_REASON =
+  "定时任务无人值守运行：不允许改动受保护的路径（.env、.git、~/.ssh、应用数据目录）、读取 ~/.ssh、强制推送或下载后直接执行";
+/** 无人值守时本该询问的操作的拒绝原因 */
+export const UNATTENDED_ASK_REASON = "定时任务无人值守运行，需要用户确认的操作已自动拒绝";
+
+/**
+ * 定时运行（PRIMUS_SCHEDULED=1，ADR 0030）叠加在权限模式之上的硬限制，完全访问也一样：
+ * 写入受保护路径（.env*、.git、~/.ssh、App 数据目录，含定时任务目录本身）、读取 ~/.ssh、
+ * 强制推送 / 下载后执行、命令里提到受保护路径，一律拒绝。返回 true 表示拒绝。
+ */
+export function deniedUnattended(
+  call: ToolCall,
+  cwd: string,
+  ge: GuardEnv = defaultEnv(),
+): boolean {
+  const raw = targetPath(call);
+  if (raw !== undefined && (READ_TOOLS.has(call.toolName) || EDIT_TOOLS.has(call.toolName))) {
+    const abs = resolveToolPath(raw, cwd, ge.platform, ge.home);
+    const paths = [abs, realPath(abs, ge.real)];
+    if (EDIT_TOOLS.has(call.toolName))
+      return paths.some((p) => isProtectedPath(p, ge.env, ge.platform, ge.home, ge.real));
+    const ssh = join(ge.home, ".ssh");
+    return paths.some(
+      (p) => within(ssh, p, ge.platform) || within(realPath(ssh, ge.real), p, ge.platform),
+    );
+  }
+  const command = call.input?.command;
+  if ((call.toolName === "bash" || call.toolName === "powershell") && typeof command === "string")
+    return (
+      isAlwaysAskCommand(command) ||
+      commandTouchesProtected(command, cwd, ge, call.toolName === "powershell")
+    );
+  return false;
 }
 
 /**
@@ -887,11 +929,12 @@ export interface GuardSshOptions {
 }
 
 export function createGuard(
-  initial: PermissionMode = inheritedMode() ?? "ask",
+  initial: PermissionMode = inheritedMode() ?? scheduledMode() ?? "ask",
   gate: PlanGate = planGate,
   channel: ModeChannel = modeChannel,
   subagent: boolean = isSubagentProcess(),
   sshOpts: GuardSshOptions = {},
+  unattended: boolean = isScheduledProcess(),
 ) {
   const state: GuardState = { mode: initial, alwaysAllowed: new Set(), skillDirs: [] };
   const readSshSettings = sshOpts.loadSshSettings ?? loadAppSshSettings;
@@ -923,6 +966,11 @@ export function createGuard(
       const call = event as ToolCall;
       const annotations = pi.getAllTools?.().find((t) => t.name === call.toolName)?.annotations;
       // 计划模式先判断：拒绝与放行直接生效，询问时不提供“始终允许”
+      if (
+        unattended &&
+        deniedUnattended(call, ctx.cwd, { ...defaultEnv(), skillDirs: state.skillDirs })
+      )
+        return { block: true, reason: UNATTENDED_DENY_REASON };
       const planDecision = gate.readOnly ? decidePlan(call, annotations, ctx.cwd) : undefined;
       if (planDecision === "deny") return { block: true, reason: PLAN_DENY_REASON };
       // SSH 工具：先解析出真实目标服务器，使“始终允许”绑定到具体连接目标（id、地址、端口、用户名），
@@ -977,6 +1025,7 @@ export function createGuard(
         bindApprovedTarget();
         return undefined;
       }
+      if (unattended) return { block: true, reason: UNATTENDED_ASK_REASON };
       if (!ctx.hasUI) return { block: true, reason: "需要确认，但当前没有可以确认的界面，已拒绝" };
       const choice = await ctx.ui.select(
         `${inPlan ? PLAN_ASK_PREFIX : ""}${describeCall(call, ctx.cwd, sshTarget)}`,

@@ -473,6 +473,9 @@ pub(crate) struct LaunchOptions {
     pub(crate) offline: bool,
     /// 用户开启了遥测（默认关闭）
     pub(crate) telemetry: bool,
+    /// 定时运行（ADR 0030）的权限模式：Some 时设 `PRIMUS_SCHEDULED=1` 与 `PRIMUS_SCHEDULED_MODE`，
+    /// guard 叠加无人值守限制，不注册 plan 与 schedule
+    pub(crate) scheduled: Option<String>,
 }
 
 /// 监管错误。
@@ -551,6 +554,16 @@ pub(crate) fn build_command(
     cmd.arg("-e").arg(&layout.extension);
     cmd.current_dir(&opts.cwd);
     apply_core_env(&mut cmd, layout, paths, opts.offline, opts.telemetry, proxy);
+    match &opts.scheduled {
+        Some(mode) => {
+            cmd.env("PRIMUS_SCHEDULED", "1")
+                .env("PRIMUS_SCHEDULED_MODE", mode);
+        }
+        None => {
+            cmd.env_remove("PRIMUS_SCHEDULED")
+                .env_remove("PRIMUS_SCHEDULED_MODE");
+        }
+    }
     // 仅主会话 Core 且处于纯 JS 回退模式（无 primus_loader.node）时注入子 Agent 密封管道桥令牌；
     // native 模式与 CLI / SSH 探测进程均不暴露该内部端点。
     if layout.sealed.as_ref().is_some_and(|s| s.loader.is_none())
@@ -610,6 +623,11 @@ fn apply_core_env(
         .env(
             "PRIMUS_APP_SETTINGS",
             crate::app_settings::settings_file(paths),
+        )
+        // 定时任务目录（ADR 0030）：primus-schedule 读写任务文件
+        .env(
+            "PRIMUS_SCHEDULES_DIR",
+            crate::schedules::schedules_dir(paths),
         );
     // 内置模型/图片/搜索统一经薄壳本地回环代理中转（ADR 0028），真实密钥不离开 Primus.exe
     if let Some(ep) = proxy {
@@ -1516,6 +1534,7 @@ impl Supervisor {
             approve: false,
             offline: true,
             telemetry: false,
+            scheduled: None,
         };
         self.spawn(VERIFY_KEY, &opts).map_err(|e| e.to_string())?;
         let pipes = self.with_process(VERIFY_KEY, |p| (p.stdin.take(), p.stdout.take()));
@@ -1846,6 +1865,7 @@ pub(crate) mod tests {
             approve: false,
             offline: false,
             telemetry: false,
+            scheduled: None,
         }
     }
 
@@ -2847,6 +2867,7 @@ rl.on("line", (line) => {
             approve: false,
             offline: true,
             telemetry: false,
+            scheduled: None,
         };
         let ep = LocalProxyEndpoint::fake_with_sealed_ipc_for_test(18999, "tok-proxy", "tok-ipc");
 
