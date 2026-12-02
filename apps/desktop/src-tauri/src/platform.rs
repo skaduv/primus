@@ -168,11 +168,12 @@ impl PinnedDir {
             use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
             use windows_sys::Win32::Storage::FileSystem::{
                 FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-                FILE_SHARE_WRITE,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ, FILE_SHARE_WRITE,
             };
+            // 只要属性访问的句柄不参与共享检查（不共享删除也拦不住重命名），必须带 FILE_LIST_DIRECTORY
             let file = std::fs::OpenOptions::new()
-                .access_mode(FILE_READ_ATTRIBUTES)
+                .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(path)?;

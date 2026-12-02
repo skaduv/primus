@@ -753,6 +753,12 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let pin = PinnedDir::open(&dir).unwrap().expect("真实目录可以固定");
         assert!(fs::rename(&dir, tmp.0.join("moved")).is_err());
+        // 固定期间仍能按路径枚举、删除其中的文件与子目录（清理就是这么做的）
+        fs::write(dir.join("f"), b"x").unwrap();
+        fs::create_dir(dir.join("d")).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_file(dir.join("f")).unwrap();
+        fs::remove_dir(dir.join("d")).unwrap();
         drop(pin);
         fs::rename(&dir, tmp.0.join("moved")).unwrap();
     }
