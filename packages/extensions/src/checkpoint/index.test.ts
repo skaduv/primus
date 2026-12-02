@@ -471,15 +471,25 @@ describe("primus-checkpoint", () => {
     expect(existsSync(loose)).toBe(true);
     // 模拟后台维护的 git prune 删掉了这个不可达对象
     rmSync(loose, { force: true });
-    // 已跟踪的文件后来被 .gitignore 忽略：重建索引后仍照常跟踪，不会显示成删除
-    write(".gitignore", "a.txt\n");
-    await turn(f2, c2, () => write("a.txt", "a3\n"));
+    // 已跟踪的文件后来被 .gitignore 忽略：重建索引后仍照常跟踪，不会显示成删除；
+    // 只在会话索引里（不在 head 里）的文件同样被忽略后，重建时强制重新暂存，Agent 随后的修改照常记录
+    write(".gitignore", "a.txt\nuser-only.txt\n");
+    await turn(f2, c2, () => {
+      write("a.txt", "a3\n");
+      write("user-only.txt", "Agent 改了\n");
+    });
     expect(c2.changes()).toMatchObject({ available: true });
     expect(c2.changes().checkpoints).toHaveLength(2);
-    expect(c2.changes().files).toEqual([
-      expect.objectContaining({ path: "a.txt", status: "modified" }),
-    ]);
+    expect(c2.changes().files).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: "a.txt", status: "modified" }),
+        // 相对会话基线是新增
+        expect.objectContaining({ path: "user-only.txt", status: "added" }),
+      ]),
+    );
+    expect(c2.changes().files).toHaveLength(2);
     expect(existsSync(loose)).toBe(true);
+    expect(readdirSync(gitDir).filter((n) => n.startsWith("primus-restage-"))).toEqual([]);
   });
 
   it("共享同一会话索引的 store 串行执行 git（A→B→A 切换时新旧 store 不会同时操作索引）", async () => {
@@ -532,7 +542,7 @@ describe("primus-checkpoint", () => {
     const gitDir = join(root, "data", "users", "S-1", "checkpoints", workspaceKey(ws));
     const git = (args: string[]) =>
       execFileSync("git", args, {
-        env: { ...process.env, GIT_DIR: gitDir, GIT_WORK_TREE: ws },
+        env: gitEnv(process.env, { GIT_DIR: gitDir, GIT_WORK_TREE: ws }),
         encoding: "utf8",
         maxBuffer: 64 * 1024 * 1024,
       });

@@ -10,7 +10,7 @@
 // 用户自己在两轮之间改的文件不计入。
 
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { chmod, mkdir, readdir, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
@@ -300,7 +300,9 @@ export class CheckpointStore {
    * 再重新暂存一次：
    * - read-tree 写入的条目没有 stat 信息，随后的 `git add --all` 会重新读取并哈希每个文件，补回被删的对象；
    * - 已跟踪、后来才被 .gitignore 忽略的文件仍在 head 的树里，照常跟踪（忽略规则只管未跟踪文件）；
-   * - 个别文件读不了时保留 head 里的版本，与平常 `--ignore-errors` 的行为一致，不会从快照里消失。
+   * - 个别文件读不了时保留 head 里的版本，与平常 `--ignore-errors` 的行为一致，不会从快照里消失；
+   * - 只在会话索引里、不在 head 里的已跟踪文件（例如两轮之间新建、后来又被忽略的）：重建前记下原索引的路径，
+   *   重建后对其中仍存在、却没回到索引的文件强制重新暂存，照常跟踪（不对整个工作区强制添加）。
    * 还没有 head（本会话第一个快照）时才清空索引从头暂存
    */
   private async currentTree(): Promise<string> {
@@ -309,11 +311,57 @@ export class CheckpointStore {
       return (await this.text(["write-tree"])).trim();
     } catch (e) {
       if ((e as { timedOut?: boolean }).timedOut) throw e;
+      const tracked = await this.indexPaths();
       const head = await this.resolveRef(this.headRef);
       if (head) await this.git(["read-tree", `${head}^{tree}`]);
       else await rm(this.indexFile, { force: true });
       await this.addAll();
+      await this.restage(tracked);
       return (await this.text(["write-tree"])).trim();
+    }
+  }
+
+  /** 会话索引里的路径（相对工作区根）；索引读不了时为空 */
+  private async indexPaths(): Promise<string[]> {
+    try {
+      const out = await this.text(["ls-files", "-z", "--cached", "--full-name"]);
+      return out.split("\0").filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  /** 把重建索引后丢掉的已跟踪路径中仍存在的文件强制重新暂存（被忽略的也照常跟踪） */
+  private async restage(tracked: string[]): Promise<void> {
+    if (tracked.length === 0) return;
+    const now = new Set(await this.indexPaths());
+    // 只要仍是文件（或链接）的：原来的文件现在成了目录时不强制添加，免得把被忽略的整棵子树加进来
+    const dropped = tracked.filter((p) => {
+      if (now.has(p)) return false;
+      const st = lstatSync(join(this.opts.workTree, ...p.split("/")), { throwIfNoEntry: false });
+      return st !== undefined && (st.isFile() || st.isSymbolicLink());
+    });
+    if (dropped.length === 0) return;
+    // 路径可能很多：写成 NUL 分隔的 pathspec 文件（放在影子仓库里，C2），按字面、从工作区根匹配
+    const list = join(this.opts.gitDir, `primus-restage-${this.key}`);
+    await writeFile(list, dropped.map((p) => `:(top,literal)${p}\0`).join(""));
+    try {
+      await this.git(
+        [
+          "add",
+          "--force",
+          "--ignore-errors",
+          `--pathspec-from-file=${list}`,
+          "--pathspec-file-nul",
+        ],
+        { timeoutMs: SNAPSHOT_TIMEOUT_MS },
+      ).catch((e) => {
+        // 失败（例如期间有文件被删、pathspec 不再匹配，或 git 早于 2.25 不支持 --pathspec-from-file）时
+        // 退回不重新暂存：与改动前的行为相同，这些文件这次不进快照；超时照常抛出
+        if ((e as { timedOut?: boolean }).timedOut) throw e;
+      });
+    } finally {
+      await rm(list, { force: true });
     }
   }
 
