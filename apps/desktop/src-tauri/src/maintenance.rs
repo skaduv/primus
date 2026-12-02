@@ -3,12 +3,13 @@
 //!
 //! 并发保护：
 //! - 影子仓库的写入者是各 Core 进程里的检查点扩展（`git add` / `commit-tree` / `update-ref`，经扩展的串行队列），
-//!   这里与它们没有共享锁，安全性靠 git 自己的约定：只用 `git gc` / `git prune` 的宽限期
-//!   （[`PRUNE_GRACE`]，远大于扩展单次快照的 120 秒上限）——刚写入、或被 `git add` 复用而刷新了时间的对象不会被删；
-//!   `gc` 自带 `gc.pid` 互斥，并关掉 `pack-refs`（不和 `update-ref` 抢 `packed-refs.lock`）。
-//!   `git add` 只在重新哈希文件时刷新对象时间；会话索引（`primus-index/*`）不算根，其中 stat 未变、只被它引用的对象
-//!   过了宽限期仍会被删。扩展对此有恢复：`write-tree` 报缺对象时按该会话 head 快照重建索引并重新暂存
-//!   （`packages/extensions/src/checkpoint/store.ts` 的 `currentTree`），所以这里不必把会话索引当根。
+//!   这里与它们没有共享锁：`git gc` / `git prune` 的宽限期（[`PRUNE_GRACE`]，远大于扩展单次快照的 120 秒上限）
+//!   保护刚写入、或 `git add` 重新哈希出已有对象而刷新了时间的对象；`gc` 自带 `gc.pid` 互斥，并关掉 `pack-refs`。
+//!   宽限期不保护会话索引（`primus-index/*`）里 stat 未变、被 `git add` 直接复用的条目，所以 prune / gc 之前
+//!   把各会话索引写成树挂到临时引用上（[`IndexRoots`]），维护期间它们引用的对象都可达。临时引用的创建与删除
+//!   是本模块唯一的引用写入；删除时 git 会短暂持有 `packed-refs.lock`，与扩展的引用更新偶有冲突时由 git 自带的
+//!   锁等待（`core.packedRefsTimeout`）消化。写不出树的会话索引（已经缺对象）不挂：扩展遇到缺对象会按该会话 head
+//!   快照重建索引并重新暂存（`packages/extensions/src/checkpoint/store.ts` 的 `currentTree`）。
 //! - 仓库里有任何进行中的 git 锁文件（`*.lock`）时本次跳过；本进程内同一仓库同时只有一个维护任务
 //!   （[`RUNNING`]），跨进程用 `primus-maintenance.lock`（创建失败即跳过，超过一小时视为残留）。
 //! - 启动时的例行维护只在仓库空闲（最近 [`REPO_IDLE`] 内没有会话索引写入）时做，且每个仓库每天最多一次；
@@ -46,6 +47,10 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 const MAINTENANCE_LOCK: &str = "primus-maintenance.lock";
 const GC_STAMP: &str = "primus-gc.stamp";
+/// 维护期间挂住会话索引树的临时引用（维护结束即删；异常退出的残留下次维护时删）
+const INDEX_REF_DIR: &str = "refs/primus-maintenance";
+/// 会话索引的副本（`write-tree` 写的是它，不碰扩展正在用的索引与其锁）
+const INDEX_COPY: &str = "primus-maintenance.index";
 
 /// 与扩展相同的配置覆盖（`packages/extensions/src/checkpoint/git.ts` 的 GIT_CONFIG 中与维护相关的部分），
 /// 另外关掉会和扩展抢锁或没有意义的 gc 子步骤
@@ -131,6 +136,8 @@ fn for_each_repo(checkpoints: &Path, mut f: impl FnMut(&Path) -> bool) -> usize 
 /// 执行 git 的方式（测试里替换成记录调用）
 pub(crate) trait GitRunner {
     fn run(&self, repo: &Path, args: &[&str]) -> io::Result<()>;
+    /// 执行并返回标准输出；`index` 为 `GIT_INDEX_FILE`。进程结束后才读输出，只用于输出很短（远小于管道缓冲）的命令
+    fn output(&self, repo: &Path, args: &[&str], index: Option<&Path>) -> io::Result<String>;
 }
 
 /// 系统 git：PATH 上的 `git`（与检查点扩展一致），GIT_DIR 指向影子仓库，去掉继承的 GIT_* 变量
@@ -151,6 +158,18 @@ fn git_env(cmd: &mut Command, repo: &Path) {
 
 impl GitRunner for GitCli {
     fn run(&self, repo: &Path, args: &[&str]) -> io::Result<()> {
+        GitCli::exec(repo, args, None, false).map(drop)
+    }
+
+    fn output(&self, repo: &Path, args: &[&str], index: Option<&Path>) -> io::Result<String> {
+        GitCli::exec(repo, args, index, true)
+    }
+}
+
+impl GitCli {
+    /// `capture` 为 false 时丢弃标准输出；为 true 时只用于输出很短的命令（树 ID），结束后一次读完
+    fn exec(repo: &Path, args: &[&str], index: Option<&Path>, capture: bool) -> io::Result<String> {
+        use std::io::Read;
         let mut cmd = Command::new("git");
         for c in GIT_CONFIG {
             cmd.arg("-c").arg(c);
@@ -158,9 +177,16 @@ impl GitRunner for GitCli {
         cmd.args(args)
             .current_dir(repo)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(if capture {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::null());
         git_env(&mut cmd, repo);
+        if let Some(index) = index {
+            cmd.env("GIT_INDEX_FILE", index);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -174,7 +200,11 @@ impl GitRunner for GitCli {
         loop {
             if let Some(status) = child.try_wait()? {
                 return if status.success() {
-                    Ok(())
+                    let mut out = String::new();
+                    if let Some(mut stdout) = child.stdout.take() {
+                        stdout.read_to_string(&mut out)?;
+                    }
+                    Ok(out)
                 } else {
                     Err(io::Error::other(format!("git {}：{status}", args[0])))
                 };
@@ -204,6 +234,9 @@ fn gc_repo(git: &dyn GitRunner, repo: &Path, now: SystemTime) -> bool {
     let Some(_guard) = MaintenanceGuard::acquire(repo, now) else {
         return false;
     };
+    let Some(_roots) = IndexRoots::protect(git, repo) else {
+        return false;
+    };
     let prune = format!("gc.pruneExpire={PRUNE_GRACE}");
     match git.run(repo, &["-c", &prune, "gc", "--auto", "--quiet"]) {
         Ok(()) => {
@@ -227,6 +260,9 @@ fn prune_repo(git: &dyn GitRunner, repo: &Path) -> bool {
     let Some(_guard) = MaintenanceGuard::acquire(repo, SystemTime::now()) else {
         return false;
     };
+    let Some(_roots) = IndexRoots::protect(git, repo) else {
+        return false;
+    };
     let expire = format!("--expire={PRUNE_GRACE}");
     match git.run(repo, &["prune", &expire]) {
         Ok(()) => true,
@@ -235,6 +271,100 @@ fn prune_repo(git: &dyn GitRunner, repo: &Path) -> bool {
             false
         }
     }
+}
+
+/// 维护期间把每个会话索引（`primus-index/<会话>`）当作可达根：`git prune` / `gc` 只认引用与 reflog，
+/// 只被会话索引引用的旧对象（stat 没变的条目、变更清单与 Diff 写过的树里的 blob）过了宽限期会被删，
+/// 而扩展的下一个快照可能正复用这些条目（`git add` 不刷新它们的时间），提交后树里就缺对象。
+/// 这里在维护锁内、prune 计算可达性之前，把每个会话索引的副本写成树（`write-tree`），
+/// 挂到临时引用 `refs/primus-maintenance/<n>`；维护结束（含出错）时删掉。之后才进入会话索引的条目要么是新哈希的
+/// （刚写入或刷新了时间，受宽限期保护），要么来自引用可达的 head（`read-tree`），都不会被这次维护删掉。
+/// 已经缺对象的会话索引写不出树：不挂（挂上缺对象的树会让 gc 打包时读不到对象而每次失败），扩展下次快照时自行重建。
+struct IndexRoots<'a> {
+    git: &'a dyn GitRunner,
+    repo: &'a Path,
+    refs: Vec<String>,
+}
+
+impl<'a> IndexRoots<'a> {
+    /// 挂不上临时引用时返回 `None`（本次不维护，宁可不删）
+    fn protect(git: &'a dyn GitRunner, repo: &'a Path) -> Option<Self> {
+        let mut roots = Self {
+            git,
+            repo,
+            refs: Vec::new(),
+        };
+        // 上次异常退出残留的临时引用：结束时一起删
+        if let Ok(entries) = fs::read_dir(repo.join(INDEX_REF_DIR)) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    roots.refs.push(format!("{INDEX_REF_DIR}/{name}"));
+                }
+            }
+        }
+        let Ok(entries) = fs::read_dir(repo.join("primus-index")) else {
+            return Some(roots);
+        };
+        let copy = repo.join(INDEX_COPY);
+        for (n, entry) in entries.flatten().enumerate() {
+            let path = entry.path();
+            let is_index = entry.file_type().is_ok_and(|t| t.is_file())
+                && !entry.file_name().to_string_lossy().ends_with(".lock");
+            if !is_index {
+                continue;
+            }
+            let tree = copy_file(&path, &copy)
+                .and_then(|()| git.output(repo, &["write-tree"], Some(&copy)));
+            let _ = fs::remove_file(&copy);
+            let tree = match tree {
+                Ok(tree) => tree,
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !path.exists() => {
+                    // 会话刚被删除，索引已不在
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[maintenance] {} 写不出树（可能已缺对象），不保留它引用的对象：{e}",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            let name = format!("{INDEX_REF_DIR}/{n}");
+            match git.run(repo, &["update-ref", &name, tree.trim()]) {
+                Ok(()) => {
+                    if !roots.refs.contains(&name) {
+                        roots.refs.push(name);
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[maintenance] {} 无法保住会话索引引用的对象，本次跳过：{e}",
+                        path.display()
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(roots)
+    }
+}
+
+impl Drop for IndexRoots<'_> {
+    fn drop(&mut self) {
+        for name in &self.refs {
+            if let Err(e) = self.git.run(self.repo, &["update-ref", "-d", name]) {
+                eprintln!("[maintenance] 删除临时引用 {name} 失败：{e}");
+            }
+        }
+    }
+}
+
+/// 复制会话索引：一次读完立即关闭源文件（std 以共享读、写、删除打开），尽量缩短妨碍扩展的 git
+/// 用改名替换索引的时间（Windows 上目标有打开的句柄时替换可能失败）
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    let data = fs::read(from)?;
+    fs::write(to, data)
 }
 
 fn is_bare_repo(repo: &Path) -> bool {
@@ -468,6 +598,13 @@ mod tests {
             self.calls.borrow_mut().push(args.join(" "));
             Ok(())
         }
+
+        fn output(&self, repo: &Path, args: &[&str], index: Option<&Path>) -> io::Result<String> {
+            let index = index.map(|p| fs::read(p).unwrap()).unwrap_or_default();
+            self.run(repo, args)?;
+            // 树 ID 用索引内容示意
+            Ok(format!("{}\n", String::from_utf8_lossy(&index)))
+        }
     }
 
     fn bare_repo(root: &Path, name: &str) -> PathBuf {
@@ -522,6 +659,17 @@ mod tests {
             &repo,
             later(REPO_IDLE + Duration::from_secs(1))
         ));
+        // 空闲时：先把会话索引写成树挂到临时引用上，gc 之后删掉
+        assert_eq!(
+            *git.calls.borrow(),
+            vec![
+                "write-tree".to_owned(),
+                format!("update-ref {INDEX_REF_DIR}/0 idx"),
+                format!("-c gc.pruneExpire={PRUNE_GRACE} gc --auto --quiet"),
+                format!("update-ref -d {INDEX_REF_DIR}/0"),
+            ]
+        );
+        assert!(!repo.join(INDEX_COPY).exists());
         // 进行中的 git 锁（扩展在 update-ref）
         let locked = bare_repo(&tmp.0, "locked");
         fs::write(locked.join("refs/primus/s1/head.lock"), b"").unwrap();
@@ -548,7 +696,13 @@ mod tests {
             &held,
             later(STALE_LOCK + Duration::from_secs(60))
         ));
-        assert_eq!(git.calls.borrow().len(), 2);
+        let gcs = git
+            .calls
+            .borrow()
+            .iter()
+            .filter(|c| c.contains(" gc "))
+            .count();
+        assert_eq!(gcs, 2);
     }
 
     #[test]
@@ -675,26 +829,69 @@ mod tests {
         run(&["update-ref", "refs/primus/s1/head", &commit], None);
         let old = hash("old unreachable");
         let fresh = hash("fresh unreachable");
+        let indexed = hash("only in a session index");
         let object = |h: &str| repo.join("objects").join(&h[..2]).join(&h[2..]);
-        // 把 old 的时间改到两小时前（超过宽限期）
-        fs::File::options()
-            .write(true)
-            .open(object(&old))
-            .or_else(|_| {
-                // 松散对象是只读的：先放开权限
-                let mut perm = fs::metadata(object(&old))?.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                perm.set_readonly(false);
-                fs::set_permissions(object(&old), perm)?;
-                fs::File::options().write(true).open(object(&old))
-            })
-            .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(7200))
-            .unwrap();
+        // 只被会话索引引用的对象：写进 primus-index/s1（扩展用 GIT_INDEX_FILE 指向它）
+        fs::create_dir_all(repo.join("primus-index")).unwrap();
+        let mut add = Command::new("git");
+        let cacheinfo = format!("100644,{indexed},f");
+        add.args(["update-index", "--add", "--cacheinfo", &cacheinfo]);
+        git_env(&mut add, &repo);
+        add.env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+            .env("GIT_INDEX_FILE", repo.join("primus-index").join("s1"));
+        assert!(add.status().unwrap().success(), "update-index");
+        // 把时间改到两小时前（超过宽限期）
+        let age = |h: &str| {
+            fs::File::options()
+                .write(true)
+                .open(object(h))
+                .or_else(|_| {
+                    // 松散对象是只读的：先放开权限
+                    let mut perm = fs::metadata(object(h))?.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perm.set_readonly(false);
+                    fs::set_permissions(object(h), perm)?;
+                    fs::File::options().write(true).open(object(h))
+                })
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(7200))
+                .unwrap();
+        };
+        age(&old);
+        age(&indexed);
+        // 另一个会话索引已经缺对象（旧版维护删掉过）：写不出树，跳过它，不妨碍维护
+        let missing = run(&["hash-object", "--stdin"], Some("never written"));
+        let mut broken = Command::new("git");
+        let cacheinfo = format!("100644,{missing},g");
+        broken.args(["update-index", "--add", "--cacheinfo", &cacheinfo]);
+        git_env(&mut broken, &repo);
+        broken
+            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+            .env("GIT_INDEX_FILE", repo.join("primus-index").join("s2"));
+        assert!(broken.status().unwrap().success(), "update-index s2");
+        assert!(!object(&missing).exists());
         assert!(prune_repo(&GitCli, &repo));
         assert!(object(&kept).exists(), "可达对象保留");
         assert!(object(&fresh).exists(), "宽限期内的不可达对象保留");
         assert!(!object(&old).exists(), "过期的不可达对象删掉");
+        assert!(object(&indexed).exists(), "会话索引引用的对象保留");
+        assert!(!repo.join(INDEX_REF_DIR).join("0").exists(), "临时引用删掉");
+        assert!(!repo.join(INDEX_COPY).exists(), "索引副本删掉");
+        // 会话索引删掉之后（会话被删除），它独有的对象照常清理（维护写的临时树本身也要过了宽限期：
+        // prune 保留从宽限期内的不可达对象可达的对象，这里把全部松散对象都改旧）
+        fs::remove_file(repo.join("primus-index").join("s1")).unwrap();
+        for dir in fs::read_dir(repo.join("objects")).unwrap().flatten() {
+            let prefix = dir.file_name().to_string_lossy().into_owned();
+            if prefix.len() != 2 {
+                continue;
+            }
+            for file in fs::read_dir(dir.path()).unwrap().flatten() {
+                age(&format!("{prefix}{}", file.file_name().to_string_lossy()));
+            }
+        }
+        assert!(prune_repo(&GitCli, &repo));
+        assert!(!object(&indexed).exists(), "会话删除后清理");
+        assert!(object(&kept).exists(), "可达对象保留");
     }
 
     #[cfg(unix)]
