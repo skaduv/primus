@@ -21,6 +21,18 @@ describe("useImageObjectUrl", () => {
     expect(revoke).toHaveBeenCalledWith("blob:primus/1");
   });
 
+  it("每次渲染传入内容相同的新对象：不重新解码、不换 URL", () => {
+    const create = vi.fn(() => "blob:primus/1");
+    const revoke = vi.fn();
+    Object.assign(URL, { createObjectURL: create, revokeObjectURL: revoke });
+    const { result, rerender } = renderHook(() => useImageObjectUrl({ ...image }));
+    rerender();
+    rerender();
+    expect(result.current).toBe("blob:primus/1");
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(revoke).not.toHaveBeenCalled();
+  });
+
   it("不支持 Blob URL 时退回 data URL", () => {
     Object.assign(URL, { createObjectURL: undefined });
     const { result } = renderHook(() => useImageObjectUrl(image));

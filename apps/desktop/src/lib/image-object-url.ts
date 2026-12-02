@@ -10,27 +10,32 @@ import { useEffect, useState } from "react";
  * 但不把几 MB 的 `data:` 字符串塞进 DOM 属性（每次渲染重建、比较与样式计算都要扫一遍），
  * 而是在元素挂载后（虚拟列表里只有可见的消息挂载）才解码成 Blob，卸载时释放。
  * 返回 null 表示还没准备好（首帧先占位）。
+ * 按内容（data / mimeType 两个字符串）而不是对象引用决定是否重新解码：调用方每次渲染现场构造 image 对象
+ * 也不会反复解码、换 URL 而陷入渲染循环。
  */
 export function useImageObjectUrl(image: ImageContent | null | undefined): string | null {
   const [url, setUrl] = useState<string | null>(null);
+  const data = image?.data;
+  const mimeType = image?.mimeType;
   useEffect(() => {
-    if (!image) {
+    if (data === undefined || mimeType === undefined) {
       setUrl(null);
       return;
     }
+    const content: ImageContent = { type: "image", data, mimeType };
     let objectUrl: string | null = null;
     try {
-      objectUrl = URL.createObjectURL(base64ToBlob(image));
+      objectUrl = URL.createObjectURL(base64ToBlob(content));
     } catch {
       // 解码失败（数据损坏）或环境不支持 Blob URL：退回 data URL，至少能显示
-      setUrl(imageDataUrl(image));
+      setUrl(imageDataUrl(content));
       return;
     }
     setUrl(objectUrl);
     return () => {
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [image]);
+  }, [data, mimeType]);
   return url;
 }
 
