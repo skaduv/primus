@@ -122,6 +122,16 @@ export function WorkspacePicker({
       });
   };
 
+  // 只从最近列表移除记录（连同信任状态），不删目录；当前工作区不提供移除，避免界面与薄壳的信任状态不一致
+  const remove = (path: string) =>
+    getPlatform()
+      .then((p) => p.workspaceRemove(path))
+      .then(() => {
+        setError(null);
+        setItems((list) => list.filter((w) => w.path !== path));
+      })
+      .catch((e) => setError(failure(t.workspaceRemoveFailed, e)));
+
   const browse = () =>
     getPlatform()
       .then((p) => p.dialogPickFolder())
@@ -184,15 +194,44 @@ export function WorkspacePicker({
               filtered.map((ws) => (
                 <Menu.Item
                   key={ws.path}
-                  className={rowClass}
+                  className={cn(rowClass, "group")}
                   textValue={ws.name}
                   onSelect={() => void open(ws.path)}
+                  // 键盘：高亮行上按 Delete 移除（当前工作区除外）
+                  onKeyDown={(e) => {
+                    if (e.key !== "Delete" || current?.path === ws.path) return;
+                    e.preventDefault();
+                    void remove(ws.path);
+                  }}
                 >
                   <Icon name="folder" size="sm" className="text-muted" />
                   <Tooltip content={ws.path} side="right">
                     <span className="min-w-0 flex-1 truncate">{ws.name}</span>
                   </Tooltip>
-                  {current?.path === ws.path && <Icon name="check" size="sm" />}
+                  {current?.path === ws.path ? (
+                    <Icon name="check" size="sm" />
+                  ) : (
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      aria-label={`${t.removeWorkspace}：${ws.name}`}
+                      title={t.removeWorkspace}
+                      className={
+                        "-mr-1 flex size-5 shrink-0 items-center justify-center rounded-md text-muted opacity-0 " +
+                        "hover:bg-black/[0.08] hover:text-fg group-hover:opacity-100 group-data-[highlighted]:opacity-100 " +
+                        "focus-visible:opacity-100 dark:hover:bg-white/[0.12]"
+                      }
+                      // 不让点击冒泡成“选择该工作区”，也不关闭菜单
+                      onPointerUp={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        void remove(ws.path);
+                      }}
+                    >
+                      <Icon name="x" size="sm" />
+                    </button>
+                  )}
                 </Menu.Item>
               ))
             )}

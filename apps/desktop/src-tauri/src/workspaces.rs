@@ -193,6 +193,19 @@ impl Workspaces {
         Ok(())
     }
 
+    /// 从最近工作区移除一条记录（路径完全一致），连同信任状态一起删掉，磁盘上的目录不动。
+    /// 之后再打开同一目录按首次添加处理，需要重新确认信任。没有这条记录时什么也不做。
+    pub(crate) fn remove(&self, path: &str) -> io::Result<()> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = self.load()?;
+        let before = store.workspaces.len();
+        store.workspaces.retain(|e| e.path != path);
+        if store.workspaces.len() == before {
+            return Ok(());
+        }
+        self.save(&store)
+    }
+
     /// 读文件；不存在或内容损坏时视为空列表（损坏的文件在下次保存时被覆盖）。
     /// 其他读取错误原样返回，避免 `open` / `trust` 拿空列表覆盖原有记录。
     fn load(&self) -> io::Result<StoreFile> {
@@ -733,6 +746,33 @@ mod tests {
         let again = Workspaces::new(&app);
         assert!(again.list().unwrap()[0].trusted);
         assert!(again.open(&path).unwrap().trusted);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn remove_drops_the_entry_and_its_trust_but_keeps_the_directory() {
+        let root = temp_dir("remove");
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let ws = Workspaces::new(&root.join("app"));
+        let a_path = ws.open(a.to_str().unwrap()).unwrap().path;
+        trust_now(&ws, &a_path);
+        ws.open(b.to_str().unwrap()).unwrap();
+
+        ws.remove(&a_path).unwrap();
+        let names: Vec<_> = ws.list().unwrap().into_iter().map(|w| w.name).collect();
+        assert_eq!(names, ["b"]);
+        assert!(a.is_dir());
+        assert!(!ws.approved(&a_path));
+        // 未登记的路径：不报错，列表不变
+        ws.remove(root.join("missing").to_str().unwrap()).unwrap();
+        assert_eq!(ws.list().unwrap().len(), 1);
+        // 再次打开按首次添加处理
+        let reopened = ws.open(&a_path).unwrap();
+        assert!(reopened.needs_trust);
+        assert!(!reopened.trusted);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

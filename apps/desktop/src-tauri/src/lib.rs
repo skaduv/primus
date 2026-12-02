@@ -488,6 +488,7 @@ pub fn run() {
             commands::preview_serve,
             commands::workspace_open,
             commands::workspace_list,
+            commands::workspace_remove,
             commands::workspace_inspect,
             commands::workspace_trust,
             commands::skills_list,

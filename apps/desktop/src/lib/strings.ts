@@ -436,6 +436,8 @@ export const strings = {
     workspaceLocked: "会话开始后不能切换工作区，请新建会话",
     workspaceListFailed: "读取最近工作区失败",
     workspaceOpenFailed: "打开工作区失败",
+    removeWorkspace: "从列表移除",
+    workspaceRemoveFailed: "移除工作区失败",
     pickFolderFailed: "选择文件夹失败",
     trustTitle: "信任此工作区？",
     trustDescription:
