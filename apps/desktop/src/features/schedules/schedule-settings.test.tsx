@@ -24,6 +24,10 @@ describe("设置 · 定时任务", () => {
     expect(save.disabled).toBe(true);
     fireEvent.click(screen.getByLabelText(t.form.fullAck));
     expect(save.disabled).toBe(false);
+    // 勾选后又改了要做的事：要重新勾选
+    fireEvent.change(screen.getByLabelText(t.form.prompt), { target: { value: "总结提交" } });
+    expect(save.disabled).toBe(true);
+    fireEvent.click(screen.getByLabelText(t.form.fullAck));
     fireEvent.click(save);
 
     expect(await screen.findByText("日报")).toBeTruthy();

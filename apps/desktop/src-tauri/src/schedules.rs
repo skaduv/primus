@@ -84,6 +84,9 @@ pub(crate) struct Run {
     pub(crate) at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) session_file: Option<String>,
+    /// 运行时的工作区（任务之后可能改了工作区，打开旧会话要用当时的）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) summary: Option<String>,
 }
@@ -380,7 +383,7 @@ pub(crate) fn load_tasks(dir: &Path) -> Vec<Task> {
 
 pub(crate) fn load_task(dir: &Path, id: &str) -> Option<Task> {
     let file = task_file(dir, id)?;
-    if !plain_file(&file) {
+    if !plain_dir(dir) || !plain_file(&file) {
         return None;
     }
     let task: Task = serde_json::from_slice(&fs::read(&file).ok()?).ok()?;
@@ -398,6 +401,9 @@ pub(crate) fn delete_task(dir: &Path, id: &str) -> io::Result<bool> {
     let Some(file) = task_file(dir, id) else {
         return Ok(false);
     };
+    if !plain_dir(dir) {
+        return Err(io::Error::other("定时任务目录不可用"));
+    }
     let existed = plain_file(&file);
     if existed {
         fs::remove_file(&file)?;
@@ -420,10 +426,15 @@ pub(crate) fn take_triggers(dir: &Path) -> Vec<String> {
             let name = e.file_name().to_string_lossy().into_owned();
             let id = name.strip_suffix(".trigger")?.to_owned();
             let path = e.path();
-            // 链接也删掉，但不当作请求
+            // 链接也删掉，但不当作请求；删不掉的留到下一轮（不能既保留文件又运行，否则会跑两次）
             let ok = valid_id(&id) && plain_file(&path);
-            let _ = fs::remove_file(&path);
-            ok.then_some(id)
+            match fs::remove_file(&path) {
+                Ok(()) => ok.then_some(id),
+                Err(e) => {
+                    eprintln!("[scheduler] 删除触发文件失败：{e}");
+                    None
+                }
+            }
         })
         .collect();
     ids.sort();
@@ -446,15 +457,24 @@ pub(crate) struct State {
     pub(crate) last_due: HashMap<String, i64>,
 }
 
-pub(crate) fn load_state(dir: &Path) -> State {
-    let file = dir.join(STATE_FILE);
-    if !plain_file(&file) {
-        return State::default();
+/// 读取领取状态：文件不存在时为空；读不了（目录不可用、读取出错）时报错，这一轮不领取任何触发，
+/// 免得把已领取的当成没领取而重跑。内容损坏（不应发生：总是原子写）按空状态处理。
+pub(crate) fn load_state(dir: &Path) -> io::Result<State> {
+    if fs::symlink_metadata(dir).is_ok_and(|m| !(m.is_dir() && plain(&m))) {
+        return Err(io::Error::other("定时任务目录不可用"));
     }
-    fs::read(&file)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    let file = dir.join(STATE_FILE);
+    match fs::symlink_metadata(&file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(State::default()),
+        Err(e) => return Err(e),
+        Ok(m) if !(m.is_file() && plain(&m)) => return Err(io::Error::other("状态文件不可用")),
+        Ok(_) => {}
+    }
+    let bytes = fs::read(&file)?;
+    Ok(serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        eprintln!("[scheduler] 状态文件损坏，按空状态处理：{e}");
+        State::default()
+    }))
 }
 
 pub(crate) fn save_state(dir: &Path, state: &State) -> io::Result<()> {
@@ -465,6 +485,11 @@ pub(crate) fn save_state(dir: &Path, state: &State) -> io::Result<()> {
 
 /// 追加一行运行记录并落盘；行数超过上限时压缩（每次运行只留最后一行、保留最近的若干次）。
 pub(crate) fn append_run(dir: &Path, run: &Run) -> io::Result<()> {
+    // 计时线程与运行线程都会追加：从追加到压缩替换整段持锁，压缩不会丢掉别人刚写入的一行
+    static RUNS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = RUNS_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     ensure_dir(dir)?;
     let file = dir.join(RUNS_FILE);
     if fs::symlink_metadata(&file).is_ok_and(|m| !plain(&m)) {
@@ -510,7 +535,7 @@ pub(crate) fn append_run(dir: &Path, run: &Run) -> io::Result<()> {
 /// 全部运行（同一 runId 取最后一行），新的在前。解析不了的行跳过。
 pub(crate) fn read_runs(dir: &Path) -> Vec<Run> {
     let file = dir.join(RUNS_FILE);
-    if !plain_file(&file) {
+    if !plain_dir(dir) || !plain_file(&file) {
         return Vec::new();
     }
     let Ok(bytes) = fs::read(&file) else {
@@ -707,10 +732,16 @@ mod tests {
         assert_eq!(take_triggers(&dir), vec![t.id.clone()]);
         assert!(take_triggers(&dir).is_empty());
 
-        let mut st = load_state(&dir);
+        let mut st = load_state(&dir).unwrap();
         st.last_due.insert(t.id.clone(), 42);
         save_state(&dir, &st).unwrap();
-        assert_eq!(load_state(&dir).last_due.get(&t.id), Some(&42));
+        assert_eq!(load_state(&dir).unwrap().last_due.get(&t.id), Some(&42));
+        assert!(
+            load_state(&dir.join("missing"))
+                .unwrap()
+                .last_due
+                .is_empty()
+        );
 
         let run = |id: &str, state: &str| Run {
             run_id: id.into(),
@@ -719,6 +750,7 @@ mod tests {
             state: state.into(),
             at: "a".into(),
             session_file: None,
+            workspace: None,
             summary: None,
         };
         append_run(&dir, &run("r1", "running")).unwrap();
@@ -770,7 +802,10 @@ mod tests {
         let linked = dir.join("linked");
         std::os::unix::fs::symlink(&outside, &linked).unwrap();
         assert!(load_tasks(&linked).is_empty());
+        assert!(load_task(&linked, &t.id).is_none());
         assert!(save_task(&linked, &t).is_err());
+        assert!(delete_task(&linked, &t.id).is_err());
+        assert!(load_state(&linked).is_err());
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(&outside).unwrap();
     }

@@ -759,6 +759,8 @@ export interface ScheduleRun {
   /** 这条记录写下的时间（ISO） */
   at: string;
   sessionFile?: string;
+  /** 运行时的工作区（任务之后可能改了工作区，打开旧会话用这个） */
+  workspace?: string;
   /** 最后一条回复的前 140 字，或出错原因 */
   summary?: string;
 }

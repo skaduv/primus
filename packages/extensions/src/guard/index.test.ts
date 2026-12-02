@@ -10,6 +10,7 @@ import {
   createGuard,
   decide,
   decidePlan,
+  deniedUnattended,
   describeCall,
   insideLoadedSkill,
   insideWorkspace,
@@ -426,6 +427,29 @@ describe("primus-guard 扩展", () => {
       reason: UNATTENDED_ASK_REASON,
     });
     expect(ac.ui.select).not.toHaveBeenCalled();
+  });
+
+  it("无人值守：数据根不叫 data 时也拒绝写 App 配置目录与 Core 目录；生图参考图不许取自 ~/.ssh", () => {
+    const root = "/x/.dev-data/users/u1";
+    const ge = {
+      platform: "linux" as const,
+      home: "/home/me",
+      env: {
+        PRIMUS_SCHEDULES_DIR: `${root}/app/schedules`,
+        PRIMUS_CODING_AGENT_DIR: `${root}/core`,
+      },
+      real: (p: string) => p,
+    };
+    const w = (path: string) => deniedUnattended({ toolName: "write", input: { path } }, cwd, ge);
+    expect(w(`${root}/app/schedules/t_aaaaaaaa.json`)).toBe(true);
+    expect(w(`${root}/app/settings.json`)).toBe(true);
+    expect(w(`${root}/core/settings.json`)).toBe(true);
+    expect(w(`${root}/chat/notes.md`)).toBe(false);
+    expect(w("/work/a.ts")).toBe(false);
+    const img = (images: string[]) =>
+      deniedUnattended({ toolName: "generate_image", input: { prompt: "x", images } }, cwd, ge);
+    expect(img(["/home/me/.ssh/id_rsa"])).toBe(true);
+    expect(img(["/work/a.png"])).toBe(false);
   });
 
   it("schedule 工具任何模式都放行（完全访问的任务由工具自己确认）", () => {

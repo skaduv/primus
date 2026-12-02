@@ -29,6 +29,7 @@ import {
   IMAGEGEN_TOOL,
   MEMORY_TOOL,
   SCHEDULE_TOOL,
+  SCHEDULES_DIR_ENV,
   SSH_EXEC_TOOL,
   SSH_LS_TOOL,
   SSH_READ_TOOL,
@@ -514,21 +515,52 @@ export const UNATTENDED_ASK_REASON = "定时任务无人值守运行，需要用
  * 写入受保护路径（.env*、.git、~/.ssh、App 数据目录，含定时任务目录本身）、读取 ~/.ssh、
  * 强制推送 / 下载后执行、命令里提到受保护路径，一律拒绝。返回 true 表示拒绝。
  */
+/**
+ * 无人值守时另外不许写入的 App 目录（不依赖数据根名为 data：开发环境与便携模式的数据根名字不同）：
+ * App 配置目录（`PRIMUS_SCHEDULES_DIR` 的上级，含定时任务、设置、工作区信任）与 Core 用户目录
+ */
+function unattendedRoots(env: Record<string, string | undefined>): string[] {
+  const roots: string[] = [];
+  const schedules = env[SCHEDULES_DIR_ENV];
+  if (schedules) roots.push(dirname(resolve(schedules)));
+  const core = agentDirOf(env);
+  if (core) roots.push(core);
+  return roots;
+}
+
+function writesUnattendedRoot(p: string, ge: GuardEnv): boolean {
+  return unattendedRoots(ge.env).some(
+    (root) => within(root, p, ge.platform) || within(realDir(root, ge.real), p, ge.platform),
+  );
+}
+
 export function deniedUnattended(
   call: ToolCall,
   cwd: string,
   ge: GuardEnv = defaultEnv(),
 ): boolean {
+  const ssh = join(ge.home, ".ssh");
+  const inSsh = (p: string) =>
+    within(ssh, p, ge.platform) || within(realPath(ssh, ge.real), p, ge.platform);
+  // 生图的参考图会被读取并上传：不许取自 ~/.ssh
+  const images = call.input?.images;
+  if (call.toolName === IMAGEGEN_TOOL && Array.isArray(images)) {
+    return images.some((img) => {
+      if (typeof img !== "string") return false;
+      const abs = resolveToolPath(img, cwd, ge.platform, ge.home);
+      return inSsh(abs) || inSsh(realPath(abs, ge.real));
+    });
+  }
   const raw = targetPath(call);
   if (raw !== undefined && (READ_TOOLS.has(call.toolName) || EDIT_TOOLS.has(call.toolName))) {
     const abs = resolveToolPath(raw, cwd, ge.platform, ge.home);
     const paths = [abs, realPath(abs, ge.real)];
     if (EDIT_TOOLS.has(call.toolName))
-      return paths.some((p) => isProtectedPath(p, ge.env, ge.platform, ge.home, ge.real));
-    const ssh = join(ge.home, ".ssh");
-    return paths.some(
-      (p) => within(ssh, p, ge.platform) || within(realPath(ssh, ge.real), p, ge.platform),
-    );
+      return paths.some(
+        (p) =>
+          isProtectedPath(p, ge.env, ge.platform, ge.home, ge.real) || writesUnattendedRoot(p, ge),
+      );
+    return paths.some(inSsh);
   }
   const command = call.input?.command;
   if ((call.toolName === "bash" || call.toolName === "powershell") && typeof command === "string")

@@ -4,7 +4,7 @@
 // 计时与执行在薄壳，这里只读写任务；任务或运行变化时薄壳经 scheduleWatch 通知刷新。
 
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/icons";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip } from "@/components/ui/tooltip";
@@ -145,6 +145,12 @@ export function ScheduleSettings() {
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
+  /** 每打开一次编辑器加一：保存成功只关闭发起保存的那个编辑器 */
+  const editorKey = useRef(0);
+  const openEditor = (d: Draft) => {
+    editorKey.current += 1;
+    setDraft(d);
+  };
   const [expanded, setExpanded] = useState<string | null>(null);
   const [runs, setRuns] = useState<ScheduleRun[]>([]);
   const [deleting, setDeleting] = useState<string | null>(null);
@@ -210,7 +216,8 @@ export function ScheduleSettings() {
 
   const openRun = (run: ScheduleRun) => {
     if (!run.sessionFile) return;
-    const workspace = items?.find((i) => i.task.id === run.scheduleId)?.task.workspace ?? "";
+    const workspace =
+      run.workspace ?? items?.find((i) => i.task.id === run.scheduleId)?.task.workspace ?? "";
     useSessionsStore.getState().openSession({ path: run.sessionFile, id: "", workspace });
     router.push("/");
   };
@@ -218,14 +225,19 @@ export function ScheduleSettings() {
   if (draft) {
     return (
       <ScheduleEditor
+        key={editorKey.current}
         draft={draft}
         workspaces={workspaces}
         onChange={setDraft}
-        onCancel={() => setDraft(null)}
-        onSaved={() => {
+        onCancel={() => {
+          editorKey.current += 1;
           setDraft(null);
+        }}
+        onSaved={(key) => {
+          if (key === editorKey.current) setDraft(null);
           void reload();
         }}
+        editorKey={editorKey.current}
       />
     );
   }
@@ -240,7 +252,7 @@ export function ScheduleSettings() {
           <button
             type="button"
             className={settingsButtonClass}
-            onClick={() => setDraft(emptyDraft(workspaces[0]?.path ?? ""))}
+            onClick={() => openEditor(emptyDraft(workspaces[0]?.path ?? ""))}
           >
             <Icon name="plus" size="sm" />
             {t.create}
@@ -301,7 +313,7 @@ export function ScheduleSettings() {
                     <button
                       type="button"
                       className={settingsButtonClass}
-                      onClick={() => setDraft(draftOf(item))}
+                      onClick={() => openEditor(draftOf(item))}
                     >
                       {t.edit}
                     </button>
@@ -377,17 +389,23 @@ export function ScheduleSettings() {
 function ScheduleEditor({
   draft,
   workspaces,
+  editorKey,
   onChange,
   onCancel,
   onSaved,
 }: {
   draft: Draft;
   workspaces: WorkspaceInfo[];
+  /** 打开这个编辑器时的编号，保存成功时交回 */
+  editorKey: number;
   onChange: (d: Draft) => void;
   onCancel: () => void;
-  onSaved: () => void;
+  onSaved: (editorKey: number) => void;
 }) {
-  const [ack, setAck] = useState(false);
+  /** 勾选“我了解”时的内容（提示词、工作区、权限）；之后改了这些就要重新勾选 */
+  const signature = JSON.stringify([draft.prompt.trim(), draft.workspace, draft.permissionMode]);
+  const [ackFor, setAckFor] = useState<string | null>(null);
+  const ack = ackFor === signature;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const set = (patch: Partial<Draft>) => onChange({ ...draft, ...patch });
@@ -418,7 +436,7 @@ function ScheduleEditor({
     };
     try {
       await (await getPlatform()).scheduleSave(input);
-      onSaved();
+      onSaved(editorKey);
     } catch (e) {
       setError(`${f.saveFailed}：${(e as Error)?.message ?? e}`);
       setSaving(false);
@@ -541,7 +559,6 @@ function ScheduleEditor({
             value={draft.permissionMode}
             onValueChange={(value) => {
               set({ permissionMode: value as SchedulePermission });
-              setAck(false);
             }}
             options={(["full", "edit", "ask"] as const).map((m) => ({
               value: m,
@@ -553,7 +570,11 @@ function ScheduleEditor({
           <div className="flex flex-col gap-2 px-4 py-3.5">
             <p className="text-xs leading-relaxed text-danger">{f.fullWarning}</p>
             <label className="flex cursor-pointer items-center gap-2 text-sm text-fg">
-              <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} />
+              <input
+                type="checkbox"
+                checked={ack}
+                onChange={(e) => setAckFor(e.target.checked ? signature : null)}
+              />
               {f.fullAck}
             </label>
           </div>

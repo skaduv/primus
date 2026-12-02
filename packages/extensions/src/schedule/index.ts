@@ -252,6 +252,9 @@ export function createSchedule(deps: ScheduleDeps = { env: process.env, now: () 
           if (risky) {
             const refused = await confirmFull(task, ctx);
             if (refused) return fail(refused);
+            // 等确认期间任务可能已在别处被修改、停用或删除：不覆盖
+            if (store.get(old.id)?.updatedAt !== old.updatedAt)
+              return fail("确认期间任务已被修改或删除，请重新查看后再改");
           }
           store.save(task);
           return ok(`已更新定时任务：\n${describeTask(task)}`, { task });

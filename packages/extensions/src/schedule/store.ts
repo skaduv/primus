@@ -149,6 +149,7 @@ export class ScheduleStore {
 
   get(id: string): ScheduleTask | undefined {
     const file = this.fileOf(id, "json");
+    if (!isPlainDir(this.dir)) return undefined;
     try {
       const st = lstatSync(file);
       if (!st.isFile() || st.isSymbolicLink()) return undefined;
@@ -166,6 +167,8 @@ export class ScheduleStore {
 
   delete(id: string): boolean {
     const file = this.fileOf(id, "json");
+    // 目录是链接时不删（否则会删到链接目标里的文件）
+    if (!isPlainDir(this.dir)) throw new ScheduleError("定时任务目录不可用");
     const existed = this.get(id) !== undefined;
     rmSync(file, { force: true });
     rmSync(this.fileOf(id, "trigger"), { force: true });
@@ -181,6 +184,7 @@ export class ScheduleStore {
   /** 某个任务最近的运行（新的在前）；runs.jsonl 不完整的行跳过 */
   runs(id?: string, limit = 10): ScheduleRun[] {
     let text = "";
+    if (!isPlainDir(this.dir)) return [];
     try {
       const file = join(this.dir, "runs.jsonl");
       const st = lstatSync(file);

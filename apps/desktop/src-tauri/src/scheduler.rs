@@ -46,6 +46,8 @@ struct Queued {
 struct Active {
     task_id: String,
     session_key: Option<String>,
+    /// 还没发出 prompt 时用户点了停止：发 prompt 前检查，不再开始
+    cancelled: bool,
 }
 
 #[derive(Default)]
@@ -159,14 +161,15 @@ impl Scheduler {
                 self.notify_listener();
                 return true;
             }
-            inner
-                .active
-                .as_ref()
-                .filter(|a| a.task_id == task_id)
-                .and_then(|a| a.session_key.clone())
+            let Some(active) = inner.active.as_mut().filter(|a| a.task_id == task_id) else {
+                return false;
+            };
+            // 发 prompt 之前（正在打开会话）也能停：标记取消，发 prompt 前检查；已发出的再发 abort
+            active.cancelled = true;
+            active.session_key.clone()
         };
         let Some(key) = key else {
-            return false;
+            return true;
         };
         let sessions = app.state::<AppSessions>();
         let supervisor = app.state::<Supervisor>();
@@ -184,6 +187,20 @@ impl Scheduler {
         session_file: Option<String>,
         summary: Option<String>,
     ) {
+        self.record_in(task_id, run_id, due, state, session_file, None, summary);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_in(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        due: &str,
+        state: &str,
+        session_file: Option<String>,
+        workspace: Option<String>,
+        summary: Option<String>,
+    ) {
         let run = Run {
             run_id: run_id.to_owned(),
             schedule_id: task_id.to_owned(),
@@ -191,6 +208,7 @@ impl Scheduler {
             state: state.to_owned(),
             at: schedules::iso(Utc::now().timestamp_millis()),
             session_file,
+            workspace,
             summary,
         };
         if let Err(e) = schedules::append_run(&self.dir, &run) {
@@ -236,7 +254,15 @@ impl Scheduler {
     fn tick(self: &Arc<Self>, app: &AppHandle) {
         let tasks = schedules::load_tasks(&self.dir);
         let now = Utc::now();
-        let mut state = schedules::load_state(&self.dir);
+        // 读不了领取状态时这一轮不领取（立即运行的请求也留到下一轮）
+        let mut state = match schedules::load_state(&self.dir) {
+            Ok(state) => state,
+            Err(e) => {
+                eprintln!("[scheduler] 读取状态失败：{e}");
+                self.pump(app);
+                return;
+            }
+        };
         let before = state.last_due.len();
         state
             .last_due
@@ -264,9 +290,10 @@ impl Scheduler {
         for (task, due) in fire {
             self.enqueue(task, due);
         }
+        // 触发文件可能比上面的任务列表新（刚建的任务马上“立即运行”）：按 id 重新读
         for id in triggers {
-            if let Some(task) = tasks.iter().find(|t| t.id == id) {
-                self.enqueue(task, now.timestamp_millis());
+            if let Some(task) = schedules::load_task(&self.dir, &id) {
+                self.enqueue(&task, now.timestamp_millis());
             }
         }
         self.enabled.store(
@@ -294,6 +321,7 @@ impl Scheduler {
                 inner.active = Some(Active {
                     task_id: q.task_id.clone(),
                     session_key: None,
+                    cancelled: false,
                 });
                 q
             };
@@ -338,7 +366,16 @@ impl Scheduler {
     }
 
     fn execute(&self, app: &AppHandle, task: &Task, run_id: &str, due: &str) {
-        self.record(&task.id, run_id, due, "running", None, None);
+        let workspace = Some(task.workspace.clone());
+        self.record_in(
+            &task.id,
+            run_id,
+            due,
+            "running",
+            None,
+            workspace.clone(),
+            None,
+        );
         self.notify_listener();
         let outcome = self.run_session(app, task);
         let (state, title) = match &outcome.result {
@@ -356,12 +393,13 @@ impl Scheduler {
             Ok(()) => outcome.summary.clone(),
             Err(e) => Some(schedules::clamp_summary(e)),
         };
-        self.record(
+        self.record_in(
             &task.id,
             run_id,
             due,
             state,
             outcome.session_file.clone(),
+            workspace,
             summary.clone(),
         );
         notify(app, task, title, summary.as_deref().unwrap_or(""), run_id);
@@ -418,7 +456,13 @@ impl Scheduler {
             error: None,
             aborted: false,
         };
-        out.result = conv.drive(task);
+        let cancelled = || {
+            lock(&self.inner)
+                .active
+                .as_ref()
+                .is_some_and(|a| a.cancelled)
+        };
+        out.result = conv.drive(task, &cancelled);
         out.summary = conv.summary.clone();
         if let Ok(state) = conv.request(json!({ "type": "get_state" }), REQUEST_TIMEOUT) {
             out.session_file = state
@@ -602,7 +646,7 @@ impl Conversation<'_> {
         Ok(true)
     }
 
-    fn drive(&mut self, task: &Task) -> Result<(), String> {
+    fn drive(&mut self, task: &Task, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
         if let Some((provider, model)) = task.model.split_once('/') {
             self.request(
                 json!({ "type": "set_model", "provider": provider, "modelId": model }),
@@ -615,10 +659,17 @@ impl Conversation<'_> {
             json!({ "type": "set_session_name", "name": name }),
             REQUEST_TIMEOUT,
         );
+        if cancelled() {
+            return Err("已停止".into());
+        }
         let response = self.request(
             json!({ "type": "prompt", "message": task.prompt }),
             REQUEST_TIMEOUT,
         )?;
+        // 停止与发 prompt 交错（停止时发的 abort 早于 prompt 到达）：这里补发一次
+        if cancelled() {
+            let _ = self.send(&json!({ "type": "abort" }));
+        }
         if response
             .pointer("/data/disposition")
             .and_then(Value::as_str)
