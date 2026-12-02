@@ -16,6 +16,7 @@ mod git;
 mod images;
 mod job;
 mod local_proxy;
+mod maintenance;
 mod market;
 mod mcp_config;
 mod memory_settings;
@@ -291,6 +292,8 @@ pub fn run() {
             let window_state_file = data_paths.app_dir().join("window-state.json");
             let market_skills_dir = data_paths.market_skills_dir();
             let market_dirs = market::MarketDirs::new(&data_paths);
+            let checkpoints_dir = data_paths.checkpoints_dir();
+            let tmp_dir = data_paths.tmp_dir();
             move |app| {
                 eprintln!("[startup] 进入 setup：{} ms", startup.elapsed().as_millis());
                 // 待装的更新（第 3.6 节）：插件（含单实例）已初始化，到这里已确认是主实例；在创建窗口、写入模型配置
@@ -469,6 +472,8 @@ pub fn run() {
                 scheduler::start(app.handle());
                 // 主窗口起来后约 10 秒自动检查更新，之后每 24 小时一次（自动更新关闭时跳过，失败只记日志）
                 updater::start_auto_check(app.handle().clone(), updater);
+                // 后台维护：约 1 分钟后清理 Core 临时目录里超过 24 小时的文件，并对空闲的检查点影子仓库做 git gc
+                maintenance::spawn_startup(checkpoints_dir, tmp_dir);
                 Ok(())
             }
         })

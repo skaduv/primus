@@ -713,9 +713,15 @@ fn delete_session_and_data<S: BatchSink + Clone>(
             {
                 eprintln!("删除会话 {id} 的子 Agent 索引失败：{e}");
             }
+            // 先记下有本会话检查点引用的影子仓库，删掉引用后在后台清理变得不可达的对象
+            let repos = crate::maintenance::repos_with_session(
+                checkpoints,
+                &crate::subagents::checkpoint_key(&id),
+            );
             for e in crate::subagents::remove_session_data(artifacts, checkpoints, &id) {
                 eprintln!("删除会话 {id} 的附属数据失败：{e}");
             }
+            crate::maintenance::spawn_prune(repos);
         }
     }
     notifier.notify();
