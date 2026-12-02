@@ -9,7 +9,7 @@
 | 文件 | 来源 | 本项目改动 |
 |------|------|------------|
 | `glass.tsx` | registry `glass` | ① `noUncheckedIndexedAccess` 下补 7 处非空断言（`slotsRef.current[i]!`、`colSlope[col]!`、`key[0]!`）；② `useGlassDark` 订阅前先同步一次 `dark` 类（修复首帧到订阅之间切换主题被漏掉） |
-| `glass-webgl.ts` | registry `glass` | 1 处非空断言（`key[0]!`） |
+| `glass-webgl.ts` | registry `glass` | ① 1 处非空断言（`key[0]!`）；② 空闲 CPU：页面隐藏（`document.hidden`）时停掉 rAF 循环、回到前台再启动；`render` 加脏检查（源是静态图片且画布尺寸、参数、各镜片位置 / 圆角 / data 属性都没变、折射贴图都已就绪时跳过整帧，保留上一帧画面），镜片的 `getBoundingClientRect` / 圆角每帧只读一次 |
 | `glass-motion.ts` | registry `glass-motion` | 无 |
 | `glass-button.tsx` | registry `glass-button` | 按钮文字字号 `text-[15px]` 改为字号令牌 `text-md`（同为 15px） |
 | `glass-surface.tsx` | registry `glass-surface` | ① `backdrop` 开关（看不见背后画面时关掉 backdrop-filter）；② 尺寸连续变化（展开动画、内容到达）时不逐帧重画折射贴图：沿用旧贴图拉伸，尺寸稳定 160ms 后再生成（`MAP_SETTLE_MS`），首次与缓存命中立即使用 |

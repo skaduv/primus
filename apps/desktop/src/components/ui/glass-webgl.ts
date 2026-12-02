@@ -280,6 +280,8 @@ class GlassWebGLRenderer {
   private srcH = 0;
   private running = false;
   private disposed = false;
+  /** 上一帧画面的输入签名（脏检查）：静态源与布局都没变时跳过整帧，空串表示下一帧必须重画 */
+  private lastFrame = "";
 
   attach(
     container: HTMLDivElement,
@@ -316,6 +318,7 @@ class GlassWebGLRenderer {
     const onLost = (event: Event) => {
       event.preventDefault();
       this.running = false;
+      this.lastFrame = "";
       cancelAnimationFrame(this.raf);
       this.srcUploaded = false;
       this.srcTexture = null;
@@ -333,6 +336,7 @@ class GlassWebGLRenderer {
       this.initGL();
       this.mapCache.clear();
       this.pending.clear();
+      this.lastFrame = "";
       this.start();
     };
     canvas.addEventListener("webglcontextlost", onLost as EventListener);
@@ -361,6 +365,11 @@ class GlassWebGLRenderer {
       if (!this.running) {
         return;
       }
+      // 页面隐藏时停下（回到前台由 visibilitychange 重新启动）
+      if (document.hidden) {
+        this.running = false;
+        return;
+      }
       this.render(
         container,
         lensLayer,
@@ -372,12 +381,21 @@ class GlassWebGLRenderer {
       this.raf = requestAnimationFrame(tick);
     };
     this.start = () => {
-      if (this.running) {
+      if (this.running || this.disposed || document.hidden) {
         return;
       }
       this.running = true;
       this.raf = requestAnimationFrame(tick);
     };
+    const onVisibility = () => {
+      if (document.hidden) {
+        this.running = false;
+        cancelAnimationFrame(this.raf);
+      } else {
+        this.start();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     this.start();
 
     return () => {
@@ -391,6 +409,7 @@ class GlassWebGLRenderer {
       ) {
         source.cancelVideoFrameCallback(this.rvfc);
       }
+      document.removeEventListener("visibilitychange", onVisibility);
       canvas.removeEventListener("webglcontextlost", onLost as EventListener);
       canvas.removeEventListener("webglcontextrestored", onRestored);
       const ctx = this.gl;
@@ -605,6 +624,28 @@ class GlassWebGLRenderer {
     );
     const cw = Math.max(1, Math.round(base.width * dpr));
     const ch = Math.max(1, Math.round(base.height * dpr));
+    // 脏检查：源是静态图片（视频、画布每帧可能变）且尺寸、参数、各镜片的位置与样式都和上一帧相同时，
+    // 画布保留上一帧，不清空、不重画
+    const p = options.getParams();
+    const dyn = options.getDynamics();
+    const marks = lensLayer.querySelectorAll<HTMLElement>("[data-glass-lens]");
+    const markStates: { r: DOMRect; radius: string }[] = [];
+    let frame = `${cw}x${ch}@${base.left},${base.top}|${JSON.stringify(p)}|${JSON.stringify(dyn ?? null)}`;
+    for (let i = 0; i < SLOTS; i++) {
+      const mark = marks[i];
+      if (!mark) {
+        break;
+      }
+      const r = mark.getBoundingClientRect();
+      const radius = getComputedStyle(mark).borderTopLeftRadius;
+      markStates.push({ r, radius });
+      frame += `|${r.left},${r.top},${r.width},${r.height},${radius},${JSON.stringify(mark.dataset)}`;
+    }
+    const staticSource = source instanceof HTMLImageElement;
+    if (staticSource && this.srcUploaded && frame === this.lastFrame) {
+      return;
+    }
+    this.lastFrame = "";
     if (gl.canvas.width !== cw || gl.canvas.height !== ch) {
       gl.canvas.width = cw;
       gl.canvas.height = ch;
@@ -615,9 +656,8 @@ class GlassWebGLRenderer {
     if (!this.uploadSource(source, isVideo, supportsRVFC)) {
       return;
     }
-
-    const p = options.getParams();
-    const dyn = options.getDynamics();
+    // 折射贴图都已就绪时才记下签名：还在生成的贴图到达后要重画
+    let allMapsReady = true;
     const zoom = dyn?.zoom ?? 1;
     const depthMul = dyn?.depthMul ?? 1;
     const dispScale = Math.min(p.scaleMax * base.width * zoom, p.maxDisplacement);
@@ -647,13 +687,13 @@ class GlassWebGLRenderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.srcTexture);
 
-    const marks = lensLayer.querySelectorAll<HTMLElement>("[data-glass-lens]");
     for (let i = 0; i < SLOTS; i++) {
       const mark = marks[i];
-      if (!mark) {
+      const state = markStates[i];
+      if (!mark || !state) {
         continue;
       }
-      const r = mark.getBoundingClientRect();
+      const r = state.r;
       if (r.width < 2 || r.height < 2) {
         continue;
       }
@@ -667,8 +707,8 @@ class GlassWebGLRenderer {
       const rectH = Math.round(r.height * 2) / 2;
       const genW = md ? Math.round(md.halfW * 4) / 2 : rectW;
       const genH = md ? Math.round(md.halfH * 4) / 2 : rectH;
-      const radiusParts = getComputedStyle(mark)
-        .borderTopLeftRadius.split(" ")
+      const radiusParts = state.radius
+        .split(" ")
         .map((v) => Math.round(Number.parseFloat(v) * 2) / 2 || 0);
       const cssRadius = radiusParts[0] ?? 0;
       const cssRadiusY = radiusParts[1] ?? cssRadius;
@@ -707,6 +747,7 @@ class GlassWebGLRenderer {
         edgeFalloff: p.edgeFalloff,
       });
       if (!entry.ready || !entry.texture) {
+        allMapsReady = false;
         continue;
       }
       const fx = Math.round((r.left - base.left) * 2) / 2;
@@ -738,6 +779,9 @@ class GlassWebGLRenderer {
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, entry.texture);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+    if (allMapsReady) {
+      this.lastFrame = frame;
     }
   }
 }

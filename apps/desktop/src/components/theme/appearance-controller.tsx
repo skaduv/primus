@@ -26,6 +26,17 @@ export function AppearanceController() {
     return () => media?.removeEventListener("change", apply);
   }, [theme]);
 
+  // 页面不可见时给 <html> 加 page-hidden：globals.css 据此暂停所有 CSS 动画（空闲时不占合成器）
+  useEffect(() => {
+    const apply = () => document.documentElement.classList.toggle("page-hidden", document.hidden);
+    apply();
+    document.addEventListener("visibilitychange", apply);
+    return () => {
+      document.removeEventListener("visibilitychange", apply);
+      document.documentElement.classList.remove("page-hidden");
+    };
+  }, []);
+
   // 玻璃效果拉到最低：窗口背景完全透明（关闭亚克力、去掉底层着色）；其余档位保持磨砂，滑块只改界面着色深度
   const clear = useEffectiveTint() === 0;
   useEffect(() => {
