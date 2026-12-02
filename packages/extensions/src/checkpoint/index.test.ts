@@ -446,7 +446,7 @@ describe("primus-checkpoint", () => {
     expect(all).toEqual({ available: true, files: [], checkpoints: [] });
   });
 
-  it("会话索引引用的对象被 prune 删掉后，下一次快照丢掉索引重建，检查点照常可用", async () => {
+  it("会话索引引用的对象被 prune 删掉后，下一次快照按 head 重建索引，检查点照常可用、已跟踪的被忽略文件不丢", async () => {
     write("a.txt", "a\n");
     const f = fakePi();
     checkpoint(f.pi, { env });
@@ -470,10 +470,14 @@ describe("primus-checkpoint", () => {
     expect(existsSync(loose)).toBe(true);
     // 模拟后台维护的 git prune 删掉了这个不可达对象
     rmSync(loose, { force: true });
+    // 已跟踪的文件后来被 .gitignore 忽略：重建索引后仍照常跟踪，不会显示成删除
+    write(".gitignore", "a.txt\n");
     await turn(f2, c2, () => write("a.txt", "a3\n"));
     expect(c2.changes()).toMatchObject({ available: true });
     expect(c2.changes().checkpoints).toHaveLength(2);
-    expect(c2.changes().files.map((x) => x.path)).toEqual(["a.txt"]);
+    expect(c2.changes().files).toEqual([
+      expect.objectContaining({ path: "a.txt", status: "modified" }),
+    ]);
     expect(existsSync(loose)).toBe(true);
   });
 

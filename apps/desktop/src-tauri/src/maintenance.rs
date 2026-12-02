@@ -6,6 +6,9 @@
 //!   这里与它们没有共享锁，安全性靠 git 自己的约定：只用 `git gc` / `git prune` 的宽限期
 //!   （[`PRUNE_GRACE`]，远大于扩展单次快照的 120 秒上限）——刚写入、或被 `git add` 复用而刷新了时间的对象不会被删；
 //!   `gc` 自带 `gc.pid` 互斥，并关掉 `pack-refs`（不和 `update-ref` 抢 `packed-refs.lock`）。
+//!   `git add` 只在重新哈希文件时刷新对象时间；会话索引（`primus-index/*`）不算根，其中 stat 未变、只被它引用的对象
+//!   过了宽限期仍会被删。扩展对此有恢复：`write-tree` 报缺对象时按该会话 head 快照重建索引并重新暂存
+//!   （`packages/extensions/src/checkpoint/store.ts` 的 `currentTree`），所以这里不必把会话索引当根。
 //! - 仓库里有任何进行中的 git 锁文件（`*.lock`）时本次跳过；本进程内同一仓库同时只有一个维护任务
 //!   （[`RUNNING`]），跨进程用 `primus-maintenance.lock`（创建失败即跳过，超过一小时视为残留）。
 //! - 启动时的例行维护只在仓库空闲（最近 [`REPO_IDLE`] 内没有会话索引写入）时做，且每个仓库每天最多一次；

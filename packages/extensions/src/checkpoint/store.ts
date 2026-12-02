@@ -273,7 +273,12 @@ export class CheckpointStore {
   /**
    * 把工作区当前状态写成树（不建提交）。changes() / diff() / restore() 写的树不进提交链，
    * 其中的对象不可达；后台维护的 `git prune` 只把引用当根，过了宽限期就会删掉它们，而会话索引里
-   * stat 没变的条目仍指着这些对象，write-tree 会报缺对象。此时丢掉会话索引、全量重新暂存再写一次
+   * stat 没变的条目仍指着这些对象，write-tree 会报缺对象。此时按 head 快照（引用可达，不会被删）重建会话索引，
+   * 再重新暂存一次：
+   * - read-tree 写入的条目没有 stat 信息，随后的 `git add --all` 会重新读取并哈希每个文件，补回被删的对象；
+   * - 已跟踪、后来才被 .gitignore 忽略的文件仍在 head 的树里，照常跟踪（忽略规则只管未跟踪文件）；
+   * - 个别文件读不了时保留 head 里的版本，与平常 `--ignore-errors` 的行为一致，不会从快照里消失。
+   * 还没有 head（本会话第一个快照）时才清空索引从头暂存
    */
   private async currentTree(): Promise<string> {
     await this.addAll();
@@ -281,7 +286,9 @@ export class CheckpointStore {
       return (await this.text(["write-tree"])).trim();
     } catch (e) {
       if ((e as { timedOut?: boolean }).timedOut) throw e;
-      await rm(this.indexFile, { force: true });
+      const head = await this.resolveRef(this.headRef);
+      if (head) await this.git(["read-tree", `${head}^{tree}`]);
+      else await rm(this.indexFile, { force: true });
       await this.addAll();
       return (await this.text(["write-tree"])).trim();
     }
@@ -355,6 +362,8 @@ export class CheckpointStore {
     const set = new Set<string>();
     const head = await this.resolveRef(this.headRef);
     if (head) {
+      // 输出量：每个 raw 项约 100 字节 + 路径，500 轮各改 1000 个文件也只有几十 MB，
+      // 在 runGit 的 maxBuffer（git.ts 的 MAX_BUFFER = 256 MB）之内，不会被拒绝或截断
       const out = await this.text([
         "log",
         `--max-count=${MAX_REPLAY_TURNS * 2}`,
