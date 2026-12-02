@@ -41,6 +41,8 @@ import {
   type ProviderModel,
   type ProvidersChanged,
   type ProviderView,
+  type ScheduleRun,
+  type ScheduleTask,
   type SessionIndexEvent,
   type SessionSummary,
   type SpeechEvent,
@@ -472,6 +474,9 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
   };
   let notificationSettings: NotificationSettings = { ...DEFAULT_NOTIFICATION_SETTINGS };
   let notificationListener: ((tag: string) => void) | undefined;
+  let scheduleTasks: ScheduleTask[] = [];
+  let scheduleRunLog: ScheduleRun[] = [];
+  let scheduleListener: (() => void) | undefined;
   let indexListener: ((e: SessionIndexEvent) => void) | undefined;
   let indexSeq = 0;
   const notifyIndex = () => {
@@ -1158,6 +1163,9 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
       return ws;
     },
     workspaceList: async () => [...workspaces.values()],
+    workspaceRemove: async (path) => {
+      workspaces.delete(path);
+    },
     dialogPickFolder: async () => "C:\\Users\\mock\\新项目",
     dialogPickFiles: async () => [
       `${MOCK_WORKSPACE}\\README.md`,
@@ -1200,6 +1208,73 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
     },
     notificationWatch: async (onActivate) => {
       notificationListener = onActivate;
+    },
+    // 定时任务（ADR 0030）：浏览器预览只在内存中保存，立即运行直接记一次完成
+    scheduleList: async () =>
+      scheduleTasks.map((task) => {
+        const lastRun = scheduleRunLog.find((r) => r.scheduleId === task.id);
+        return {
+          task: { ...task },
+          ...(lastRun ? { lastRun } : {}),
+          running: false,
+          queued: false,
+        };
+      }),
+    scheduleSave: async (input) => {
+      const now = new Date().toISOString();
+      const old = input.id ? scheduleTasks.find((t) => t.id === input.id) : undefined;
+      if (input.id && !old) throw new Error("找不到这个定时任务");
+      if (!input.name.trim() || !input.prompt.trim()) throw new Error("名称与提示词不能为空");
+      const task: ScheduleTask = {
+        v: 1,
+        id: old?.id ?? `t_${Math.random().toString(36).slice(2, 10).padEnd(8, "0")}`,
+        name: input.name.trim(),
+        prompt: input.prompt.trim(),
+        workspace: input.workspace,
+        schedule: input.schedule,
+        permissionMode: input.permissionMode,
+        model: input.model,
+        enabled: input.enabled,
+        createdBy: old?.createdBy ?? "user",
+        createdAt: old?.createdAt ?? now,
+        updatedAt: now,
+      };
+      scheduleTasks = old
+        ? scheduleTasks.map((t) => (t.id === task.id ? task : t))
+        : [...scheduleTasks, task];
+      scheduleListener?.();
+      return { ...task };
+    },
+    scheduleDelete: async (id) => {
+      scheduleTasks = scheduleTasks.filter((t) => t.id !== id);
+      scheduleListener?.();
+    },
+    scheduleSetEnabled: async (id, enabled) => {
+      scheduleTasks = scheduleTasks.map((t) => (t.id === id ? { ...t, enabled } : t));
+      scheduleListener?.();
+    },
+    scheduleRunNow: async (id) => {
+      const task = scheduleTasks.find((t) => t.id === id);
+      if (!task) throw new Error("找不到这个定时任务");
+      const at = new Date().toISOString();
+      scheduleRunLog = [
+        {
+          runId: `r${Date.now()}`,
+          scheduleId: id,
+          due: at,
+          state: "done" as const,
+          at,
+          summary: "浏览器预览：没有真正运行",
+        },
+        ...scheduleRunLog,
+      ].slice(0, 50);
+      scheduleListener?.();
+    },
+    scheduleStop: async () => false,
+    scheduleRuns: async (id) =>
+      scheduleRunLog.filter((r) => id === undefined || r.scheduleId === id).map((r) => ({ ...r })),
+    scheduleWatch: async (onChange) => {
+      scheduleListener = onChange;
     },
     subagentSettingsGet: async () => ({ ...subagentSettings }),
     subagentSettingsSet: async (next) => {

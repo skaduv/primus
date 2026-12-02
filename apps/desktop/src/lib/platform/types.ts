@@ -4,6 +4,10 @@ import type {
   MarketPluginConnector,
   MemorySettings,
   RpcCommand,
+  ScheduleInput,
+  ScheduleItem,
+  ScheduleRun,
+  ScheduleTask,
   SshConnectResult,
   SubagentSettings,
   UsageCallsPage,
@@ -14,6 +18,13 @@ import type {
 } from "@primus/protocol";
 
 export type {
+  ScheduleInput,
+  ScheduleItem,
+  SchedulePermission,
+  ScheduleRun,
+  ScheduleRunState,
+  ScheduleSpec,
+  ScheduleTask,
   SshAuthMethod,
   SshConnectResult,
   SshConnectStatus,
@@ -326,6 +337,8 @@ export interface Platform {
 
   workspaceOpen(path: string): Promise<WorkspaceInfo>;
   workspaceList(): Promise<WorkspaceInfo[]>;
+  /** 从最近工作区移除（连同信任状态），不删除磁盘上的目录；再次打开需重新确认信任 */
+  workspaceRemove(path: string): Promise<void>;
   /** 信任确认要展示的 AGENTS.md 与 `.primus/` 下的扩展、技能、MCP 配置 */
   workspaceInspect(path: string): Promise<TrustDetails>;
   /**
@@ -373,6 +386,22 @@ export interface Platform {
   notificationShow(request: NotificationRequest): Promise<void>;
   /** 订阅通知点击：薄壳先把主窗口显示到前台，再把通知的 `tag` 交给回调；再次调用替换旧的订阅 */
   notificationWatch(onActivate: (tag: string) => void): Promise<void>;
+
+  /** 定时任务（ADR 0030）：全部任务，含下次触发时间、最近一次运行与是否在运行 / 排队 */
+  scheduleList(): Promise<ScheduleItem[]>;
+  /** 新建（`id` 为空）或修改定时任务，返回保存后的任务；完全访问须先由界面请用户确认 */
+  scheduleSave(input: ScheduleInput): Promise<ScheduleTask>;
+  scheduleDelete(id: string): Promise<void>;
+  /** 启用或停用；重新启用之前错过的触发不补跑 */
+  scheduleSetEnabled(id: string, enabled: boolean): Promise<void>;
+  /** 立即运行一次（排进队列） */
+  scheduleRunNow(id: string): Promise<void>;
+  /** 停止正在运行或取消排队中的这个任务；没有可停的返回 false */
+  scheduleStop(id: string): Promise<boolean>;
+  /** 最近的运行（新的在前，最多 50 条）；给出 id 时只看这个任务 */
+  scheduleRuns(id?: string): Promise<ScheduleRun[]>;
+  /** 订阅任务或运行的变化（无内容，收到后重新拉取）；再次调用替换旧的订阅 */
+  scheduleWatch(onChange: () => void): Promise<void>;
 
   /**
    * 会话列表：最后活动时间倒序、每页 50 条、不含已归档。`workspace` 为 null 时列出全部工作区，
@@ -792,6 +821,7 @@ export const COMMANDS = {
   appInfo: "app_info",
   workspaceOpen: "workspace_open",
   workspaceList: "workspace_list",
+  workspaceRemove: "workspace_remove",
   workspaceInspect: "workspace_inspect",
   workspaceTrust: "workspace_trust",
   dialogPickFolder: "dialog_pick_folder",
@@ -808,6 +838,14 @@ export const COMMANDS = {
   notificationSettingsSet: "notification_settings_set",
   notificationShow: "notification_show",
   notificationWatch: "notification_watch",
+  scheduleList: "schedule_list",
+  scheduleSave: "schedule_save",
+  scheduleDelete: "schedule_delete",
+  scheduleSetEnabled: "schedule_set_enabled",
+  scheduleRunNow: "schedule_run_now",
+  scheduleStop: "schedule_stop",
+  scheduleRuns: "schedule_runs",
+  scheduleWatch: "schedule_watch",
   sessionDefaultWorkspace: "session_default_workspace",
   sessionList: "session_list",
   sessionListArchived: "session_list_archived",

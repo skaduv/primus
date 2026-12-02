@@ -55,6 +55,8 @@ base64 = "=0.23.1"
 # 更新版本比较（SemVer，含预发布）：与 Tauri 依赖树中的版本一致
 semver = "=1.0.28"
 serde = { version = "=1.0.229", features = ["derive"] }
+# 定时任务的本地时间计算（ADR 0030）；已是间接依赖，只开 clock（含 Windows 时区）
+chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
 serde_json = { version = "=1.0.154", features = ["raw_value"] }
 # 会话索引（第 10.2 节、ADR 0006）：bundled 内置 SQLite（含 FTS5 与 trigram 分词器），不依赖系统库
 rusqlite = { version = "=0.40.2", features = ["bundled"] }

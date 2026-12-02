@@ -707,3 +707,83 @@ export interface SshConnectResult {
   /** 给用户展示的简短说明或错误信息 */
   message: string;
 }
+
+// ---------- primus-schedule：定时任务（ADR 0030） ----------
+
+/** 定时任务工具名（primus-schedule 注册的自定义工具；定时运行的会话里不注册） */
+export const SCHEDULE_TOOL = "schedule";
+/** 定时任务目录（薄壳传给 Core）：`users/<SID>/app/schedules` */
+export const SCHEDULES_DIR_ENV = "PRIMUS_SCHEDULES_DIR";
+/** 定时运行的会话（薄壳拉起时设为 "1"）：guard 叠加无人值守限制，不注册 plan 与 schedule */
+export const SCHEDULED_ENV = "PRIMUS_SCHEDULED";
+/** 定时运行的权限模式（ask / edit / full） */
+export const SCHEDULED_MODE_ENV = "PRIMUS_SCHEDULED_MODE";
+
+/** 运行计划：单次（绝对时间）、每天（本地时间，可选星期）、固定间隔（从创建时间起算） */
+export type ScheduleSpec =
+  | { kind: "once"; at: string }
+  /** `weekdays` 为 1（周一）…7（周日），空数组表示每天 */
+  | { kind: "daily"; time: string; weekdays: number[] }
+  | { kind: "interval"; minutes: number };
+
+export type SchedulePermission = "ask" | "edit" | "full";
+
+/** 一个定时任务（文件 `schedules/<id>.json`） */
+export interface ScheduleTask {
+  v: 1;
+  /** `t_` + 8 位小写字母数字 */
+  id: string;
+  name: string;
+  prompt: string;
+  /** 工作区绝对路径；空字符串为闲聊目录 */
+  workspace: string;
+  schedule: ScheduleSpec;
+  permissionMode: SchedulePermission;
+  /** `provider/modelId`；空字符串用默认模型 */
+  model: string;
+  enabled: boolean;
+  createdBy: "user" | "agent";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ScheduleRunState = "queued" | "running" | "done" | "error" | "skipped" | "interrupted";
+
+/** 一次运行（`schedules/runs.jsonl` 的一行，同一 `runId` 取最后一行） */
+export interface ScheduleRun {
+  runId: string;
+  scheduleId: string;
+  /** 计划触发时间（ISO）；立即运行为点击时间 */
+  due: string;
+  state: ScheduleRunState;
+  /** 这条记录写下的时间（ISO） */
+  at: string;
+  sessionFile?: string;
+  /** 运行时的工作区（任务之后可能改了工作区，打开旧会话用这个） */
+  workspace?: string;
+  /** 最后一条回复的前 140 字，或出错原因 */
+  summary?: string;
+}
+
+/** `schedule_list` 的一项：任务与薄壳算出的状态 */
+export interface ScheduleItem {
+  task: ScheduleTask;
+  /** 下次触发时间（ISO）；停用或单次已过期时缺省 */
+  nextDue?: string;
+  lastRun?: ScheduleRun;
+  /** 正在运行 / 排队中 */
+  running: boolean;
+  queued: boolean;
+}
+
+/** 界面新建或修改的任务（`schedule_save`）：`id` 为空时新建 */
+export interface ScheduleInput {
+  id?: string;
+  name: string;
+  prompt: string;
+  workspace: string;
+  schedule: ScheduleSpec;
+  permissionMode: SchedulePermission;
+  model: string;
+  enabled: boolean;
+}

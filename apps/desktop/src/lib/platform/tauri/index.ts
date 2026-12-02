@@ -29,6 +29,7 @@ export function createTauriPlatform(): Platform {
 
     workspaceOpen: (path) => call("workspaceOpen", { path }),
     workspaceList: () => call("workspaceList"),
+    workspaceRemove: (path) => call("workspaceRemove", { path }),
     workspaceInspect: (path) => call("workspaceInspect", { path }),
     workspaceTrust: (path, trusted) => call("workspaceTrust", { path, trusted }),
     dialogPickFolder: () => call("dialogPickFolder"),
@@ -63,6 +64,31 @@ export function createTauriPlatform(): Platform {
       const channel = new Channel<string>();
       channel.onmessage = onActivate;
       return call("notificationWatch", { onEvent: channel });
+    },
+
+    scheduleList: () => call("scheduleList"),
+    scheduleSave: (input) =>
+      call("scheduleSave", {
+        input: {
+          ...(input.id ? { id: input.id } : {}),
+          name: input.name,
+          prompt: input.prompt,
+          workspace: input.workspace,
+          schedule: input.schedule,
+          permissionMode: input.permissionMode,
+          model: input.model,
+          enabled: input.enabled,
+        },
+      }),
+    scheduleDelete: (id) => call("scheduleDelete", { id }),
+    scheduleSetEnabled: (id, enabled) => call("scheduleSetEnabled", { id, enabled }),
+    scheduleRunNow: (id) => call("scheduleRunNow", { id }),
+    scheduleStop: (id) => call("scheduleStop", { id }),
+    scheduleRuns: (id) => call("scheduleRuns", { id: id ?? null }),
+    scheduleWatch: (onChange) => {
+      const channel = new Channel<null>();
+      channel.onmessage = () => onChange();
+      return call("scheduleWatch", { onEvent: channel });
     },
 
     sessionDefaultWorkspace: () => call("sessionDefaultWorkspace"),
