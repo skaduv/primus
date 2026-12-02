@@ -174,6 +174,10 @@ export function createSchedule(deps: ScheduleDeps = { env: process.env, now: () 
     return yes ? undefined : TEXT.declined;
   }
 
+  /** 单次任务的时间已过（用户确认得太久） */
+  const expired = (task: ScheduleTask): boolean =>
+    task.schedule.kind === "once" && new Date(task.schedule.at).getTime() <= deps.now().getTime();
+
   async function run(params: ScheduleParams, ctx: ScheduleCtx | undefined): Promise<ToolResult> {
     const store = storeOf();
     if (!store) return fail(TEXT.unavailable);
@@ -220,6 +224,7 @@ export function createSchedule(deps: ScheduleDeps = { env: process.env, now: () 
           if (task.permissionMode === "full") {
             const refused = await confirmFull(task, ctx);
             if (refused) return fail(refused);
+            if (expired(task)) return fail("单次任务的时间在确认期间已经过去");
           }
           store.save(task);
           return ok(`已创建定时任务：\n${describeTask(task)}`, { task });
@@ -253,8 +258,9 @@ export function createSchedule(deps: ScheduleDeps = { env: process.env, now: () 
             const refused = await confirmFull(task, ctx);
             if (refused) return fail(refused);
             // 等确认期间任务可能已在别处被修改、停用或删除：不覆盖
-            if (store.get(old.id)?.updatedAt !== old.updatedAt)
+            if (JSON.stringify(store.get(old.id)) !== JSON.stringify(old))
               return fail("确认期间任务已被修改或删除，请重新查看后再改");
+            if (expired(task)) return fail("单次任务的时间在确认期间已经过去");
           }
           store.save(task);
           return ok(`已更新定时任务：\n${describeTask(task)}`, { task });

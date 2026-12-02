@@ -40,6 +40,8 @@ struct Queued {
     task_id: String,
     run_id: String,
     due: String,
+    /// 领取时任务的最后修改时间：到点触发的排队期间任务被改了就不用旧触发跑新内容（立即运行不受影响）
+    version: Option<String>,
     since: Instant,
 }
 
@@ -222,7 +224,7 @@ impl Scheduler {
     }
 
     /// 把一次触发排进队列；同一任务已在排队或运行时记为跳过。
-    fn enqueue(&self, task: &Task, due_ms: i64) {
+    fn enqueue(&self, task: &Task, due_ms: i64, manual: bool) {
         let run_id = self.new_run_id();
         let due = schedules::iso(due_ms);
         let busy = {
@@ -246,13 +248,22 @@ impl Scheduler {
             task_id: task.id.clone(),
             run_id,
             due,
+            version: (!manual).then(|| task.updated_at.clone()),
             since: Instant::now(),
         });
     }
 
     /// 检查到期任务与立即运行的请求，排队后尝试开始下一个。
     fn tick(self: &Arc<Self>, app: &AppHandle) {
-        let tasks = schedules::load_tasks(&self.dir);
+        // 读不了任务目录时这一轮什么都不做：不能当作任务都删了而清掉领取记录
+        let tasks = match schedules::try_load_tasks(&self.dir) {
+            Ok(tasks) => tasks,
+            Err(e) => {
+                eprintln!("[scheduler] 读取任务失败：{e}");
+                self.pump(app);
+                return;
+            }
+        };
         let now = Utc::now();
         // 读不了领取状态时这一轮不领取（立即运行的请求也留到下一轮）
         let mut state = match schedules::load_state(&self.dir) {
@@ -288,16 +299,20 @@ impl Scheduler {
         let triggers = schedules::take_triggers(&self.dir);
         let changed = !fire.is_empty() || !triggers.is_empty();
         for (task, due) in fire {
-            self.enqueue(task, due);
+            self.enqueue(task, due, false);
         }
         // 触发文件可能比上面的任务列表新（刚建的任务马上“立即运行”）：按 id 重新读
         for id in triggers {
             if let Some(task) = schedules::load_task(&self.dir, &id) {
-                self.enqueue(&task, now.timestamp_millis());
+                self.enqueue(&task, now.timestamp_millis(), true);
             }
         }
+        // 用最新的任务计数（扫描期间可能刚启用了任务），免得托盘按旧快照决定关窗即退出
         self.enabled.store(
-            tasks.iter().filter(|t| t.enabled).count(),
+            schedules::load_tasks(&self.dir)
+                .iter()
+                .filter(|t| t.enabled)
+                .count(),
             Ordering::Release,
         );
         self.pump(app);
@@ -342,6 +357,10 @@ impl Scheduler {
             };
             if next.since.elapsed() > QUEUE_LIMIT {
                 skip("排队超过 30 分钟");
+                continue;
+            }
+            if next.version.as_ref().is_some_and(|v| v != &task.updated_at) {
+                skip("排队期间任务已修改");
                 continue;
             }
             let this = Arc::clone(self);

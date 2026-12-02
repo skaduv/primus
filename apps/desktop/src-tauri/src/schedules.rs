@@ -361,14 +361,20 @@ fn task_file(dir: &Path, id: &str) -> Option<PathBuf> {
     valid_id(id).then(|| dir.join(format!("{id}.json")))
 }
 
-/// 读出全部合法任务（按创建时间）；不合法的跳过。
+/// 读出全部合法任务（按创建时间）；不合法的跳过，读不了时为空。
 pub(crate) fn load_tasks(dir: &Path) -> Vec<Task> {
-    if !plain_dir(dir) {
-        return Vec::new();
+    try_load_tasks(dir).unwrap_or_default()
+}
+
+/// 同 [`load_tasks`]，但区分“目录不存在（没有任务）”与“读不了”：计时线程读不了时不能当作任务都删了。
+pub(crate) fn try_load_tasks(dir: &Path) -> io::Result<Vec<Task>> {
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+        Ok(m) if !(m.is_dir() && plain(&m)) => return Err(io::Error::other("定时任务目录不可用")),
+        Ok(_) => {}
     }
-    let Ok(read) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
+    let read = fs::read_dir(dir)?;
     let mut tasks: Vec<Task> = read
         .flatten()
         .filter_map(|e| {
@@ -378,7 +384,7 @@ pub(crate) fn load_tasks(dir: &Path) -> Vec<Task> {
         })
         .collect();
     tasks.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-    tasks
+    Ok(tasks)
 }
 
 pub(crate) fn load_task(dir: &Path, id: &str) -> Option<Task> {
@@ -520,6 +526,10 @@ pub(crate) fn append_run(dir: &Path, run: &Run) -> io::Result<()> {
     };
     if lines > RUNS_MAX_LINES {
         let mut runs = read_runs(dir);
+        // 读不出来（不应发生，刚写过）时不压缩，免得用空内容替换掉日志
+        if runs.is_empty() {
+            return Ok(());
+        }
         runs.truncate(RUNS_KEEP);
         runs.reverse();
         let text: String = runs

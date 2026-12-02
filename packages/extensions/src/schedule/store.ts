@@ -154,7 +154,19 @@ export class ScheduleStore {
       const st = lstatSync(file);
       if (!st.isFile() || st.isSymbolicLink()) return undefined;
       const task = JSON.parse(readFileSync(file, "utf8")) as ScheduleTask;
-      return task?.v === 1 && task.id === id ? task : undefined;
+      // 字段不全的文件跳过（薄壳同样不会运行它），免得一个坏文件让整个列表出错
+      const complete =
+        task?.v === 1 &&
+        task.id === id &&
+        typeof task.name === "string" &&
+        typeof task.prompt === "string" &&
+        typeof task.workspace === "string" &&
+        typeof task.schedule?.kind === "string" &&
+        typeof task.permissionMode === "string" &&
+        typeof task.enabled === "boolean" &&
+        typeof task.createdAt === "string" &&
+        typeof task.updatedAt === "string";
+      return complete ? task : undefined;
     } catch {
       return undefined;
     }
