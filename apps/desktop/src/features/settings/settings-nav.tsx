@@ -22,7 +22,7 @@ const NAV_SECTIONS: readonly {
   items: readonly SettingsGroup[];
 }[] = [
   { key: "general", items: ["general", "account", "usage"] },
-  { key: "workspace", items: ["agent", "archived", "capabilities"] },
+  { key: "workspace", items: ["agent", "schedules", "archived", "capabilities"] },
   { key: "system", items: ["advanced", "about"] },
 ];
 
@@ -33,6 +33,7 @@ const GROUP_ICONS = {
   agent: "atom",
   archived: "archive",
   capabilities: "puzzle",
+  schedules: "calendar",
   advanced: "tuning",
   about: "info",
 } satisfies Record<SettingsGroup, IconName>;

@@ -231,7 +231,6 @@ export function WorkspacePicker({
                       type="button"
                       tabIndex={-1}
                       aria-label={`${t.removeWorkspace}：${ws.name}`}
-                      title={t.removeWorkspace}
                       className={
                         "-mr-1 flex size-5 shrink-0 items-center justify-center rounded-md text-muted opacity-0 " +
                         "hover:bg-black/[0.08] hover:text-fg group-hover:opacity-100 group-data-[highlighted]:opacity-100 " +

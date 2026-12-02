@@ -15,6 +15,7 @@ import { WindowTitleBar } from "@/components/layout/window-controls";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/glass-tabs";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
+import { ScheduleSettings } from "@/features/schedules/schedule-settings";
 import { strings } from "@/lib/strings";
 import { cn } from "@/lib/utils";
 import { type ThemeMode, useAppearanceStore } from "@/stores/appearance-store";
@@ -263,6 +264,8 @@ export function SettingsView() {
                 <ArchivedSettings />
               ) : group === "capabilities" ? (
                 <CapabilitySettings />
+              ) : group === "schedules" ? (
+                <ScheduleSettings />
               ) : group === "advanced" ? (
                 <AdvancedSettings enabled={advancedEnabled} />
               ) : (

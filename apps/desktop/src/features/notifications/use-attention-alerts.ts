@@ -83,6 +83,7 @@ async function findSessionPath(id: string): Promise<{ path: string; workspace: s
  * 会话列表会提示）；会话还没落盘、找不到文件时只回到主界面
  */
 export async function activateNotification(tag: string): Promise<void> {
+  if (tag.startsWith(SCHEDULE_TAG)) return openScheduledRun(tag.slice(SCHEDULE_TAG.length));
   const sessions = useSessionsStore.getState();
   if (sessions.tabs.some((t) => t.id === tag)) {
     sessions.activate(tag);
@@ -101,6 +102,19 @@ export async function activateNotification(tag: string): Promise<void> {
   useSessionsStore
     .getState()
     .openSession({ path, id: info.sessionId ?? "", workspace: workspace ?? "" });
+}
+
+/** 定时任务的通知（薄壳发出，ADR 0030）：tag 为 `schedule:<runId>` */
+const SCHEDULE_TAG = "schedule:";
+
+/** 打开定时运行产生的会话（按运行记录找到会话文件，工作区取自任务） */
+async function openScheduledRun(runId: string): Promise<void> {
+  const p = await getPlatform();
+  const [runs, items] = await Promise.all([p.scheduleRuns(), p.scheduleList()]);
+  const run = runs.find((r) => r.runId === runId);
+  if (!run?.sessionFile) return;
+  const workspace = items.find((i) => i.task.id === run.scheduleId)?.task.workspace ?? "";
+  useSessionsStore.getState().openSession({ path: run.sessionFile, id: "", workspace });
 }
 
 /** 测试用 */

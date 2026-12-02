@@ -66,6 +66,31 @@ export function createTauriPlatform(): Platform {
       return call("notificationWatch", { onEvent: channel });
     },
 
+    scheduleList: () => call("scheduleList"),
+    scheduleSave: (input) =>
+      call("scheduleSave", {
+        input: {
+          ...(input.id ? { id: input.id } : {}),
+          name: input.name,
+          prompt: input.prompt,
+          workspace: input.workspace,
+          schedule: input.schedule,
+          permissionMode: input.permissionMode,
+          model: input.model,
+          enabled: input.enabled,
+        },
+      }),
+    scheduleDelete: (id) => call("scheduleDelete", { id }),
+    scheduleSetEnabled: (id, enabled) => call("scheduleSetEnabled", { id, enabled }),
+    scheduleRunNow: (id) => call("scheduleRunNow", { id }),
+    scheduleStop: (id) => call("scheduleStop", { id }),
+    scheduleRuns: (id) => call("scheduleRuns", { id: id ?? null }),
+    scheduleWatch: (onChange) => {
+      const channel = new Channel<null>();
+      channel.onmessage = () => onChange();
+      return call("scheduleWatch", { onEvent: channel });
+    },
+
     sessionDefaultWorkspace: () => call("sessionDefaultWorkspace"),
     sessionList: (workspace, cursor) => call("sessionList", { workspace, cursor }),
     sessionListArchived: (workspace) => call("sessionListArchived", { workspace }),

@@ -6,11 +6,12 @@ import contextStats from "./context-stats/index.ts";
 import primusContinue from "./continue/index.ts";
 import guard from "./guard/index.ts";
 import imagegen from "./imagegen/index.ts";
-import primus, { childModules, modules } from "./index.ts";
+import primus, { childModules, modules, scheduledModules } from "./index.ts";
 import memory from "./memory/index.ts";
 import narrate from "./narrate/index.ts";
 import plan from "./plan/index.ts";
 import preview from "./preview/index.ts";
+import schedule from "./schedule/index.ts";
 import ssh from "./ssh/index.ts";
 import subagent from "./subagent/index.ts";
 import web from "./web/index.ts";
@@ -20,9 +21,9 @@ describe("primus-bundle 扩展入口", () => {
     expect(typeof primus).toBe("function");
   });
 
-  it("注册全部 14 个第一方扩展且不重复", () => {
-    expect(modules).toHaveLength(14);
-    expect(new Set(modules).size).toBe(14);
+  it("注册全部 15 个第一方扩展且不重复", () => {
+    expect(modules).toHaveLength(15);
+    expect(new Set(modules).size).toBe(15);
     for (const ext of modules) expect(typeof ext).toBe("function");
     expect(modules).toEqual(
       expect.arrayContaining([
@@ -39,9 +40,18 @@ describe("primus-bundle 扩展入口", () => {
         web,
         ssh,
         memory,
+        schedule,
         primusContinue,
       ]),
     );
+  });
+
+  it("定时运行的会话不注册 plan 与 schedule（ADR 0030）", () => {
+    const list = scheduledModules();
+    expect(list).not.toContain(plan);
+    expect(list).not.toContain(schedule);
+    expect(list).toHaveLength(13);
+    expect(list[0]).toBe(guard);
   });
 
   it("web 与 ssh 排在 narrate 前：先按设置增减工具，narrate 再渲染系统提示词（ADR 0020 / 0027）", () => {

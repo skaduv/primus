@@ -28,6 +28,8 @@ mod preview;
 mod preview_protocol;
 mod providers;
 mod rpc_bridge;
+mod scheduler;
+mod schedules;
 mod sealed_assets;
 mod sealed_pipe;
 mod session_index;
@@ -164,6 +166,8 @@ pub fn run() {
 
     // 最近工作区与信任状态：users/<SID>/app/workspaces.json（第 15.1 节）
     let workspaces_dir = data_paths.app_dir();
+    // 定时任务：users/<SID>/app/schedules（ADR 0030）
+    let scheduler = Arc::new(scheduler::Scheduler::new(&data_paths));
     // App 设置：users/<SID>/app/settings.json（第 18 章）
     let app_settings = app_settings::AppSettings::load(&workspaces_dir);
     // 内置语音转文字：各模型暂停记录放在 app 目录
@@ -452,6 +456,8 @@ pub fn run() {
                 if let Err(e) = tray::init(app.handle()) {
                     eprintln!("[tray] 托盘创建失败：{e}");
                 }
+                // 定时任务的计时线程（ADR 0030）
+                scheduler::start(app.handle());
                 // 主窗口起来后约 10 秒自动检查更新，之后每 24 小时一次（自动更新关闭时跳过，失败只记日志）
                 updater::start_auto_check(app.handle().clone(), updater);
                 Ok(())
@@ -469,6 +475,7 @@ pub fn run() {
         .manage(updater)
         .manage(speech)
         .manage(Arc::new(notifications::NotificationHub::default()))
+        .manage(scheduler)
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
             commands::settings_get,
@@ -526,6 +533,14 @@ pub fn run() {
             commands::notification_settings_set,
             commands::notification_show,
             commands::notification_watch,
+            commands::schedule_list,
+            commands::schedule_save,
+            commands::schedule_delete,
+            commands::schedule_set_enabled,
+            commands::schedule_run_now,
+            commands::schedule_stop,
+            commands::schedule_runs,
+            commands::schedule_watch,
             commands::session_default_workspace,
             commands::session_list,
             commands::session_list_archived,
