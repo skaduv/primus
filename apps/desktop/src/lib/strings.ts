@@ -1595,6 +1595,7 @@ export const strings = {
   errors: {
     title: "出错了",
     retry: "重试",
+    loadFailed: "这部分界面没能加载",
   },
   /** 系统通知的文案（ADR 0023）：标题写发生了什么，正文写会话与内容摘要 */
   notifications: {

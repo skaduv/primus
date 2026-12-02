@@ -14,7 +14,7 @@ import { preloadTurnExtras } from "@/features/chat/agent-turn";
 import { ChatPanel } from "@/features/chat/chat-panel";
 import { useSessionsStore } from "@/features/sessions/sessions-store";
 import { getWindowControls, type WindowControls } from "@/lib/platform";
-import { preloadable, whenIdle } from "@/lib/preloadable";
+import { LoadError, preloadable, whenIdle } from "@/lib/preloadable";
 import { strings } from "@/lib/strings";
 import { cn } from "@/lib/utils";
 import { useAppStore } from "@/stores/app-store";
@@ -178,6 +178,11 @@ export function AppShell() {
               <InspectorPanel
                 width={w}
                 fallback={<div aria-hidden className="shrink-0" style={{ width: w }} />}
+                renderError={(retry) => (
+                  <div className="shrink-0" style={{ width: w }}>
+                    <LoadError onRetry={retry} />
+                  </div>
+                )}
               />
             )}
           </SnapSlot>
