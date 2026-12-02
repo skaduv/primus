@@ -6,6 +6,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,8 +21,17 @@ import {
   REVERT_FILE_COMMAND,
 } from "@primus/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Git } from "./git.ts";
 import checkpoint, { checkpointsDir, mayWrite, TEXT, tooBroad } from "./index.ts";
-import { parseNumstat, parseRaw, parseTouchedLog, sessionKey, workspaceKey } from "./store.ts";
+import {
+  CheckpointStore,
+  parseNumstat,
+  parseRaw,
+  parseTouchedLog,
+  SerialQueue,
+  sessionKey,
+  workspaceKey,
+} from "./store.ts";
 
 type Handler = (event: never, ctx: never) => unknown;
 
@@ -434,6 +444,60 @@ describe("primus-checkpoint", () => {
     // 只推送了一次（新会话的），旧会话的后台结果被丢弃
     const all = shared.widgets.get(CHANGES_WIDGET) as ChangesData;
     expect(all).toEqual({ available: true, files: [], checkpoints: [] });
+  });
+
+  it("会话索引引用的对象被 prune 删掉后，下一次快照丢掉索引重建，检查点照常可用", async () => {
+    write("a.txt", "a\n");
+    const f = fakePi();
+    checkpoint(f.pi, { env });
+    const c = makeCtx();
+    await start(f, c);
+    await turn(f, c, () => write("a.txt", "a2\n"));
+    // 用户在两轮之间新建的文件：只被变更清单写的树（不进提交链）暂存进会话索引
+    write("user-only.txt", "只在会话索引里\n");
+    // mtime 放到过去：索引里的条目不算“racily clean”，git add 不会重新哈希（stat 没变就复用条目）
+    const past = new Date(Date.now() - 3600_000);
+    utimesSync(join(ws, "user-only.txt"), past, past);
+    const f2 = fakePi();
+    checkpoint(f2.pi, { env });
+    const c2 = makeCtx();
+    await start(f2, c2);
+    const gitDir = join(root, "data", "users", "S-1", "checkpoints", workspaceKey(ws));
+    const sha = execFileSync("git", ["hash-object", join(ws, "user-only.txt")], {
+      encoding: "utf8",
+    }).trim();
+    const loose = join(gitDir, "objects", sha.slice(0, 2), sha.slice(2));
+    expect(existsSync(loose)).toBe(true);
+    // 模拟后台维护的 git prune 删掉了这个不可达对象
+    rmSync(loose, { force: true });
+    await turn(f2, c2, () => write("a.txt", "a3\n"));
+    expect(c2.changes()).toMatchObject({ available: true });
+    expect(c2.changes().checkpoints).toHaveLength(2);
+    expect(c2.changes().files.map((x) => x.path)).toEqual(["a.txt"]);
+    expect(existsSync(loose)).toBe(true);
+  });
+
+  it("共享同一会话索引的 store 串行执行 git（A→B→A 切换时新旧 store 不会同时操作索引）", async () => {
+    const gitDir = join(root, "shadow");
+    mkdirSync(gitDir, { recursive: true });
+    writeFileSync(join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+    let inFlight = 0;
+    let peak = 0;
+    const git: Git = async () => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight -= 1;
+      return { stdout: Buffer.from(""), stderr: "" };
+    };
+    const make = (queue?: SerialQueue) =>
+      new CheckpointStore({ git, gitDir, workTree: ws, sessionId: "sess-1", queue });
+    const queue = new SerialQueue();
+    await Promise.all([make(queue).checkpoints(), make(queue).checkpoints()]);
+    expect(peak).toBe(1);
+    peak = 0;
+    await Promise.all([make().checkpoints(), make().checkpoints()]);
+    expect(peak).toBe(2);
   });
 
   it("一次 git log 重建的“Agent 改过的文件”与逐轮 diff-tree 的旧算法一致", async () => {

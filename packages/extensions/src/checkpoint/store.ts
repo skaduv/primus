@@ -158,6 +158,21 @@ export const normalizeRel = (p: string) =>
     .replace(/\\/g, "/")
     .replace(/^(\.\/)+/, "");
 
+/**
+ * 串行队列。同一会话索引上的 git 操作必须串行：`git add` 抢不到 index.lock 时会被 --ignore-errors 吞掉，
+ * 随后的 write-tree 就会用旧索引、漏掉改动。会话或工作区切走再切回（A→B→A）时会新建 store，
+ * 旧 store 的后台任务可能还在跑，所以队列按索引文件共享，而不是每个 store 一个
+ */
+export class SerialQueue {
+  private tail: Promise<unknown> = Promise.resolve();
+
+  run<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(fn, fn);
+    this.tail = next.catch(() => undefined);
+    return next;
+  }
+}
+
 export interface StoreOptions {
   git: Git;
   /** 影子仓库目录 */
@@ -166,6 +181,8 @@ export interface StoreOptions {
   workTree: string;
   sessionId: string;
   now?: () => number;
+  /** 与操作同一会话索引的其他 store 共享的串行队列；缺省每个 store 自己一个 */
+  queue?: SerialQueue;
 }
 
 /**
@@ -176,7 +193,7 @@ export class CheckpointStore {
   readonly key: string;
   private readonly git: Git;
   private readonly now: () => number;
-  private queue: Promise<unknown> = Promise.resolve();
+  private readonly queue: SerialQueue;
   /** 历轮 Agent 改过的文件（懒加载：第一次需要时按提交链重建） */
   private touched: Set<string> | undefined;
 
@@ -184,6 +201,7 @@ export class CheckpointStore {
     this.git = opts.git;
     this.key = sessionKey(opts.sessionId);
     this.now = opts.now ?? Date.now;
+    this.queue = opts.queue ?? new SerialQueue();
   }
 
   get workTree(): string {
@@ -199,9 +217,7 @@ export class CheckpointStore {
 
   /** 串行执行 */
   private run<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.queue.then(fn, fn);
-    this.queue = next.catch(() => undefined);
-    return next;
+    return this.queue.run(fn);
   }
 
   private async text(args: string[], timeoutMs?: number): Promise<string> {
@@ -241,15 +257,34 @@ export class CheckpointStore {
     }
   }
 
-  /** 把工作区当前状态写成树（不建提交） */
-  private async currentTree(): Promise<string> {
+  private get indexFile() {
+    return join(this.opts.gitDir, "primus-index", this.key);
+  }
+
+  private async addAll(): Promise<void> {
     await this.git(["add", "--all", "--ignore-errors", "--", "."], {
       timeoutMs: SNAPSHOT_TIMEOUT_MS,
     }).catch((e) => {
       // --ignore-errors：个别文件读不了（被占用）时 git 仍写入其余文件但以非零退出；超时照常抛出
       if ((e as { timedOut?: boolean }).timedOut) throw e;
     });
-    return (await this.text(["write-tree"])).trim();
+  }
+
+  /**
+   * 把工作区当前状态写成树（不建提交）。changes() / diff() / restore() 写的树不进提交链，
+   * 其中的对象不可达；后台维护的 `git prune` 只把引用当根，过了宽限期就会删掉它们，而会话索引里
+   * stat 没变的条目仍指着这些对象，write-tree 会报缺对象。此时丢掉会话索引、全量重新暂存再写一次
+   */
+  private async currentTree(): Promise<string> {
+    await this.addAll();
+    try {
+      return (await this.text(["write-tree"])).trim();
+    } catch (e) {
+      if ((e as { timedOut?: boolean }).timedOut) throw e;
+      await rm(this.indexFile, { force: true });
+      await this.addAll();
+      return (await this.text(["write-tree"])).trim();
+    }
   }
 
   private async commit(
@@ -521,7 +556,7 @@ export class CheckpointStore {
     return this.run(async () => {
       for (const ref of [this.baseRef, this.headRef])
         await this.git(["update-ref", "-d", ref]).catch(() => undefined);
-      await rm(join(this.opts.gitDir, "primus-index", this.key), { force: true });
+      await rm(this.indexFile, { force: true });
     });
   }
 }

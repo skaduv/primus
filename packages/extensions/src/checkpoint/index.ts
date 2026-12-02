@@ -23,7 +23,7 @@ import {
   SUBAGENT_TOOL,
 } from "@primus/protocol";
 import { findGit, type Git, GitError, gitEnv, runGit } from "./git.ts";
-import { CheckpointStore, normalizeRel, sessionKey, workspaceKey } from "./store.ts";
+import { CheckpointStore, normalizeRel, SerialQueue, sessionKey, workspaceKey } from "./store.ts";
 
 export const TEXT = {
   noGit: "未找到 Git，检查点与“撤销修改”不可用。安装 Git for Windows 后重新打开会话即可启用。",
@@ -119,6 +119,8 @@ export function createCheckpoint(deps: CheckpointDeps = {}) {
   const env = deps.env ?? process.env;
   let gitPath: Promise<string | undefined> | undefined;
   let active: Active | undefined;
+  /** 会话索引文件 → 串行队列（跨 store 共享，见 SerialQueue） */
+  const queues = new Map<string, SerialQueue>();
 
   const locateGit = () => {
     gitPath ??= (deps.findGit ?? findGit)(env).catch(() => undefined);
@@ -176,7 +178,21 @@ export function createCheckpoint(deps: CheckpointDeps = {}) {
     const run: Git = (args, opts) =>
       // init 在 GIT_DIR 还不存在时执行，cwd 用工作区
       runGit(git, genv, cwd, args, opts);
-    next.store = new CheckpointStore({ git: run, gitDir, workTree: cwd, sessionId, now: deps.now });
+    // 同一索引文件共用一个串行队列：A→B→A 切换时旧 store 的后台扫描与新 store 的快照不会同时动这个索引
+    const indexFile = vars.GIT_INDEX_FILE;
+    let queue = queues.get(indexFile);
+    if (!queue) {
+      queue = new SerialQueue();
+      queues.set(indexFile, queue);
+    }
+    next.store = new CheckpointStore({
+      git: run,
+      gitDir,
+      workTree: cwd,
+      sessionId,
+      now: deps.now,
+      queue,
+    });
   }
 
   /** 出错时把本会话的检查点标为不可用（超时 = 工作区太大） */
