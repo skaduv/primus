@@ -82,11 +82,17 @@ pub fn run() {
     }
 
     let verify_core_only = has_verify_core_arg(std::env::args_os().skip(1));
+    // 启动关键路径计时（进程入口 → 数据目录就绪 → 建窗口 → 显示窗口），只写到标准错误，便于在日志里核对“毫秒级”目标
+    let startup = std::time::Instant::now();
 
     // 数据目录必须在任何其他模块之前就绪；不可写时只引导修复，绝不回退到 AppData（约束 C2）
     let Some(data_paths) = paths::prepare_or_guide() else {
         std::process::exit(1);
     };
+    eprintln!(
+        "[startup] 数据目录就绪：{} ms",
+        startup.elapsed().as_millis()
+    );
     platform::configure_webview_data_dir(&data_paths.webview_dir());
     // 系统通知与任务栏归属本应用（ADR 0023）：不是从开始菜单快捷方式启动时也一样
     platform::toast::set_app_user_model_id();
@@ -286,6 +292,7 @@ pub fn run() {
             let market_skills_dir = data_paths.market_skills_dir();
             let market_dirs = market::MarketDirs::new(&data_paths);
             move |app| {
+                eprintln!("[startup] 进入 setup：{} ms", startup.elapsed().as_millis());
                 // 待装的更新（第 3.6 节）：插件（含单实例）已初始化，到这里已确认是主实例；在创建窗口、写入模型配置
                 // 与拉起 Core 之前处理。仅当确实存在校验通过、即将拉起安装器的待装包时才释放资源只读锁；
                 // 用户取消 UAC 时重新获取并复核 frontend.pak 只读锁，避免常规启动出现任何锁空窗。
@@ -401,6 +408,7 @@ pub fn run() {
                     );
                 });
                 let window = builder.build()?;
+                eprintln!("[startup] 主窗口已创建：{} ms", startup.elapsed().as_millis());
                 let state_file = window_state_file;
                 let saved = window_placement::load(&state_file);
                 let restored = saved.filter(|s| restore_main_window(app.handle(), &window, s, min));
@@ -451,6 +459,7 @@ pub fn run() {
                 if visible {
                     window.show()?;
                 }
+                eprintln!("[startup] 主窗口已显示：{} ms", startup.elapsed().as_millis());
                 // 托盘：运行中会话数、打开窗口、退出（tray）。创建失败只记日志、不阻止启动：
                 // 托盘没就绪时关闭窗口不隐藏，改为询问是否退出（tray::keep_in_tray_on_close）
                 if let Err(e) = tray::init(app.handle()) {

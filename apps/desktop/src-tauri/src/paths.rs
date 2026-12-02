@@ -351,7 +351,8 @@ pub(crate) fn prepare_at(root: DataRoot, user_id: &str) -> Result<DataPaths, Pat
         source,
     })?;
     let user_dir = paths.user_dir();
-    // 每次启动都重设：幂等，且能纠正被手工放宽的权限；子目录随继承规则自动生效
+    // 每次启动都校验：现有 DACL 已是期望的受保护 DACL 就跳过（避免向全部子文件递归传播）；
+    // 不一致才重设，能纠正被手工放宽的权限。所有者可信、非重解析点的检查始终在建窗口前同步完成
     platform::secure_user_dir(&user_dir).map_err(|source| PathsError::Acl {
         path: user_dir.clone(),
         source,

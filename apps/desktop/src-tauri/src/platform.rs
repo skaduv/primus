@@ -35,6 +35,64 @@ pub(crate) fn configure_webview_data_dir(path: &Path) {
     let _ = path;
 }
 
+/// `users/<SID>` 期望 DACL 里一条 ACE 的受托人类别（比对用，不涉及具体 SID）。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AceTrustee {
+    /// 当前进程令牌的用户
+    CurrentUser,
+    /// LocalSystem
+    System,
+    /// 其他任何主体
+    Other,
+}
+
+/// 从安全描述符读出的一条 ACE 摘要。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AceSummary {
+    /// `ACE_HEADER.AceType`
+    pub ace_type: u8,
+    /// `ACE_HEADER.AceFlags`
+    pub flags: u8,
+    /// 访问掩码
+    pub mask: u32,
+    pub trustee: AceTrustee,
+}
+
+/// `ACCESS_ALLOWED_ACE_TYPE`（winnt.h）。
+const ACE_TYPE_ALLOWED: u8 = 0;
+/// `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`：可继承到子文件与子目录，且不是继承来的 ACE。
+const ACE_FLAGS_INHERITABLE: u8 = 0x01 | 0x02;
+/// `FILE_ALL_ACCESS`（winnt.h）。
+const MASK_FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+
+/// 已存在的 `users/<SID>` 的 DACL 是否已经是 [`secure_user_dir`] 要设的样子：受保护（不继承上级）、
+/// 恰好两条显式的允许 ACE——当前用户与 SYSTEM 各一条，可继承到子目录与文件、完全控制，没有其他 ACE。
+/// 一致时启动不再重设 DACL：`SetSecurityInfo(PROTECTED_DACL)` 会把可继承 ACE 递归传播到其下全部文件
+/// （会话、检查点对象库等可达数万个文件），是启动最慢的一步。任何差异（多一条、少一条、掩码 / 标志不同、
+/// 未受保护、空 DACL）都返回 false，由调用方重设，所以比对只会多重设、不会漏纠正。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn user_dir_dacl_is_expected(protected: bool, aces: Option<&[AceSummary]>) -> bool {
+    let Some(aces) = aces else {
+        // 空 DACL（NULL）= 所有人完全控制
+        return false;
+    };
+    if !protected || aces.len() != 2 {
+        return false;
+    }
+    let well_formed = |a: &AceSummary| {
+        a.ace_type == ACE_TYPE_ALLOWED
+            && a.flags == ACE_FLAGS_INHERITABLE
+            && a.mask == MASK_FILE_ALL_ACCESS
+    };
+    if !aces.iter().all(well_formed) {
+        return false;
+    }
+    let count = |t: AceTrustee| aces.iter().filter(|a| a.trustee == t).count();
+    count(AceTrustee::CurrentUser) == 1 && count(AceTrustee::System) == 1
+}
+
 /// 修复引导正文（第 3.7 节）。`repairable` 为 false 时不提供“以管理员身份修复”。
 pub(crate) fn guide_text(detail: &str, repairable: bool) -> String {
     if repairable {
@@ -529,6 +587,11 @@ mod windows_impl {
 
     /// ACE 类型（winnt.h），windows-sys 中位于另一个 feature，这里直接定义。
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    // 纯函数比对用的常量必须与 Windows 头文件一致
+    const _: () = assert!(super::MASK_FILE_ALL_ACCESS == FILE_ALL_ACCESS);
+    const _: () = assert!(super::ACE_TYPE_ALLOWED == ACCESS_ALLOWED_ACE_TYPE);
+    const _: () =
+        assert!(super::ACE_FLAGS_INHERITABLE as u32 == SUB_CONTAINERS_AND_OBJECTS_INHERIT);
     const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 
     /// `data/users` 上普通主体（Users 组、OWNER RIGHTS）允许拥有的全部权限：遍历、列出、新建子目录、读属性。
@@ -720,7 +783,8 @@ mod windows_impl {
     /// 安全地创建或收紧 `users/<SID>`（第 4.3 节）：
     /// - 不存在：`CreateDirectoryW` 时直接带上“所有者 = 当前用户、受保护 DACL（仅当前用户与 SYSTEM）”，不存在先建后改的窗口；
     /// - 已存在：以不跟随重解析点的句柄打开，拒绝重解析点，且所有者必须可信（见 [`is_trusted_owner`]，防止其他本地用户预先创建），
-    ///   再在同一句柄上重设受保护 DACL（幂等，能纠正被手工放宽的权限）。
+    ///   再读现有 DACL：已是期望的受保护 DACL 就直接返回（不触发向全部子文件的递归传播）；
+    ///   不一致（例如被手工放宽）才在同一句柄上重设。
     pub(crate) fn secure_user_dir(dir: &Path) -> io::Result<()> {
         let user = TokenUserBuf::current()?;
         let acl = restricted_acl(&user)?;
@@ -728,14 +792,84 @@ mod windows_impl {
             return Ok(());
         }
         let handle = open_dir_no_follow(dir, READ_CONTROL | WRITE_DAC)?;
-        let (_sd, owner, _) = get_security(&handle, OWNER_SECURITY_INFORMATION)?;
+        let (sd, owner, dacl) = get_security(
+            &handle,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        )?;
         if !is_trusted_owner(owner, &user)? {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "用户数据目录的所有者不是当前用户（可能被其他用户预先创建），请删除该目录后重试",
             ));
         }
+        // 现有 DACL 已经是期望的样子就不再重设：重设会把可继承 ACE 递归传播到其下全部文件，
+        // 数据多时要几十秒，而且在创建窗口之前同步执行（见 super::user_dir_dacl_is_expected）
+        match dacl_matches_restricted(&sd, dacl, &user) {
+            Ok(true) => return Ok(()),
+            Ok(false) => eprintln!("[paths] 用户数据目录权限与期望不一致，重设受保护 DACL"),
+            Err(e) => eprintln!("[paths] 读取用户数据目录权限失败，重设受保护 DACL：{e}"),
+        }
         set_dacl(&handle, acl.0, true)
+    }
+
+    /// 读出安全描述符的保护位与 DACL 中各 ACE 的摘要，交给 [`super::user_dir_dacl_is_expected`] 比对。
+    fn dacl_matches_restricted(
+        sd: &LocalBox<core::ffi::c_void>,
+        dacl: *mut ACL,
+        user: &TokenUserBuf,
+    ) -> io::Result<bool> {
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        // SAFETY: sd 有效
+        if unsafe { GetSecurityDescriptorControl(sd.0, &mut control, &mut revision) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let protected = control & SE_DACL_PROTECTED != 0;
+        if dacl.is_null() {
+            return Ok(super::user_dir_dacl_is_expected(protected, None));
+        }
+        let mut system = WellKnownSid::new(WinLocalSystemSid)?;
+        // SAFETY: dacl 非空且指向 sd 内部
+        let count = unsafe { (*dacl).AceCount };
+        let mut aces = Vec::with_capacity(usize::from(count));
+        for i in 0..u32::from(count) {
+            let mut ace = null_mut();
+            // SAFETY: i 小于 AceCount
+            if unsafe { GetAce(dacl, i, &mut ace) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: GetAce 返回指向 ACE 的有效指针，开头为 ACE_HEADER
+            let header = unsafe { *(ace as *const ACE_HEADER) };
+            let (mask, trustee) = if header.AceType == ACCESS_ALLOWED_ACE_TYPE {
+                let allowed = ace as *const ACCESS_ALLOWED_ACE;
+                // SAFETY: ACCESS_ALLOWED_ACE 的 SID 紧随 Mask 存放在 SidStart 处
+                let (mask, sid) = unsafe {
+                    (
+                        (*allowed).Mask,
+                        std::ptr::addr_of!((*allowed).SidStart) as PSID,
+                    )
+                };
+                // SAFETY: 两个 SID 均有效
+                let trustee = if unsafe { EqualSid(sid, user.sid()) } != 0 {
+                    super::AceTrustee::CurrentUser
+                } else if unsafe { EqualSid(sid, system.psid()) } != 0 {
+                    super::AceTrustee::System
+                } else {
+                    super::AceTrustee::Other
+                };
+                (mask, trustee)
+            } else {
+                // 拒绝 ACE、对象 ACE 等：类型不符，比对必然失败，不必解析 SID
+                (0, super::AceTrustee::Other)
+            };
+            aces.push(super::AceSummary {
+                ace_type: header.AceType,
+                flags: header.AceFlags,
+                mask,
+                trustee,
+            });
+        }
+        Ok(super::user_dir_dacl_is_expected(protected, Some(&aces)))
     }
 
     /// 在现有 DACL 上为 Users 组追加可继承的“修改”权限（等价 icacls `(OI)(CI)M`，与 MSI 的 data 授权一致）。
@@ -1469,6 +1603,66 @@ pub fn set_window_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ace(trustee: AceTrustee) -> AceSummary {
+        AceSummary {
+            ace_type: ACE_TYPE_ALLOWED,
+            flags: ACE_FLAGS_INHERITABLE,
+            mask: MASK_FILE_ALL_ACCESS,
+            trustee,
+        }
+    }
+
+    #[test]
+    fn user_dir_dacl_matches_only_the_exact_restricted_acl() {
+        let expected = [ace(AceTrustee::CurrentUser), ace(AceTrustee::System)];
+        assert!(user_dir_dacl_is_expected(true, Some(&expected)));
+        // 顺序无关
+        let reversed = [ace(AceTrustee::System), ace(AceTrustee::CurrentUser)];
+        assert!(user_dir_dacl_is_expected(true, Some(&reversed)));
+        // 未受保护（会继承上级 data 的 Users 修改权限）
+        assert!(!user_dir_dacl_is_expected(false, Some(&expected)));
+        // NULL DACL = 所有人完全控制
+        assert!(!user_dir_dacl_is_expected(true, None));
+        // 空 DACL、少一条、多一条
+        assert!(!user_dir_dacl_is_expected(true, Some(&[])));
+        assert!(!user_dir_dacl_is_expected(
+            true,
+            Some(&[ace(AceTrustee::CurrentUser)])
+        ));
+        let extra = [
+            ace(AceTrustee::CurrentUser),
+            ace(AceTrustee::System),
+            ace(AceTrustee::Other),
+        ];
+        assert!(!user_dir_dacl_is_expected(true, Some(&extra)));
+        // 两条都是当前用户 / 其中一条换成其他主体
+        let dup = [ace(AceTrustee::CurrentUser), ace(AceTrustee::CurrentUser)];
+        assert!(!user_dir_dacl_is_expected(true, Some(&dup)));
+        let other = [ace(AceTrustee::CurrentUser), ace(AceTrustee::Other)];
+        assert!(!user_dir_dacl_is_expected(true, Some(&other)));
+    }
+
+    #[test]
+    fn user_dir_dacl_rejects_wrong_type_flags_or_mask() {
+        let base = [ace(AceTrustee::CurrentUser), ace(AceTrustee::System)];
+        let tweak = |f: &dyn Fn(&mut AceSummary)| {
+            let mut aces = base;
+            f(&mut aces[1]);
+            user_dir_dacl_is_expected(true, Some(&aces))
+        };
+        // 拒绝 ACE
+        assert!(!tweak(&|a| a.ace_type = 1));
+        // 继承来的 ACE（INHERITED_ACE）、仅继承（INHERIT_ONLY）、不再传播、不可继承
+        assert!(!tweak(&|a| a.flags |= 0x10));
+        assert!(!tweak(&|a| a.flags |= 0x08));
+        assert!(!tweak(&|a| a.flags |= 0x04));
+        assert!(!tweak(&|a| a.flags = 0));
+        assert!(!tweak(&|a| a.flags = 0x01));
+        // 掩码不是完全控制（缩小或多出位）
+        assert!(!tweak(&|a| a.mask = 0x0012_019F));
+        assert!(!tweak(&|a| a.mask = MASK_FILE_ALL_ACCESS | 0x1000_0000));
+    }
 
     #[test]
     fn powershell_detection_checks_core_locations() {
