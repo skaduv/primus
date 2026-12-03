@@ -43,11 +43,13 @@ const lensMapCache = new Map<string, string>();
  */
 function lensMap(w: number, h: number): { href: string; scale: number } {
   const scale = Math.max(w, h) * (LENS_ZOOM + LENS_EDGE);
-  const key = `${w}x${h}`;
+  const dpr =
+    typeof window === "undefined" ? 1 : Math.min(Math.ceil(window.devicePixelRatio || 1), 3);
+  const key = `${w}x${h}@${dpr}`;
   const cached = lensMapCache.get(key);
   if (cached !== undefined) return { href: cached, scale };
-  const W = Math.max(2, Math.round(w));
-  const H = Math.max(2, Math.round(h));
+  const W = Math.max(2, Math.round(w * dpr));
+  const H = Math.max(2, Math.round(h * dpr));
   const canvas = document.createElement("canvas");
   canvas.width = W;
   canvas.height = H;
@@ -55,6 +57,8 @@ function lensMap(w: number, h: number): { href: string; scale: number } {
   if (!ctx) return { href: "", scale: 0 };
   const img = ctx.createImageData(W, H);
   const r = H / 2;
+  const maxDim = Math.max(W, H);
+  const cssMax = Math.max(w, h);
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       // 到胶囊中轴线的距离，归一化到 0（中心）~1（边缘）
@@ -64,13 +68,11 @@ function lensMap(w: number, h: number): { href: string; scale: number } {
       const d = Math.min(1, Math.hypot(dx, dy) / r);
       const edge = d ** 4 * LENS_EDGE;
       // 采样点朝中心收（放大）；水平方向用相对整颗胶囊中心的位置
-      const ox =
-        -((x + 0.5 - W / 2) / Math.max(W, H)) * LENS_ZOOM - (dx / r) * edge * (r / Math.max(W, H));
-      const oy =
-        -((y + 0.5 - r) / Math.max(W, H)) * LENS_ZOOM - (dy / r) * edge * (r / Math.max(W, H));
+      const ox = -((x + 0.5 - W / 2) / maxDim) * LENS_ZOOM - (dx / r) * edge * (r / maxDim);
+      const oy = -((y + 0.5 - r) / maxDim) * LENS_ZOOM - (dy / r) * edge * (r / maxDim);
       const i = (y * W + x) * 4;
-      img.data[i] = Math.round(128 + (255 * (ox * Math.max(W, H))) / scale);
-      img.data[i + 1] = Math.round(128 + (255 * (oy * Math.max(W, H))) / scale);
+      img.data[i] = Math.round(128 + (255 * (ox * cssMax)) / scale);
+      img.data[i + 1] = Math.round(128 + (255 * (oy * cssMax)) / scale);
       img.data[i + 2] = 128;
       img.data[i + 3] = 255;
     }
@@ -78,6 +80,10 @@ function lensMap(w: number, h: number): { href: string; scale: number } {
   ctx.putImageData(img, 0, 0);
   const href = canvas.toDataURL();
   lensMapCache.set(key, href);
+  if (lensMapCache.size > 48) {
+    const first = lensMapCache.keys().next().value;
+    if (first !== undefined) lensMapCache.delete(first);
+  }
   return { href, scale };
 }
 
@@ -109,19 +115,40 @@ function TabsList({ className, children, ...props }: ComponentProps<typeof TabsP
   // 动画状态：x 用弹簧（半隐式欧拉，自带速度）；鼓起是按时间的包络（快速鼓大 → 保持 → 回落）
   const anim = useRef({ x: 0, v: 0, target: 0, liftStart: -1, raf: 0, last: 0 });
 
-  const apply = useCallback((lift: number) => {
-    const a = anim.current;
-    const stretch = Math.min(STRETCH_MAX, Math.abs(a.v) * STRETCH_PER_SPEED);
-    const sx = 1 + stretch + lift * LIFT_SCALE;
-    const sy = 1 - stretch * 0.45 + lift * LIFT_SCALE;
-    const transform = `translate3d(${a.x}px,0,0) scale(${sx},${sy})`;
-    if (dropRef.current) dropRef.current.style.transform = transform;
-    if (lensRef.current) {
-      lensRef.current.style.transform = transform;
-      // 静止时透镜隐去，文字清晰；滑动、鼓起时显现
-      lensRef.current.style.opacity = String(Math.min(1, stretch / (STRETCH_MAX * 0.5) + lift));
-    }
-  }, []);
+  const apply = useCallback(
+    (lift: number) => {
+      const a = anim.current;
+      const stretch = Math.min(STRETCH_MAX, Math.abs(a.v) * STRETCH_PER_SPEED);
+      const active = lift > 0 || stretch > 0.001;
+      const sx = 1 + stretch + lift * LIFT_SCALE;
+      const sy = 1 - stretch * 0.45 + lift * LIFT_SCALE;
+      if (dropRef.current) {
+        dropRef.current.style.willChange = active ? "transform" : "";
+        dropRef.current.style.transform = active
+          ? `translate3d(${a.x}px,0,0) scale(${sx},${sy})`
+          : `translateX(${Math.round(a.x)}px)`;
+      }
+      if (lensRef.current) {
+        if (active) {
+          const filter = `url(#${filterId})`;
+          lensRef.current.style.visibility = "visible";
+          lensRef.current.style.willChange = "transform";
+          lensRef.current.style.transform = `translate3d(${a.x}px,0,0) scale(${sx},${sy})`;
+          lensRef.current.style.backdropFilter = filter;
+          lensRef.current.style.setProperty("-webkit-backdrop-filter", filter);
+          lensRef.current.style.opacity = String(Math.min(1, stretch / (STRETCH_MAX * 0.5) + lift));
+        } else {
+          // 静止时彻底撤掉文字上方的透镜滤镜与合成层，防止压在选项卡文字上发虚
+          lensRef.current.style.visibility = "hidden";
+          lensRef.current.style.opacity = "0";
+          lensRef.current.style.willChange = "";
+          lensRef.current.style.backdropFilter = "none";
+          lensRef.current.style.setProperty("-webkit-backdrop-filter", "none");
+        }
+      }
+    },
+    [filterId],
+  );
 
   const tick = useCallback(
     (now: number) => {
@@ -228,15 +255,13 @@ function TabsList({ className, children, ...props }: ComponentProps<typeof TabsP
       {box && (
         <div
           aria-hidden="true"
-          className={cn(
-            "glass-drop pointer-events-none absolute left-0 z-0 rounded-full will-change-transform",
-          )}
+          className={cn("glass-drop pointer-events-none absolute left-0 z-0 rounded-full")}
           ref={dropRef}
           style={{
             top: box.y,
             width: box.w,
             height: box.h,
-            transform: `translate3d(${anim.current.x}px,0,0)`,
+            transform: `translateX(${Math.round(anim.current.x)}px)`,
           }}
         />
       )}
@@ -276,16 +301,17 @@ function TabsList({ className, children, ...props }: ComponentProps<typeof TabsP
           </svg>
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute left-0 z-20 rounded-full will-change-transform"
+            className="pointer-events-none absolute left-0 z-20 rounded-full"
             ref={lensRef}
             style={{
               top: box.y,
               width: box.w,
               height: box.h,
+              visibility: "hidden",
               opacity: 0,
-              transform: `translate3d(${anim.current.x}px,0,0)`,
-              backdropFilter: `url(#${filterId})`,
-              WebkitBackdropFilter: `url(#${filterId})`,
+              transform: `translateX(${Math.round(anim.current.x)}px)`,
+              backdropFilter: "none",
+              WebkitBackdropFilter: "none",
               boxShadow:
                 "inset 0 1px 0.5px rgb(255 255 255 / 0.9), inset 0 0 0 0.5px rgb(255 255 255 / 0.5)",
             }}
@@ -300,7 +326,7 @@ function TabsTrigger({ className, ...props }: ComponentProps<typeof TabsPrimitiv
   return (
     <TabsPrimitive.Trigger
       className={cn(
-        "relative z-10 inline-flex cursor-pointer items-center justify-center gap-[6px] whitespace-nowrap rounded-full px-[14px] py-[8px] font-medium text-[#727274] text-sm leading-none transition-colors duration-150 hover:text-[#4a4a4c] focus-visible:shadow-[0_0_0_2px_#9896ff] focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50 data-[state=active]:text-black dark:text-[#8f8e8e] dark:hover:text-[#cfcfcf] dark:data-[state=active]:text-white",
+        "relative z-10 inline-flex cursor-pointer items-center justify-center gap-[6px] whitespace-nowrap rounded-full px-[14px] py-[8px] font-medium text-control-fg text-sm leading-none transition-colors duration-150 hover:text-fg focus-visible:shadow-[0_0_0_2px_#9896ff] focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50 data-[state=active]:text-ink dark:text-muted dark:hover:text-fg dark:data-[state=active]:text-fg",
         className,
       )}
       data-slot="tabs-trigger"

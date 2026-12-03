@@ -184,9 +184,9 @@ function Welcome({ onPick, leaving }: { onPick: (text: string) => void; leaving:
             key={s}
             variant="capsule"
             size={36}
-            tint={glass.tint * 0.6}
+            tint={Math.max(0.55, glass.tint * 0.75)}
             tintColor={glass.tintColor}
-            className="msg-in text-muted shadow-[0_1px_2px_rgb(0_0_0/0.04)] ring-1 ring-black/[0.04] transition-colors hover:text-fg dark:ring-white/[0.05]"
+            className="msg-in text-control-fg shadow-[0_1px_2px_rgb(0_0_0/0.06)] ring-1 ring-black/[0.09] transition-colors hover:text-fg dark:ring-white/[0.12]"
             onClick={() => onPick(s)}
           >
             <span className="text-sm font-normal">{s}</span>
@@ -1018,15 +1018,15 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
     <FileRefBase.Provider value={fileRefBase}>
       <div className="relative flex min-h-0 flex-1 flex-col">
         <MessageIndex items={indexItems} scrollRef={scrollRef} />
-        {/* 顶部渐隐：滚上去的内容在左右栏开关下方淡出，不和按钮叠在一起 */}
+        {/* 顶部渐隐：滚上去的内容在左右栏开关下方淡出，不和按钮叠在一起；避开顶部 6px 接缝凹口 */}
         <div
           aria-hidden
-          className="pointer-events-none absolute inset-x-0 top-0 z-10 h-12 bg-linear-to-b from-[var(--paper)] from-40% to-transparent"
+          className="pointer-events-none absolute inset-x-0 top-[6px] z-10 h-[42px] bg-linear-to-b from-[var(--paper)] from-35% to-transparent"
         />
         <div
           ref={scrollRef}
           onScroll={onScroll}
-          className="scroll-none flex min-h-0 flex-1 flex-col overflow-y-auto bg-[var(--paper)] px-6 pt-12 text-base"
+          className="scroll-none my-[6px] flex min-h-0 flex-1 flex-col overflow-y-auto bg-[var(--paper)] px-6 pt-[42px] text-base"
           style={{ paddingBottom: (composerHeight ?? COMPOSER_FALLBACK_PX) + COMPOSER_GAP_PX }}
         >
           <div
@@ -1155,11 +1155,11 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
           </div>
         </div>
 
-        {/* 底部渐隐（.composer-fade）：纸面色盖层，时间线在输入框上沿之上淡出、输入框后面不显示文字。
+        {/* 底部渐隐（.composer-fade）：纸面色盖层，时间线在输入框上沿之上淡出、输入框后面不显示文字；避开底部 6px 接缝凹口。
             用盖层而不是给滚动容器加遮罩：遮罩会把整条时间线放进合成层，正文失去 ClearType 而发虚 */}
         <div
           aria-hidden
-          className="composer-fade pointer-events-none absolute inset-x-0 bottom-0"
+          className="composer-fade pointer-events-none absolute inset-x-0 bottom-[6px]"
           style={
             {
               "--composer-h": `${composerHeight ?? COMPOSER_FALLBACK_PX}px`,

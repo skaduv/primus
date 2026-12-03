@@ -235,7 +235,7 @@ export function UsageHeatmapCanvas({
     const ctx = canvas.getContext("2d");
     const { width, height } = sizeRef.current;
     if (ctx) {
-      const dpr = Math.min(window.devicePixelRatio || 1, 3);
+      const dpr = Math.min(window.devicePixelRatio || 1, 4);
       const targetW = Math.max(1, Math.round(width * dpr));
       const targetH = Math.max(1, Math.round(height * dpr));
       if (canvas.width !== targetW || canvas.height !== targetH) {

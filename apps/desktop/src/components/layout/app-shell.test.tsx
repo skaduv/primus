@@ -64,9 +64,16 @@ describe("主界面外壳", () => {
   it("显示三栏，不再有顶栏", () => {
     render(<AppShell />);
     expect(screen.queryByRole("banner")).toBeNull();
-    expect(screen.getByRole("navigation", { name: strings.layout.sessions })).toBeTruthy();
-    expect(screen.getByRole("main", { name: strings.layout.timeline })).toBeTruthy();
-    expect(screen.getByRole("complementary", { name: strings.layout.inspector })).toBeTruthy();
+    const nav = screen.getByRole("navigation", { name: strings.layout.sessions });
+    const main = screen.getByRole("main", { name: strings.layout.timeline });
+    const aside = screen.getByRole("complementary", { name: strings.layout.inspector });
+    expect(nav).toBeTruthy();
+    expect(main).toBeTruthy();
+    expect(aside).toBeTruthy();
+    // 接缝遮罩只套在背景层：前景内容不落入 .seam-mask（mask-image + translateZ(0)），保留 ClearType 与高分屏锐度
+    expect(nav.closest(".seam-mask")).toBeNull();
+    expect(main.closest(".seam-mask")).toBeNull();
+    expect(aside.closest(".seam-mask")).toBeNull();
   });
 
   it("按 store 状态收起左右栏（吸附动画结束后卸载）", async () => {

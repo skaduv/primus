@@ -164,7 +164,7 @@ function ContextCard({
   let index = 0;
 
   return (
-    <GlassSurface blur={30} radius={18} {...glass}>
+    <GlassSurface blur={30} radius={18} veil={0.9} {...glass}>
       <div
         role="dialog"
         aria-label={c.title}

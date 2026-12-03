@@ -8,6 +8,7 @@
 // 那个元素已不在页面上（上一题的卡片）时，交给下一张卡片或浏览器默认处理。
 import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { Icon, type IconName } from "@/components/icons";
+import { useGlassDark } from "@/components/ui/glass";
 import { GlassSurface } from "@/components/ui/glass-surface";
 import { Tooltip } from "@/components/ui/tooltip";
 
@@ -63,6 +64,7 @@ export function ChoiceCard({
   onDismiss?: () => void;
   footer?: ReactNode;
 }) {
+  const dark = useGlassDark();
   const [text, setText] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
@@ -117,7 +119,9 @@ export function ChoiceCard({
     <GlassSurface
       blur={30}
       radius={22}
-      tint={0.8}
+      tint={0.85}
+      tintColor={dark ? "32,32,36" : undefined}
+      veil={dark ? 0.88 : 0.92}
       className="mx-auto mb-2 w-full max-w-xl shadow-[0_8px_30px_-12px_rgb(0_0_0/0.35)]"
     >
       <section

@@ -153,7 +153,7 @@ export function VoiceMurmurOverlay({
 
     const syncSize = () => {
       const rect = container.getBoundingClientRect();
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const dpr = Math.min(4, window.devicePixelRatio || 1);
       const width = Math.max(0, Math.round(rect.width));
       const height = Math.max(0, Math.round(rect.height));
       sizeRef.current = { width, height, dpr };

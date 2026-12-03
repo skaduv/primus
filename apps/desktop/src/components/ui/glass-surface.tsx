@@ -20,11 +20,12 @@ import {
 const TINT_MAX_ALPHA = 0.4;
 const MIN_VEIL = 0.07;
 const MIN_BLUR = 2.5;
-const MAP_SIZE = 256;
+const MAP_SIZE_MIN = 256;
+const MAP_SIZE_MAX = 512;
 const MAP_CACHE_LIMIT = 48;
 /**
  * 乾元补丁：尺寸变化后等这么久没有新变化（尺寸稳定）才重新生成折射贴图。
- * 展开动画、内容到达等连续变高时，每帧逐像素重画 256×256 画布再 toDataURL 会卡住主线程；
+ * 展开动画、内容到达等连续变高时，每帧逐像素重画画布再 toDataURL 会卡住主线程；
  * 期间沿用上一张贴图拉伸到新尺寸（preserveAspectRatio="none"），稳定后再换成精确的一张。
  */
 const MAP_SETTLE_MS = 160;
@@ -36,6 +37,19 @@ const surfaceMapCache = new Map<string, string>();
 
 function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+/** 乾元补丁：按物理像素尺寸（含 4K / 高 DPI 缩放）自适应提升折射贴图分辨率，避免高分屏边缘与高光发虚 */
+function resolveMapSize(w: number, h: number): number {
+  const dpr = typeof window === "undefined" ? 1 : Math.min(window.devicePixelRatio || 1, 4);
+  const physical = Math.max(w, h) * dpr;
+  if (physical >= 512) {
+    return MAP_SIZE_MAX;
+  }
+  if (physical >= 384) {
+    return 384;
+  }
+  return MAP_SIZE_MIN;
 }
 
 function refractionSupported(): boolean {
@@ -52,9 +66,10 @@ function surfaceMap(
   w: number,
   h: number,
   radius: number,
-  rim: number
+  rim: number,
+  mapSize: number
 ): string {
-  const key = `${w}|${h}|${radius}|${rim}`;
+  const key = `${w}|${h}|${radius}|${rim}|${mapSize}`;
   const cached = surfaceMapCache.get(key);
   if (cached !== undefined) {
     return cached;
@@ -74,7 +89,7 @@ function surfaceMap(
       edgeStrength: EDGE,
       edgeWidth: 2,
       edgeExponent: 1.5,
-      size: MAP_SIZE,
+      size: mapSize,
       sdfBoundary: true,
       edgeFalloff: true,
     }) ?? "";
@@ -171,10 +186,16 @@ function GlassSurface({
     }
     let lastKey = "";
     let settle: ReturnType<typeof setTimeout> | undefined;
-    const applyMap = (w: number, h: number, r: number, rim: number) => {
+    const applyMap = (
+      w: number,
+      h: number,
+      r: number,
+      rim: number,
+      mapSize: number
+    ) => {
       const img = feImageRef.current;
       if (img) {
-        img.setAttribute("href", surfaceMap(w, h, r, rim));
+        img.setAttribute("href", surfaceMap(w, h, r, rim, mapSize));
         img.setAttribute("width", String(w));
         img.setAttribute("height", String(h));
       }
@@ -188,20 +209,21 @@ function GlassSurface({
       const half = Math.min(w, h) / 2;
       const r = Math.max(0, Math.min(radius, w / 2, h / 2));
       const rim = Math.max(6, Math.min(0.18 * Math.min(w, h), 24, half - 2));
-      const key = `${w}|${h}|${r}|${rim}`;
+      const mapSize = resolveMapSize(w, h);
+      const key = `${w}|${h}|${r}|${rim}|${mapSize}`;
       if (key !== lastKey) {
         const first = lastKey === "";
         lastKey = key;
         clearTimeout(settle);
         if (first || surfaceMapCache.has(key)) {
           // 首次或已缓存：立即用（缓存命中只是换 href，不重画）
-          applyMap(w, h, r, rim);
+          applyMap(w, h, r, rim, mapSize);
         } else {
           // 尺寸还在变：旧贴图先拉伸到新尺寸，稳定后再生成
           const img = feImageRef.current;
           img?.setAttribute("width", String(w));
           img?.setAttribute("height", String(h));
-          settle = setTimeout(() => applyMap(w, h, r, rim), MAP_SETTLE_MS);
+          settle = setTimeout(() => applyMap(w, h, r, rim, mapSize), MAP_SETTLE_MS);
         }
       }
       const base = Math.min(0.17 * Math.min(w, h), 26) * dispFade;
@@ -214,9 +236,32 @@ function GlassSurface({
     };
     const observer = new ResizeObserver(update);
     observer.observe(node);
+    // 窗口跨 1080p / 4K 显示器拖动时自动按新 DPR 刷新折射贴图
+    let disposed = false;
+    let dprMedia: MediaQueryList | undefined;
+    const onDprChange = () => {
+      if (disposed) {
+        return;
+      }
+      update();
+      watchDpr();
+    };
+    const watchDpr = () => {
+      dprMedia?.removeEventListener?.("change", onDprChange);
+      if (typeof window === "undefined" || !window.matchMedia) {
+        return;
+      }
+      dprMedia = window.matchMedia(
+        `(resolution: ${window.devicePixelRatio || 1}dppx)`
+      );
+      dprMedia?.addEventListener?.("change", onDprChange);
+    };
+    watchDpr();
     update();
     return () => {
+      disposed = true;
       clearTimeout(settle);
+      dprMedia?.removeEventListener?.("change", onDprChange);
       observer.disconnect();
     };
   }, [refract, radius, chroma, chromaOn, dispFade]);
@@ -235,8 +280,8 @@ function GlassSurface({
   const backdropFilter = filterParts.length ? filterParts.join(" ") : "none";
 
   const rim = dark
-    ? "inset 0 1px 1px 0 rgba(255,255,255,0.55), inset 0 0 0 1px rgba(255,255,255,0.2), inset 0 -12px 24px -16px rgba(255,255,255,0.4), 0 18px 44px -12px rgba(0,0,0,0.55)"
-    : "inset 0 1px 1px 0 rgba(255,255,255,0.95), inset 0 0 0 1px rgba(255,255,255,0.45), inset 0 -12px 24px -16px rgba(255,255,255,0.6), 0 16px 40px -10px rgba(0,0,0,0.22)";
+    ? "inset 0 0.5px 0 0 rgba(255,255,255,0.42), inset 0 0 0 0.5px rgba(255,255,255,0.18), 0 0 0 0.5px rgba(0,0,0,0.45), inset 0 -12px 24px -16px rgba(255,255,255,0.28), 0 18px 44px -12px rgba(0,0,0,0.55)"
+    : "inset 0 0.5px 0 0 rgba(255,255,255,0.95), inset 0 0 0 0.5px rgba(255,255,255,0.55), 0 0 0 0.5px rgba(0,0,0,0.09), inset 0 -12px 24px -16px rgba(255,255,255,0.55), 0 16px 40px -10px rgba(0,0,0,0.18)";
   const sheen = dark
     ? "linear-gradient(135deg, rgba(255,255,255,0.16) 0%, rgba(255,255,255,0) 32%, rgba(255,255,255,0) 68%, rgba(255,255,255,0.07) 100%)"
     : "linear-gradient(135deg, rgba(255,255,255,0.28) 0%, rgba(255,255,255,0) 34%, rgba(255,255,255,0) 66%, rgba(255,255,255,0.14) 100%)";

@@ -249,7 +249,7 @@ function useParticles(running: boolean) {
     const draw = (now: number) => {
       if (dirty) {
         dirty = false;
-        const dpr = Math.min(window.devicePixelRatio || 1, 3);
+        const dpr = Math.min(window.devicePixelRatio || 1, 4);
         const w = Math.max(1, Math.round(rect.width * dpr));
         const h = Math.max(1, Math.round(rect.height * dpr));
         if (canvas.width !== w || canvas.height !== h) {

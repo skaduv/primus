@@ -54,7 +54,13 @@ function GlassButton({
     const inner = innerRef.current;
     if (inner) {
       const s = scale.current.get();
-      inner.style.transform = s === 1 ? "" : `scale(${s})`;
+      if (s === 1) {
+        inner.style.transform = "";
+        inner.style.willChange = "";
+      } else {
+        inner.style.willChange = "transform";
+        inner.style.transform = `scale(${s})`;
+      }
     }
     surfaceHandle.current?.setTintLift(lift.current.get());
   }, []);
@@ -144,7 +150,6 @@ function GlassButton({
         ref={innerRef}
         style={{
           paddingInline: variant === "capsule" ? Math.round(size * 0.45) : 0,
-          willChange: "transform",
         }}
       >
         <GlassSurface
