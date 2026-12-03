@@ -513,9 +513,7 @@ function pluginResource(path) {
           (rest.length === 2 && /^index\.(js|ts)$/.test(file)))
       );
     case "channel":
-      return (
-        (rest.length === 1 && file.endsWith(".js")) || (rest.length === 2 && file === "index.js")
-      );
+      return (rest.length === 1 || rest.length === 2) && file.endsWith(".js");
     case "skills":
       return rest.length === 1 ? file.endsWith(".md") : file === "SKILL.md";
     case "prompts":

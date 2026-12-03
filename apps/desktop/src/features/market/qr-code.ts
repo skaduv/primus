@@ -294,10 +294,12 @@ export function encodeQr(text: string): QrMatrix {
     setFunc(i, 6, i % 2 === 0);
   }
 
-  // Alignment patterns
+  // Alignment patterns（只跳过三个定位图形角，允许版本 7+ 跨时序线的对齐图形）
+  const overlapsFinder = (r: number, c: number) =>
+    (r <= 8 && c <= 8) || (r <= 8 && c >= size - 9) || (r >= size - 9 && c <= 8);
   for (const r of spec.align) {
     for (const c of spec.align) {
-      if (isFunc[r * size + c]) continue;
+      if (overlapsFinder(r, c)) continue;
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) {
           setFunc(r + dr, c + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);

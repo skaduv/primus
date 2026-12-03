@@ -12,9 +12,11 @@ const CHANNEL_VERSION = "1.0.0";
 const MAX_TEXT_CHUNK = 2000;
 const MAX_SEEN_IDS = 500;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
+const CDN_TIMEOUT_MS = 30000;
 const TYPING_TICKET_TTL_MS = 23 * 60 * 60 * 1000;
 const TYPING_KEEPALIVE_MS = 5000;
 const DEFAULT_POLL_TIMEOUT_MS = 35000;
+const ALLOWED_WEIXIN_HOST_RE = /(?:^|\.)weixin\.qq\.com$/i;
 
 function randomWechatUin() {
   const n = crypto.randomBytes(4).readUInt32BE(0);
@@ -47,6 +49,7 @@ function decryptAesEcb(ciphertext, key) {
 }
 
 function sniffImageExt(buf) {
+  if (!buf || buf.length < 3) return null;
   if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
     return ".png";
   }
@@ -63,7 +66,7 @@ function sniffImageExt(buf) {
   ) {
     return ".webp";
   }
-  return ".jpg";
+  return null;
 }
 
 /** 轻量清理 Markdown，保留清晰可读的微信纯文本。 */
@@ -134,9 +137,70 @@ function readJsonSafe(filePath) {
   }
 }
 
+function parseValidBaseUrl(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  if (!parsed.hostname || parsed.username || parsed.password) return null;
+  if (parsed.search || parsed.hash) return null;
+  if (!ALLOWED_WEIXIN_HOST_RE.test(parsed.hostname)) return null;
+  const pathname = parsed.pathname.replace(/\/+$/, "");
+  if (pathname.split("/").includes("..")) return null;
+  return `${parsed.origin}${pathname}`;
+}
+
 function normalizeBaseUrl(raw) {
-  const value = typeof raw === "string" && raw.trim() ? raw.trim() : DEFAULT_BASE_URL;
-  return value.replace(/\/+$/, "");
+  return parseValidBaseUrl(raw) || DEFAULT_BASE_URL;
+}
+
+function assertSendOk(res) {
+  if (!res || typeof res !== "object") return;
+  if (res.ret !== undefined && res.ret !== 0) {
+    throw new Error(res.errmsg || `发送消息失败（错误码 ${res.ret}）`);
+  }
+  if (res.errcode !== undefined && res.errcode !== 0) {
+    throw new Error(res.errmsg || `发送消息失败（错误码 ${res.errcode}）`);
+  }
+}
+
+function createTimeoutController(timeoutMs, parentSignal) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error("请求超时")), timeoutMs);
+  const onParentAbort = () => controller.abort(parentSignal.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort(parentSignal.reason);
+    } else {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    cleanup() {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
+
+function isInsideDir(rootDir, targetPath) {
+  try {
+    const realRoot = fs.realpathSync(rootDir);
+    const realTarget = fs.realpathSync(targetPath);
+    const norm = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+    const rel = path.relative(norm(realRoot), norm(realTarget));
+    return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  } catch {
+    return false;
+  }
 }
 
 function sleep(ms, signal) {
@@ -166,25 +230,34 @@ class WeixinBridge {
     this.credsPath = path.join(this.dataDir, "credentials.json");
     this.statePath = path.join(this.dataDir, "state.json");
     this.mediaDir = path.join(this.dataDir, "media");
+    this.imagesDir = options.imagesDir || path.resolve(this.dataDir, "..", "..", "..", "images");
+    this.qrPollIntervalMs = options.qrPollIntervalMs ?? 1000;
+    this.cdnTimeoutMs = options.cdnTimeoutMs ?? CDN_TIMEOUT_MS;
+    this.maxMediaBytes = options.maxMediaBytes ?? MAX_MEDIA_BYTES;
 
     this.creds = null;
     this.state = { getUpdatesBuf: "", contextTokens: {}, seenIds: [] };
     this.typingTickets = new Map();
     this.typingTimers = new Map();
+    this.typingSeq = new Map();
     this.loopAbort = null;
     this.authAbort = null;
+    this.pendingVerifyCode = null;
+    this.verifyCodeWaiter = null;
     this.stopping = false;
   }
 
   loadLocal() {
     const creds = readJsonSafe(this.credsPath);
-    if (creds && typeof creds.token === "string" && creds.token) {
+    const token = typeof creds?.token === "string" ? creds.token.trim() : "";
+    const userId = typeof creds?.userId === "string" ? creds.userId.trim() : "";
+    if (token && userId) {
       this.creds = {
-        token: creds.token,
+        token,
         baseUrl: normalizeBaseUrl(creds.baseUrl),
-        accountId: creds.accountId || "",
-        userId: creds.userId || "",
-        savedAt: creds.savedAt || "",
+        accountId: typeof creds.accountId === "string" ? creds.accountId : "",
+        userId,
+        savedAt: typeof creds.savedAt === "string" ? creds.savedAt : "",
       };
     } else {
       this.creds = null;
@@ -216,14 +289,20 @@ class WeixinBridge {
   }
 
   clearLocal() {
-    this.creds = null;
-    this.state = { getUpdatesBuf: "", contextTokens: {}, seenIds: [] };
-    this.typingTickets.clear();
+    let deleteErr = null;
     for (const file of [this.credsPath, this.statePath]) {
       try {
         fs.unlinkSync(file);
-      } catch {}
+      } catch (err) {
+        if (err?.code !== "ENOENT" && !deleteErr) {
+          deleteErr = err;
+        }
+      }
     }
+    if (deleteErr) throw deleteErr;
+    this.creds = null;
+    this.state = { getUpdatesBuf: "", contextTokens: {}, seenIds: [] };
+    this.typingTickets.clear();
   }
 
   emitStatus(state, extra = {}) {
@@ -266,8 +345,9 @@ class WeixinBridge {
   }
 
   async startWithSaved() {
+    this.stopping = false;
     this.loadLocal();
-    if (!this.creds?.token) {
+    if (!this.creds?.token || !this.creds?.userId) {
       this.emitStatus("disconnected");
       return;
     }
@@ -275,11 +355,31 @@ class WeixinBridge {
     void this.runPollLoop();
   }
 
+  waitForVerifyCode(signal) {
+    if (this.pendingVerifyCode || signal?.aborted || this.stopping) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (this.verifyCodeWaiter === finish) this.verifyCodeWaiter = null;
+        signal?.removeEventListener("abort", finish);
+        resolve();
+      };
+      this.verifyCodeWaiter = finish;
+      signal?.addEventListener("abort", finish, { once: true });
+    });
+  }
+
   async startAuth() {
+    this.stopping = false;
     this.stopLoops();
     const abort = new AbortController();
     this.authAbort = abort;
     const base = DEFAULT_BASE_URL;
+    let pollBase = base;
     this.emitStatus("connecting");
     try {
       const qrRes = await this.fetchImpl(`${base}/ilink/bot/get_bot_qrcode?bot_type=3`, {
@@ -300,14 +400,16 @@ class WeixinBridge {
         const onOuter = () => pollCtrl.abort();
         abort.signal.addEventListener("abort", onOuter, { once: true });
         try {
-          const stRes = await this.fetchImpl(
-            `${base}/ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qr.qrcode)}`,
-            {
-              method: "GET",
-              headers: { "iLink-App-ClientVersion": "1" },
-              signal: pollCtrl.signal,
-            },
-          );
+          let statusUrl = `${pollBase}/ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qr.qrcode)}`;
+          if (this.pendingVerifyCode) {
+            statusUrl += `&verify_code=${encodeURIComponent(this.pendingVerifyCode)}`;
+            this.pendingVerifyCode = null;
+          }
+          const stRes = await this.fetchImpl(statusUrl, {
+            method: "GET",
+            headers: { "iLink-App-ClientVersion": "1" },
+            signal: pollCtrl.signal,
+          });
           if (stRes.ok) {
             statusData = await stRes.json();
           }
@@ -325,18 +427,36 @@ class WeixinBridge {
         const st = statusData?.status;
         if (st === "scaned" || st === "scanned") {
           this.emitStatus("scanned");
-          await sleep(1000, abort.signal);
+          await sleep(this.qrPollIntervalMs, abort.signal);
+        } else if (st === "scaned_but_redirect") {
+          this.emitStatus("scanned");
+          if (typeof statusData.redirect_host === "string" && statusData.redirect_host.trim()) {
+            const nextBase = parseValidBaseUrl(statusData.redirect_host);
+            if (!nextBase) {
+              throw new Error("微信返回了无效的重定向地址");
+            }
+            pollBase = nextBase;
+          }
+        } else if (st === "need_verifycode") {
+          this.emitStatus("need_pin");
+          await this.waitForVerifyCode(abort.signal);
         } else if (st === "confirmed") {
-          if (!statusData.bot_token) {
+          const token = typeof statusData.bot_token === "string" ? statusData.bot_token.trim() : "";
+          const userId =
+            typeof statusData.ilink_user_id === "string" ? statusData.ilink_user_id.trim() : "";
+          if (!token) {
             throw new Error("确认成功但未返回 bot_token");
+          }
+          if (!userId) {
+            throw new Error("确认成功但未返回 ilink_user_id");
           }
           // 重登清空旧游标与上下文，避免残留状态干扰新会话
           this.clearLocal();
           this.saveCreds({
-            token: statusData.bot_token,
+            token,
             baseUrl: normalizeBaseUrl(statusData.baseurl),
-            accountId: statusData.ilink_bot_id || "",
-            userId: statusData.ilink_user_id || "",
+            accountId: typeof statusData.ilink_bot_id === "string" ? statusData.ilink_bot_id : "",
+            userId,
             savedAt: new Date().toISOString(),
           });
           this.emitStatus("connected", { account: maskAccount(this.creds.accountId) });
@@ -346,7 +466,7 @@ class WeixinBridge {
           this.emitStatus("expired");
           return;
         } else {
-          await sleep(1000, abort.signal);
+          await sleep(this.qrPollIntervalMs, abort.signal);
         }
       }
     } catch (err) {
@@ -362,8 +482,14 @@ class WeixinBridge {
     this.loopAbort = abort;
     let consecutiveErrors = 0;
     let pollTimeout = DEFAULT_POLL_TIMEOUT_MS;
+    const isPollActive = () =>
+      !abort.signal.aborted &&
+      !this.stopping &&
+      this.loopAbort === abort &&
+      Boolean(this.creds?.token) &&
+      Boolean(this.creds?.userId);
 
-    while (!abort.signal.aborted && !this.stopping && this.creds?.token) {
+    while (isPollActive()) {
       try {
         const res = await this.apiPost(
           "/ilink/bot/getupdates",
@@ -371,6 +497,7 @@ class WeixinBridge {
           pollTimeout + 5000,
           abort.signal,
         );
+        if (!isPollActive()) return;
         if (res?.ret === -14 || res?.errcode === -14) {
           this.clearLocal();
           this.emitStatus("expired");
@@ -384,18 +511,25 @@ class WeixinBridge {
           pollTimeout = Math.min(res.longpolling_timeout_ms, 60000);
         }
         let stateDirty = false;
-        if (typeof res?.get_updates_buf === "string" && res.get_updates_buf) {
-          this.state.getUpdatesBuf = res.get_updates_buf;
-          stateDirty = true;
-        }
+        const nextBuf =
+          typeof res?.get_updates_buf === "string" && res.get_updates_buf
+            ? res.get_updates_buf
+            : null;
         const msgs = Array.isArray(res?.msgs) ? res.msgs : [];
         for (const msg of msgs) {
-          const changed = await this.processInbound(msg, abort.signal);
+          if (!isPollActive()) return;
+          const changed = await this.processInbound(msg, abort.signal, isPollActive);
+          if (!isPollActive()) return;
           if (changed) stateDirty = true;
+        }
+        if (!isPollActive()) return;
+        if (nextBuf) {
+          this.state.getUpdatesBuf = nextBuf;
+          stateDirty = true;
         }
         if (stateDirty) this.saveState();
       } catch (err) {
-        if (abort.signal.aborted || this.stopping) break;
+        if (!isPollActive()) break;
         if (err?.name === "AbortError") continue;
         consecutiveErrors++;
         const delay = consecutiveErrors >= 3 ? 30000 : 2000;
@@ -404,15 +538,44 @@ class WeixinBridge {
     }
   }
 
-  async processInbound(msg, signal) {
+  async processInbound(msg, signal, isActive) {
     if (msg?.message_type !== 1) return false;
     const sender = typeof msg.from_user_id === "string" ? msg.from_user_id : "";
     if (!sender) return false;
-    // 只放行扫码绑定本人，防止陌生人操作本机乾元
-    if (this.creds?.userId && sender !== this.creds.userId) return false;
+    // 只放行扫码绑定本人，缺少 userId 或不匹配一律拒绝
+    if (!this.creds?.userId || sender !== this.creds.userId) return false;
+
+    const stillValid = () =>
+      !signal?.aborted &&
+      !this.stopping &&
+      Boolean(this.creds?.userId) &&
+      sender === this.creds.userId &&
+      (!isActive || isActive());
 
     const msgId = msg.message_id !== undefined ? String(msg.message_id) : "";
     if (msgId && this.state.seenIds.includes(msgId)) return false;
+
+    const items = Array.isArray(msg.item_list) ? msg.item_list : [];
+    const texts = [];
+    const images = [];
+    let hasUnsupported = false;
+
+    for (const item of items) {
+      if (!stillValid()) return false;
+      if (item?.type === 1 && typeof item.text_item?.text === "string") {
+        const t = item.text_item.text.trim();
+        if (t) texts.push(t);
+      } else if (item?.type === 2 && item.image_item) {
+        const saved = await this.downloadImage(item.image_item, signal);
+        if (!stillValid()) return false;
+        if (saved) images.push(saved);
+      } else if (item?.type) {
+        hasUnsupported = true;
+      }
+    }
+
+    if (!stillValid()) return false;
+
     if (msgId) {
       this.state.seenIds.push(msgId);
       if (this.state.seenIds.length > MAX_SEEN_IDS) {
@@ -423,30 +586,18 @@ class WeixinBridge {
       this.state.contextTokens[sender] = msg.context_token;
     }
 
-    const items = Array.isArray(msg.item_list) ? msg.item_list : [];
-    const texts = [];
-    const images = [];
-    let hasUnsupported = false;
-
-    for (const item of items) {
-      if (item?.type === 1 && typeof item.text_item?.text === "string") {
-        const t = item.text_item.text.trim();
-        if (t) texts.push(t);
-      } else if (item?.type === 2 && item.image_item) {
-        const saved = await this.downloadImage(item.image_item, signal);
-        if (saved) images.push(saved);
-      } else if (item?.type) {
-        hasUnsupported = true;
-      }
-    }
-
     if (texts.length === 0 && images.length === 0) {
       if (hasUnsupported) {
-        await this.sendReply(sender, "暂只支持文字和图片消息。", []);
+        try {
+          await this.sendReply(sender, "暂只支持文字和图片消息。", []);
+        } catch (err) {
+          process.stderr.write(`[weixin] 发送不支持消息提示失败：${err?.message || err}\n`);
+        }
       }
-      return true;
+      return stillValid();
     }
 
+    if (!stillValid()) return false;
     this.emit({
       type: "inbound",
       conversationId: sender,
@@ -456,27 +607,79 @@ class WeixinBridge {
     return true;
   }
 
+  async readLimitedBody(res, maxBytes, signal) {
+    const contentLength = Number(res.headers?.get?.("content-length"));
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await res.body?.cancel?.().catch(() => {});
+      return null;
+    }
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      const onAbort = () => {
+        void reader.cancel().catch(() => {});
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          if (signal?.aborted) {
+            await reader.cancel().catch(() => {});
+            return null;
+          }
+          const { done, value } = await reader.read();
+          if (signal?.aborted) {
+            await reader.cancel().catch(() => {});
+            return null;
+          }
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            return null;
+          }
+          chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+        }
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+        reader.releaseLock();
+      }
+      if (total === 0) return null;
+      return Buffer.concat(chunks, total);
+    }
+    const arr = await res.arrayBuffer();
+    if (signal?.aborted || arr.byteLength === 0 || arr.byteLength > maxBytes) return null;
+    return Buffer.from(arr);
+  }
+
   async downloadImage(imageItem, signal) {
     const param = imageItem?.media?.encrypt_query_param;
     if (typeof param !== "string" || !param) return null;
     const url = `${this.cdnUrl}/download?encrypted_query_param=${encodeURIComponent(param)}`;
+    const dlTimeout = createTimeoutController(this.cdnTimeoutMs, signal);
     try {
-      const res = await this.fetchImpl(url, { method: "GET", signal });
-      if (!res.ok) return null;
-      const arr = await res.arrayBuffer();
-      if (arr.byteLength === 0 || arr.byteLength > MAX_MEDIA_BYTES) return null;
-      let buf = Buffer.from(arr);
+      const res = await this.fetchImpl(url, { method: "GET", signal: dlTimeout.signal });
+      if (!res.ok) {
+        await res.body?.cancel?.().catch(() => {});
+        return null;
+      }
+      let buf = await this.readLimitedBody(res, this.maxMediaBytes, dlTimeout.signal);
+      if (!buf) return null;
       const key = decodeAesKey(imageItem?.media?.aes_key, imageItem?.aeskey);
       if (key) {
         buf = decryptAesEcb(buf, key);
       }
-      fs.mkdirSync(this.mediaDir, { recursive: true });
       const ext = sniffImageExt(buf);
+      if (!ext) return null;
+      fs.mkdirSync(this.mediaDir, { recursive: true });
       const outPath = path.join(this.mediaDir, `${crypto.randomUUID()}${ext}`);
       fs.writeFileSync(outPath, buf);
       return outPath;
     } catch {
       return null;
+    } finally {
+      dlTimeout.cleanup();
     }
   }
 
@@ -501,14 +704,18 @@ class WeixinBridge {
   }
 
   async setTyping(userId, active) {
+    if (!userId) return;
+    const seq = (this.typingSeq.get(userId) || 0) + 1;
+    this.typingSeq.set(userId, seq);
+
     const existing = this.typingTimers.get(userId);
     if (existing) {
       clearInterval(existing);
       this.typingTimers.delete(userId);
     }
-    if (!this.creds?.token || !userId) return;
+    if (!this.creds?.token) return;
     const ticket = await this.getTypingTicket(userId);
-    if (!ticket) return;
+    if (!ticket || this.typingSeq.get(userId) !== seq || this.stopping) return;
     const send = async (status) => {
       try {
         await this.apiPost("/ilink/bot/sendtyping", {
@@ -520,7 +727,13 @@ class WeixinBridge {
     };
     if (active) {
       await send(1);
+      if (this.typingSeq.get(userId) !== seq || this.stopping || !this.creds?.token) return;
       const timer = setInterval(() => {
+        if (this.typingSeq.get(userId) !== seq || this.stopping || !this.creds?.token) {
+          clearInterval(timer);
+          if (this.typingTimers.get(userId) === timer) this.typingTimers.delete(userId);
+          return;
+        }
         void send(1);
       }, TYPING_KEEPALIVE_MS);
       this.typingTimers.set(userId, timer);
@@ -536,7 +749,7 @@ class WeixinBridge {
 
     const clean = stripMarkdown(text || "");
     for (const chunk of chunkText(clean)) {
-      await this.apiPost("/ilink/bot/sendmessage", {
+      const res = await this.apiPost("/ilink/bot/sendmessage", {
         msg: {
           from_user_id: "",
           to_user_id: userId,
@@ -547,6 +760,7 @@ class WeixinBridge {
           item_list: [{ type: 1, text_item: { text: chunk } }],
         },
       });
+      assertSendOk(res);
     }
 
     for (const imagePath of Array.isArray(images) ? images : []) {
@@ -559,9 +773,15 @@ class WeixinBridge {
   async sendImage(userId, contextToken, imagePath) {
     let raw;
     try {
-      const st = fs.statSync(imagePath);
-      if (!st.isFile() || st.size === 0 || st.size > MAX_MEDIA_BYTES) return;
+      const st = fs.lstatSync(imagePath);
+      if (st.isSymbolicLink() || !st.isFile() || st.size === 0 || st.size > this.maxMediaBytes) {
+        return;
+      }
+      const inAllowed =
+        isInsideDir(this.imagesDir, imagePath) || isInsideDir(this.dataDir, imagePath);
+      if (!inAllowed) return;
       raw = fs.readFileSync(imagePath);
+      if (!sniffImageExt(raw)) return;
     } catch {
       return;
     }
@@ -585,16 +805,27 @@ class WeixinBridge {
     if (typeof uploadParam !== "string" || !uploadParam) return;
 
     const cdnUrl = `${this.cdnUrl}/upload?encrypted_query_param=${encodeURIComponent(uploadParam)}&filekey=${encodeURIComponent(filekey)}`;
-    const cdnRes = await this.fetchImpl(cdnUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/octet-stream" },
-      body: encrypted,
-    });
-    if (!cdnRes.ok) return;
-    const encryptedParam = cdnRes.headers.get("x-encrypted-param");
+    const uploadTimeout = createTimeoutController(this.cdnTimeoutMs);
+    let encryptedParam = null;
+    try {
+      const cdnRes = await this.fetchImpl(cdnUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: encrypted,
+        signal: uploadTimeout.signal,
+      });
+      if (!cdnRes.ok) {
+        await cdnRes.body?.cancel?.().catch(() => {});
+        return;
+      }
+      encryptedParam = cdnRes.headers.get("x-encrypted-param");
+      await cdnRes.arrayBuffer().catch(() => {});
+    } finally {
+      uploadTimeout.cleanup();
+    }
     if (!encryptedParam) return;
 
-    await this.apiPost("/ilink/bot/sendmessage", {
+    const sendRes = await this.apiPost("/ilink/bot/sendmessage", {
       msg: {
         from_user_id: "",
         to_user_id: userId,
@@ -617,6 +848,7 @@ class WeixinBridge {
         ],
       },
     });
+    assertSendOk(sendRes);
   }
 
   stopLoops() {
@@ -624,12 +856,21 @@ class WeixinBridge {
       this.authAbort.abort();
       this.authAbort = null;
     }
+    if (this.verifyCodeWaiter) {
+      const wake = this.verifyCodeWaiter;
+      this.verifyCodeWaiter = null;
+      wake();
+    }
+    this.pendingVerifyCode = null;
     if (this.loopAbort) {
       this.loopAbort.abort();
       this.loopAbort = null;
     }
     for (const timer of this.typingTimers.values()) clearInterval(timer);
     this.typingTimers.clear();
+    for (const [uid, seq] of this.typingSeq.entries()) {
+      this.typingSeq.set(uid, seq + 1);
+    }
   }
 
   async handleCommand(cmd) {
@@ -641,6 +882,18 @@ class WeixinBridge {
       case "auth_start":
         void this.startAuth();
         break;
+      case "auth_submit": {
+        const code = typeof cmd.code === "string" ? cmd.code.trim() : "";
+        if (code) {
+          this.pendingVerifyCode = code;
+          if (this.verifyCodeWaiter) {
+            const wake = this.verifyCodeWaiter;
+            this.verifyCodeWaiter = null;
+            wake();
+          }
+        }
+        break;
+      }
       case "typing":
         await this.setTyping(cmd.conversationId, cmd.active === true);
         break;
@@ -654,7 +907,13 @@ class WeixinBridge {
       case "logout":
         this.stopping = true;
         this.stopLoops();
-        this.clearLocal();
+        try {
+          this.clearLocal();
+        } catch (err) {
+          this.stopping = false;
+          this.emitStatus("error", { message: err?.message || "清理本地凭据失败" });
+          throw err;
+        }
         this.emitStatus("disconnected");
         break;
       case "stop":
@@ -678,7 +937,9 @@ function runCli() {
     if (!trimmed) return;
     try {
       const cmd = JSON.parse(trimmed);
-      void bridge.handleCommand(cmd);
+      void bridge.handleCommand(cmd).catch((err) => {
+        process.stderr.write(`[weixin] 命令处理失败：${err?.message || err}\n`);
+      });
     } catch {}
   });
   rl.on("close", () => {
@@ -699,6 +960,7 @@ module.exports = {
   decryptAesEcb,
   encryptAesEcb,
   maskAccount,
+  parseValidBaseUrl,
   sniffImageExt,
   stripMarkdown,
 };

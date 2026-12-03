@@ -583,7 +583,9 @@ pub(crate) use install::{
     install, installed, uninstall,
 };
 pub(crate) use mcp::{Reconciled, env_check, env_get, env_set, reconcile};
-pub(crate) use plugin::{install_plugin, uninstall_plugin};
+#[cfg(test)]
+pub(crate) use plugin::install_plugin;
+pub(crate) use plugin::uninstall_plugin;
 
 #[cfg(test)]
 mod tests;

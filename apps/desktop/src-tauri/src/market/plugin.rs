@@ -83,10 +83,7 @@ fn is_resource(parts: &[String]) -> bool {
                 && ((rest.len() == 1 && (file.ends_with(".ts") || file.ends_with(".js")))
                     || (rest.len() == 2 && matches!(file.as_str(), "index.ts" | "index.js")))
         }
-        "channel" => {
-            (rest.len() == 1 && file.ends_with(".js"))
-                || (rest.len() == 2 && file.as_str() == "index.js")
-        }
+        "channel" => (rest.len() == 1 || rest.len() == 2) && file.ends_with(".js"),
         "skills" if rest.len() > 1 => file == "SKILL.md",
         "skills" | "prompts" => file.ends_with(".md"),
         "themes" => file.ends_with(".json"),
@@ -187,6 +184,7 @@ pub(super) fn fill_enabled(dirs: &MarketDirs, entries: &mut [InstalledEntry]) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn install_plugin(
     dirs: &MarketDirs,
     config: &ModelConfigState,
@@ -194,6 +192,18 @@ pub(crate) fn install_plugin(
     version: &str,
     located: &Located,
     data: &[u8],
+) -> Result<InstalledEntry, MarketError> {
+    install_plugin_with_hook(dirs, config, name, version, located, data, || {})
+}
+
+pub(crate) fn install_plugin_with_hook(
+    dirs: &MarketDirs,
+    config: &ModelConfigState,
+    name: &str,
+    version: &str,
+    located: &Located,
+    data: &[u8],
+    before_replace: impl FnOnce(),
 ) -> Result<InstalledEntry, MarketError> {
     check_kind(KIND, name)?;
     config.with_market_plugin_settings(|core| {
@@ -213,6 +223,7 @@ pub(crate) fn install_plugin(
             // 先确认旧备份可被清除，避免文件损坏或超限时先替换了插件目录。
             super::mcp::env_check(dirs, name, &Default::default())?;
         }
+        before_replace();
         let mut entry = install::install(dirs, KIND, name, version, located, data)?;
         if clear_saved_credentials {
             // 连接契约已改变；旧 API Key 只属于旧端点，不能随新版本继续保留。

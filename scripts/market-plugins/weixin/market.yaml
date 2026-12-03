@@ -7,7 +7,7 @@ labels:
   - featured
 version: 1.0.0
 engines:
-  primus: ">=0.2.2"
+  primus: ">=0.2.3"
 icon: icon.svg
 channel:
   runtime: node

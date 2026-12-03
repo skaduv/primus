@@ -88,4 +88,141 @@ describe("PluginChannelPanel", () => {
     expect(screen.getByText(tp.channelDisabledHint)).toBeTruthy();
     expect(screen.queryByRole("button", { name: tp.channelConnect })).toBeNull();
   });
+
+  it("shows failure alert and retry button when QR rendering fails instead of scan prompt", async () => {
+    const connectSpy = vi.fn(
+      async (): Promise<ChannelStatus> => ({
+        plugin: "weixin",
+        state: "qr",
+        qrUrl: `https://weixin.qq.com/x/${"z".repeat(320)}`,
+      }),
+    );
+    const base = {
+      ...createMockPlatform(),
+      ...createMockMarket({ installed: [WEIXIN_INSTALLED] }),
+    };
+    setPlatformForTesting({ ...base, channelConnect: connectSpy });
+
+    render(
+      <PluginChannelPanel
+        inst={WEIXIN_INSTALLED}
+        disabled={false}
+        run={async (_name, fn) => {
+          await fn();
+        }}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain(tp.channelDisconnected),
+    );
+    fireEvent.click(screen.getByRole("button", { name: tp.channelConnect }));
+
+    await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
+    expect(screen.queryByRole("img", { name: tp.channelQrPrompt })).toBeNull();
+    expect(screen.getByRole("status").textContent).not.toContain(tp.channelQrPrompt);
+
+    fireEvent.click(screen.getByRole("button", { name: tp.channelRefreshQr }));
+    await waitFor(() => expect(connectSpy).toHaveBeenCalledTimes(2));
+  });
+
+  it("fetches status even if channelWatch fails, and shows error + retry when channelStatus fails", async () => {
+    const base = {
+      ...createMockPlatform(),
+      ...createMockMarket({ installed: [WEIXIN_INSTALLED] }),
+    };
+    setPlatformForTesting({
+      ...base,
+      channelWatch: vi.fn(async () => {
+        throw new Error("watch failed");
+      }),
+      channelStatus: vi.fn(
+        async (): Promise<ChannelStatus> => ({
+          plugin: "weixin",
+          state: "connected",
+          account: "wx…99",
+        }),
+      ),
+    });
+
+    const { unmount } = render(
+      <PluginChannelPanel
+        inst={WEIXIN_INSTALLED}
+        disabled={false}
+        run={async (_name, fn) => {
+          await fn();
+        }}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("wx…99"));
+    expect(screen.getByRole("alert").textContent).toContain("watch failed");
+    unmount();
+
+    // channelStatus 失败时展示错误与重试按钮，不伪装成未连接
+    let calls = 0;
+    setPlatformForTesting({
+      ...base,
+      channelStatus: vi.fn(async (): Promise<ChannelStatus> => {
+        calls++;
+        if (calls === 1) throw new Error("status failed");
+        return { plugin: "weixin", state: "connected", account: "ok…12" };
+      }),
+    });
+
+    render(
+      <PluginChannelPanel
+        inst={WEIXIN_INSTALLED}
+        disabled={false}
+        run={async (_name, fn) => {
+          await fn();
+        }}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("status failed"));
+    expect(screen.getByRole("status").textContent).not.toContain(tp.channelDisconnected);
+    fireEvent.click(screen.getByRole("button", { name: strings.settings.market.retry }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("ok…12"));
+  });
+
+  it("does not overwrite a newer watch event with a late channelStatus snapshot", async () => {
+    const watchers: ((s: ChannelStatus) => void)[] = [];
+    let resolveStatus!: (s: ChannelStatus) => void;
+    const base = {
+      ...createMockPlatform(),
+      ...createMockMarket({ installed: [WEIXIN_INSTALLED] }),
+    };
+    setPlatformForTesting({
+      ...base,
+      channelWatch: vi.fn(async (cb: (s: ChannelStatus) => void) => {
+        watchers.push(cb);
+      }),
+      channelStatus: vi.fn(
+        () =>
+          new Promise<ChannelStatus>((resolve) => {
+            resolveStatus = resolve;
+          }),
+      ),
+    });
+
+    render(
+      <PluginChannelPanel
+        inst={WEIXIN_INSTALLED}
+        disabled={false}
+        run={async (_name, fn) => {
+          await fn();
+        }}
+      />,
+    );
+
+    await waitFor(() => expect(watchers).toHaveLength(1));
+    watchers[0]?.({ plugin: "weixin", state: "connected", account: "live…01" });
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("live…01"));
+
+    // 迟到的旧快照不应覆盖已收到的实时事件
+    resolveStatus({ plugin: "weixin", state: "disconnected" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByRole("status").textContent).toContain("live…01");
+  });
 });

@@ -80,6 +80,11 @@ pub fn run() {
         std::process::exit(vault::run_secret_mode(&id) as i32);
     }
 
+    // Core 知识库扩展在遇到 401 时拉起的受控刷新入口：仅限 Core 作业内调用，绝不暴露刷新令牌
+    if knowledge::has_refresh_token_arg(std::env::args_os().skip(1)) {
+        std::process::exit(knowledge::run_refresh_token_mode() as i32);
+    }
+
     // 修复引导以管理员身份拉起的子进程：只修复 data 权限，不打开窗口
     if paths::has_repair_arg(std::env::args_os().skip(1)) {
         std::process::exit(paths::run_repair_mode());

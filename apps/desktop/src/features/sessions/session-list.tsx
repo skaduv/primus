@@ -815,7 +815,7 @@ function SessionRow({
             // 项目下的会话与文件夹名对齐：pl-2 + 图标 16px + 间距 8px
             nested ? "pl-8" : "pl-2",
             active
-              ? "bg-white/85 font-medium text-ink shadow-[0_1px_2px_rgb(0_0_0/0.05),inset_0_0_0_0.5px_rgb(0_0_0/0.07)] dark:bg-white/[0.12] dark:text-fg dark:shadow-[inset_0_0_0_0.5px_rgb(255_255_255/0.1)]"
+              ? "bg-white/85 font-medium text-ink shadow-[0_1px_2px_rgb(0_0_0/0.05),inset_0_0_0_0.5px_rgb(0_0_0/0.07)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/55 dark:bg-white/[0.12] dark:text-fg dark:shadow-[inset_0_0_0_0.5px_rgb(255_255_255/0.1)]"
               : "text-fg hover:bg-hover focus-visible:bg-hover group-has-[[data-state=open]]:bg-hover",
             deleting && "pointer-events-none opacity-50",
           )}

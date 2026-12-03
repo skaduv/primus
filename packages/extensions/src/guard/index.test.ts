@@ -456,6 +456,59 @@ describe("primus-guard 扩展", () => {
     expect(r(`${root}/chat/notes.md`)).toBe(false);
   });
 
+  it("无人值守：channels 目录是符号链接且在会话中切换目标后，新目标仍禁止读取与用作生图参考图", () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "guard-channels-")));
+    try {
+      const appDir = join(root, "app");
+      const schedulesDir = join(appDir, "schedules");
+      const oldCreds = join(root, "channels-old");
+      const newCreds = join(root, "channels-new");
+      mkdirSync(schedulesDir, { recursive: true });
+      mkdirSync(join(oldCreds, "weixin"), { recursive: true });
+      mkdirSync(join(newCreds, "weixin"), { recursive: true });
+      const channelsLink = join(appDir, "channels");
+      symlinkSync(oldCreds, channelsLink, "junction");
+
+      const ge = {
+        platform: process.platform,
+        home: join(root, "home"),
+        env: { PRIMUS_SCHEDULES_DIR: schedulesDir },
+      };
+      const readOld = () =>
+        deniedUnattended(
+          { toolName: "read", input: { path: join(oldCreds, "weixin", "credentials.json") } },
+          root,
+          ge,
+        );
+      const readNew = () =>
+        deniedUnattended(
+          { toolName: "read", input: { path: join(newCreds, "weixin", "credentials.json") } },
+          root,
+          ge,
+        );
+      expect(readOld()).toBe(true);
+      expect(readNew()).toBe(false);
+
+      // 同一进程内将 channels 符号链接改指到新目标：不能因缓存旧目标而放行新目标
+      rmSync(channelsLink, { recursive: false, force: true });
+      symlinkSync(newCreds, channelsLink, "junction");
+      expect(readNew()).toBe(true);
+      expect(readOld()).toBe(false);
+      expect(
+        deniedUnattended(
+          {
+            toolName: "generate_image",
+            input: { prompt: "x", images: [join(newCreds, "weixin", "credentials.json")] },
+          },
+          root,
+          ge,
+        ),
+      ).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("schedule 工具任何模式都放行（完全访问的任务由工具自己确认）", () => {
     for (const mode of MODES)
       expect(decide(mode, { toolName: "schedule", input: { action: "create" } }, cwd)).toBe(

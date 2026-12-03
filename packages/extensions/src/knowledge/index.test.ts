@@ -149,6 +149,64 @@ describe("primus-knowledge 知识库工具", () => {
     expect(res2.content[0]?.text).toContain("Unauthorized: missing authentication");
   });
 
+  it("未显式关闭时默认开启鉴权，遇 401 经受控刷新重试一次，并支持跨 6+ 知识库全量并发搜索", async () => {
+    let calls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+      if (url === "http://dynamic.kb.test/api/v1/knowledge-bases") {
+        calls++;
+        if (calls === 1) {
+          expect(auth).toBe("Bearer expired-jwt");
+          return jsonResponse({ error: "token expired" }, 401);
+        }
+        expect(auth).toBe("Bearer refreshed-jwt");
+        return jsonResponse({
+          success: true,
+          data: Array.from({ length: 6 }, (_, i) => ({
+            id: `kb-${i + 1}`,
+            name: `知识库 ${i + 1}`,
+          })),
+        });
+      }
+      if (url.includes("/kb-6/hybrid-search")) {
+        return jsonResponse({
+          success: true,
+          data: [
+            {
+              id: "hit-6",
+              knowledge_id: "d6",
+              title: "第六库文档.md",
+              score: 0.95,
+              content: "唯一命中",
+            },
+          ],
+        });
+      }
+      return jsonResponse({ success: true, data: [] });
+    });
+
+    const readToken = vi.fn(async () => "expired-jwt");
+    const refreshToken = vi.fn(async () => "refreshed-jwt");
+    const k = createKnowledge({
+      env: {
+        PRIMUS_EXE: "Primus.exe",
+        PRIMUS_KNOWLEDGE_BASE_URL: "http://stale.kb.test",
+        PRIMUS_KNOWLEDGE_SETTINGS: "/app/knowledge.json",
+      },
+      fetch: fetchMock as typeof fetch,
+      readToken,
+      refreshToken,
+      readSettingsFile: () => JSON.stringify({ baseUrl: "http://dynamic.kb.test" }),
+    });
+
+    const res = await k.run({ action: "search", query: "命中" });
+    expect(res.isError).toBeUndefined();
+    expect(refreshToken).toHaveBeenCalledTimes(1);
+    expect(res.content[0]?.text).toContain("第六库文档.md");
+    expect(res.content[0]?.text).toContain("唯一命中");
+  });
+
   it("注册工具名与权限、外部来源标记正确联动", () => {
     const registered: { name: string }[] = [];
     knowledge({ registerTool: (t: { name: string }) => registered.push(t) }, makeDeps());

@@ -240,9 +240,9 @@ pub(crate) enum SecretExit {
     Failed = 4,
 }
 
-/// 由 Core 环境变量 `PRIMUS_CODING_AGENT_DIR`（`data/users/<SID>/core`）推出保险库目录，
+/// 由 Core 环境变量 `PRIMUS_CODING_AGENT_DIR`（`data/users/<SID>/core`）推出用户根目录 `data/users/<SID>`，
 /// 并确认路径中的 SID 就是当前用户，防止被指向其他用户的目录。
-pub(crate) fn vault_dir_from_core_dir(core_dir: &Path, user_id: &str) -> Option<PathBuf> {
+pub(crate) fn user_dir_from_core_dir(core_dir: &Path, user_id: &str) -> Option<PathBuf> {
     if core_dir.file_name()? != "core" {
         return None;
     }
@@ -250,7 +250,25 @@ pub(crate) fn vault_dir_from_core_dir(core_dir: &Path, user_id: &str) -> Option<
     if user_dir.file_name()? != user_id || user_dir.parent()?.file_name()? != "users" {
         return None;
     }
-    Some(user_dir.join("vault"))
+    Some(user_dir.to_path_buf())
+}
+
+/// 由 Core 环境变量 `PRIMUS_CODING_AGENT_DIR`（`data/users/<SID>/core`）推出保险库目录，
+/// 并确认路径中的 SID 就是当前用户，防止被指向其他用户的目录。
+#[cfg(test)]
+pub(crate) fn vault_dir_from_core_dir(core_dir: &Path, user_id: &str) -> Option<PathBuf> {
+    Some(user_dir_from_core_dir(core_dir, user_id)?.join("vault"))
+}
+
+/// 校验调用方处于本 App 的 Core 作业内并返回当前用户的 `data/users/<SID>` 根目录。
+pub(crate) fn verify_core_job_user_dir() -> Result<PathBuf, SecretExit> {
+    let job = std::env::var(crate::job::JOB_NAME_ENV).map_err(|_| SecretExit::Denied)?;
+    if !crate::job::caller_in_job(&job).unwrap_or(false) {
+        return Err(SecretExit::Denied);
+    }
+    let core_dir = std::env::var_os("PRIMUS_CODING_AGENT_DIR").ok_or(SecretExit::Denied)?;
+    let user_id = crate::platform::current_user_id().map_err(|_| SecretExit::Failed)?;
+    user_dir_from_core_dir(Path::new(&core_dir), &user_id).ok_or(SecretExit::Denied)
 }
 
 /// `Primus.exe --secret <id>`：不创建窗口、不初始化 Tauri。成功时值写到 stdout（不带换行）。
@@ -280,13 +298,7 @@ fn secret_value(id: &str) -> Result<String, SecretExit> {
     if !is_secret_name(id) {
         return Err(SecretExit::NotFound);
     }
-    let job = std::env::var(crate::job::JOB_NAME_ENV).map_err(|_| SecretExit::Denied)?;
-    if !crate::job::caller_in_job(&job).unwrap_or(false) {
-        return Err(SecretExit::Denied);
-    }
-    let core_dir = std::env::var_os("PRIMUS_CODING_AGENT_DIR").ok_or(SecretExit::Denied)?;
-    let user_id = crate::platform::current_user_id().map_err(|_| SecretExit::Failed)?;
-    let dir = vault_dir_from_core_dir(Path::new(&core_dir), &user_id).ok_or(SecretExit::Denied)?;
+    let dir = verify_core_job_user_dir()?.join("vault");
     Vault::new(&dir)
         .get(id)
         .map_err(|_| SecretExit::Failed)?

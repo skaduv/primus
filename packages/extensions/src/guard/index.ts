@@ -540,7 +540,8 @@ function inChannelsDir(p: string, ge: GuardEnv): boolean {
   const schedules = ge.env[SCHEDULES_DIR_ENV];
   if (!schedules) return false;
   const channels = join(dirname(resolve(schedules)), "channels");
-  return within(channels, p, ge.platform) || within(realDir(channels, ge.real), p, ge.platform);
+  // channels 的真实路径每次重新解析、不缓存：会话中改链接目标时不能漏掉新目标
+  return within(channels, p, ge.platform) || within(realPath(channels, ge.real), p, ge.platform);
 }
 
 export function deniedUnattended(

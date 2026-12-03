@@ -9,7 +9,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -33,9 +33,35 @@ pub(crate) const KNOWLEDGE_AUTH_ENABLED: bool = true;
 pub(crate) const AUTH_ENABLED_ENV: &str = "PRIMUS_KNOWLEDGE_AUTH_ENABLED";
 
 const CONFIG_FILE: &str = "knowledge.json";
+const REFRESH_TOKEN_ARG: &str = "--refresh-knowledge-token";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// 账号状态代次锁：登录、退出与令牌刷新共用同一临界区，防止过期刷新写回旧账号令牌。
+static AUTH_EPOCH: Mutex<u64> = Mutex::new(0);
+
+fn lock_auth_epoch() -> std::sync::MutexGuard<'static, u64> {
+    AUTH_EPOCH.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn config_file_path(app_dir: &Path) -> PathBuf {
+    app_dir.join(CONFIG_FILE)
+}
+
+pub(crate) fn has_refresh_token_arg<I>(args: I) -> bool
+where
+    I: IntoIterator,
+    I::Item: Into<std::ffi::OsString>,
+{
+    args.into_iter().any(|a| a.into() == REFRESH_TOKEN_ARG)
+}
+
+fn env_base_url() -> Option<String> {
+    std::env::var(BASE_URL_ENV)
+        .ok()
+        .and_then(|v| validate_base_url(&v).ok())
+}
 
 /// 落盘在 `users/<SID>/app/knowledge.json` 的非敏感配置（绝不存密码与令牌）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -127,10 +153,7 @@ pub(crate) fn validate_base_url(raw: &str) -> Result<String, String> {
 
 /// 当前生效的知识库服务根地址（不带末尾 `/`）：环境变量 > 用户保存配置 > 默认地址。
 pub(crate) fn effective_base_url(app_dir: &Path) -> String {
-    if let Some(env_url) = std::env::var(BASE_URL_ENV)
-        .ok()
-        .and_then(|v| validate_base_url(&v).ok())
-    {
+    if let Some(env_url) = env_base_url() {
         return env_url;
     }
     let cfg = load_config(app_dir);
@@ -316,13 +339,16 @@ fn decode_json_response(
 }
 
 async fn try_refresh_token(upstream_base: &str, vault_dir: &Path) -> Option<String> {
-    let vault = Vault::new(vault_dir);
-    let refresh = vault
-        .get(vault::ACCOUNT_REFRESH_TOKEN_ID)
-        .ok()
-        .flatten()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())?;
+    let (start_epoch, refresh) = {
+        let epoch = lock_auth_epoch();
+        let refresh = Vault::new(vault_dir)
+            .get(vault::ACCOUNT_REFRESH_TOKEN_ID)
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())?;
+        (*epoch, refresh)
+    };
 
     let payload = serde_json::json!({ "refreshToken": refresh });
     let (status, bytes) = send_json_once(
@@ -345,8 +371,7 @@ async fn try_refresh_token(upstream_base: &str, vault_dir: &Path) -> Option<Stri
             "/data/token",
         ],
     )?;
-    vault.set(vault::ACCOUNT_TOKEN_ID, &new_token).ok()?;
-    if let Some(new_refresh) = first_str(
+    let new_refresh = first_str(
         &json,
         &[
             "/refresh_token",
@@ -354,10 +379,67 @@ async fn try_refresh_token(upstream_base: &str, vault_dir: &Path) -> Option<Stri
             "/data/refresh_token",
             "/data/refreshToken",
         ],
-    ) {
-        let _ = vault.set(vault::ACCOUNT_REFRESH_TOKEN_ID, &new_refresh);
+    );
+
+    let epoch = lock_auth_epoch();
+    if *epoch != start_epoch {
+        return None;
+    }
+    let vault = Vault::new(vault_dir);
+    let prev_token = vault.get(vault::ACCOUNT_TOKEN_ID).ok().flatten();
+    if vault.set(vault::ACCOUNT_TOKEN_ID, &new_token).is_err() {
+        return None;
+    }
+    if let Some(ref next_refresh) = new_refresh
+        && vault
+            .set(vault::ACCOUNT_REFRESH_TOKEN_ID, next_refresh)
+            .is_err()
+    {
+        restore_secret(&vault, vault::ACCOUNT_TOKEN_ID, prev_token.as_deref());
+        return None;
     }
     Some(new_token)
+}
+
+fn restore_secret(vault: &Vault, id: &str, previous: Option<&str>) {
+    match previous {
+        Some(val) => {
+            let _ = vault.set(id, val);
+        }
+        None => {
+            let _ = vault.remove(id);
+        }
+    }
+}
+
+/// Core 扩展遇到 401 时的受控令牌刷新入口（`Primus.exe --refresh-knowledge-token`）：
+/// 仅限本 App 的 Core 作业内调用，不创建窗口、不暴露刷新令牌，成功时把新访问令牌写到 stdout。
+pub(crate) fn run_refresh_token_mode() -> vault::SecretExit {
+    let user_dir = match vault::verify_core_job_user_dir() {
+        Ok(dir) => dir,
+        Err(code) => return code,
+    };
+    let app_dir = user_dir.join("app");
+    let vault_dir = user_dir.join("vault");
+    let base = effective_base_url(&app_dir);
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return vault::SecretExit::Failed;
+    };
+    let Some(new_token) = rt.block_on(try_refresh_token(&base, &vault_dir)) else {
+        return vault::SecretExit::NotFound;
+    };
+    let mut out = std::io::stdout().lock();
+    if out
+        .write_all(new_token.as_bytes())
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        return vault::SecretExit::Failed;
+    }
+    vault::SecretExit::Ok
 }
 
 pub(crate) async fn request(
@@ -480,12 +562,20 @@ async fn auth_login_at(
         return Err("请输入密码".into());
     }
 
+    let env_override = env_base_url();
     let custom_base = match input.base_url.as_deref().map(str::trim) {
         Some(raw) if !raw.is_empty() => Some(validate_base_url(raw)?),
         _ => None,
     };
-    let target_base = custom_base
-        .clone()
+    if let (Some(env_url), Some(custom_url)) = (&env_override, &custom_base)
+        && env_url != custom_url
+    {
+        return Err(format!(
+            "当前已由环境变量 {BASE_URL_ENV} 固定知识库地址（{env_url}），无法切换到其他地址"
+        ));
+    }
+    let target_base = env_override
+        .or_else(|| custom_base.clone())
         .unwrap_or_else(|| effective_base_url(app_dir));
 
     let payload = serde_json::json!({
@@ -584,18 +674,6 @@ async fn auth_login_at(
         }
     }
 
-    let vault = Vault::new(vault_dir);
-    vault
-        .set(vault::ACCOUNT_TOKEN_ID, &token)
-        .map_err(|e| format!("保存知识库凭证失败：{e}"))?;
-    if let Some(refresh) = refresh_token {
-        vault
-            .set(vault::ACCOUNT_REFRESH_TOKEN_ID, &refresh)
-            .map_err(|e| format!("保存刷新凭证失败：{e}"))?;
-    } else {
-        let _ = vault.remove(vault::ACCOUNT_REFRESH_TOKEN_ID);
-    }
-
     let mut cfg = load_config(app_dir);
     if let Some(url) = custom_base {
         cfg.base_url = if url == DEFAULT_BASE_URL {
@@ -607,7 +685,44 @@ async fn auth_login_at(
     cfg.email = Some(resolved_email);
     cfg.username = username;
     cfg.tenant_name = tenant_name;
-    save_config(app_dir, &cfg)?;
+
+    {
+        let mut epoch = lock_auth_epoch();
+        *epoch = epoch.wrapping_add(1);
+        let vault = Vault::new(vault_dir);
+        let prev_token = vault.get(vault::ACCOUNT_TOKEN_ID).ok().flatten();
+        let prev_refresh = vault.get(vault::ACCOUNT_REFRESH_TOKEN_ID).ok().flatten();
+
+        vault
+            .set(vault::ACCOUNT_TOKEN_ID, &token)
+            .map_err(|e| format!("保存知识库凭证失败：{e}"))?;
+        let refresh_res = match &refresh_token {
+            Some(refresh) => vault
+                .set(vault::ACCOUNT_REFRESH_TOKEN_ID, refresh)
+                .map_err(|e| format!("保存刷新凭证失败：{e}")),
+            None => vault
+                .remove(vault::ACCOUNT_REFRESH_TOKEN_ID)
+                .map_err(|e| format!("清理旧刷新凭证失败：{e}")),
+        };
+        if let Err(e) = refresh_res {
+            restore_secret(&vault, vault::ACCOUNT_TOKEN_ID, prev_token.as_deref());
+            restore_secret(
+                &vault,
+                vault::ACCOUNT_REFRESH_TOKEN_ID,
+                prev_refresh.as_deref(),
+            );
+            return Err(e);
+        }
+        if let Err(e) = save_config(app_dir, &cfg) {
+            restore_secret(&vault, vault::ACCOUNT_TOKEN_ID, prev_token.as_deref());
+            restore_secret(
+                &vault,
+                vault::ACCOUNT_REFRESH_TOKEN_ID,
+                prev_refresh.as_deref(),
+            );
+            return Err(e);
+        }
+    }
 
     Ok(auth_status_at(app_dir, vault_dir))
 }
@@ -635,18 +750,22 @@ async fn auth_logout_at(app_dir: &Path, vault_dir: &Path) -> Result<KnowledgeAut
         .await;
     }
 
-    vault
-        .remove(vault::ACCOUNT_TOKEN_ID)
-        .map_err(|e| format!("清除知识库凭证失败：{e}"))?;
-    vault
-        .remove(vault::ACCOUNT_REFRESH_TOKEN_ID)
-        .map_err(|e| format!("清除刷新凭证失败：{e}"))?;
+    {
+        let mut epoch = lock_auth_epoch();
+        *epoch = epoch.wrapping_add(1);
+        vault
+            .remove(vault::ACCOUNT_TOKEN_ID)
+            .map_err(|e| format!("清除知识库凭证失败：{e}"))?;
+        vault
+            .remove(vault::ACCOUNT_REFRESH_TOKEN_ID)
+            .map_err(|e| format!("清除刷新凭证失败：{e}"))?;
 
-    let mut cfg = load_config(app_dir);
-    cfg.email = None;
-    cfg.username = None;
-    cfg.tenant_name = None;
-    save_config(app_dir, &cfg)?;
+        let mut cfg = load_config(app_dir);
+        cfg.email = None;
+        cfg.username = None;
+        cfg.tenant_name = None;
+        save_config(app_dir, &cfg)?;
+    }
 
     Ok(auth_status_at(app_dir, vault_dir))
 }

@@ -1,11 +1,15 @@
 // primus-knowledge：连接 Primind（WeKnora）知识库服务，提供只读工具 `knowledge`（list / search / read）。
 //
-// - 地址取自薄壳注入的 PRIMUS_KNOWLEDGE_BASE_URL（缺省回退默认服务地址）。
-// - 请求头鉴权由 PRIMUS_KNOWLEDGE_AUTH 控制（默认 "0" 不附加鉴权头；设为 "1" 时经 Primus.exe --secret account:token
-//   在作业对象内读取凭证并挂上 Authorization / X-API-Key 请求头）。
+// - 地址优先读取环境变量 PRIMUS_KNOWLEDGE_UPSTREAM，其次实时读取 PRIMUS_KNOWLEDGE_SETTINGS（knowledge.json），
+//   最后回退 PRIMUS_KNOWLEDGE_BASE_URL 与默认服务地址，避免切换服务地址后把新凭据发往旧服务。
+// - 请求头鉴权由 PRIMUS_KNOWLEDGE_AUTH 控制（默认开启；仅显式设为 "0" / "false" 时关闭）。
+//   开启时异步经 Primus.exe --secret account:token 读取保险库令牌附加请求头；
+//   遇到 401 时经受控入口 Primus.exe --refresh-knowledge-token 刷新一次并重试，扩展不接触刷新令牌。
 // - 检索内容按外部参考资料处理，转义尖括号防止闭合系统提示词标签；primus-guard 对只读工具任何模式均直接放行。
 
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { promisify } from "node:util";
 import {
   KNOWLEDGE_AUTH_ENV,
   KNOWLEDGE_BASE_URL_ENV,
@@ -13,6 +17,9 @@ import {
   KNOWLEDGE_TOOL,
 } from "@primus/protocol";
 import { linkedSignal, readLimited } from "../web/net.ts";
+
+const execFileAsync = promisify(execFile);
+const REFRESH_TOKEN_ARG = "--refresh-knowledge-token";
 
 export const DEFAULT_KNOWLEDGE_BASE_URL = "http://172.16.16.154:45002";
 export const REQUEST_TIMEOUT_MS = 20_000;
@@ -83,7 +90,9 @@ export interface KnowledgeParams {
 export interface KnowledgeDeps {
   env: Record<string, string | undefined>;
   fetch: typeof globalThis.fetch;
-  readToken: (exe: string, secretId: string) => string;
+  readToken: (exe: string, secretId: string) => Promise<string> | string;
+  refreshToken?: (exe: string) => Promise<string | null> | string | null;
+  readSettingsFile?: (path: string) => string | null;
 }
 
 type ToolResult = {
@@ -121,16 +130,35 @@ const fail = (error: string): ToolResult => ({
   isError: true,
 });
 
+async function execSecretHelper(exe: string, args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync(exe, args, {
+    encoding: "utf8",
+    timeout: 10_000,
+    windowsHide: true,
+    maxBuffer: 1024 * 1024,
+  });
+  return stdout;
+}
+
 const defaultDeps = (): KnowledgeDeps => ({
   env: process.env,
   fetch: globalThis.fetch,
-  readToken: (exe, secretId) =>
-    execFileSync(exe, ["--secret", secretId], {
-      encoding: "utf8",
-      timeout: 10_000,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "ignore"],
-    }),
+  readToken: (exe, secretId) => execSecretHelper(exe, ["--secret", secretId]),
+  refreshToken: async (exe) => {
+    try {
+      const token = (await execSecretHelper(exe, [REFRESH_TOKEN_ARG])).trim();
+      return token || null;
+    } catch {
+      return null;
+    }
+  },
+  readSettingsFile: (filePath) => {
+    try {
+      return readFileSync(filePath, "utf8");
+    } catch {
+      return null;
+    }
+  },
 });
 
 const escapeAngle = (s: string) => s.replace(/</g, "＜").replace(/>/g, "＞");
@@ -205,44 +233,71 @@ class HttpStatusError extends Error {
 
 export function createKnowledge(deps: KnowledgeDeps = defaultDeps()) {
   const resolveBaseUrl = (): string => {
-    const raw =
-      deps.env[KNOWLEDGE_BASE_URL_ENV] ||
-      deps.env.PRIMUS_KNOWLEDGE_UPSTREAM ||
-      DEFAULT_KNOWLEDGE_BASE_URL;
+    const envUpstream = deps.env.PRIMUS_KNOWLEDGE_UPSTREAM?.trim();
+    if (envUpstream) return envUpstream.replace(/\/+$/, "");
+
+    const settingsPath = deps.env.PRIMUS_KNOWLEDGE_SETTINGS?.trim();
+    if (settingsPath && deps.readSettingsFile) {
+      const rawCfg = deps.readSettingsFile(settingsPath);
+      if (rawCfg) {
+        try {
+          const parsed = asRecord(JSON.parse(rawCfg));
+          const configured = str(parsed?.baseUrl);
+          if (configured) return configured.replace(/\/+$/, "");
+        } catch {
+          // 忽略损坏配置，回退启动地址
+        }
+      }
+    }
+
+    const raw = deps.env[KNOWLEDGE_BASE_URL_ENV] || DEFAULT_KNOWLEDGE_BASE_URL;
     return raw.trim().replace(/\/+$/, "");
   };
 
   const isAuthEnabled = (): boolean => {
-    const flag = (
-      deps.env[KNOWLEDGE_AUTH_ENV] ??
-      deps.env.PRIMUS_KNOWLEDGE_AUTH_ENABLED ??
-      ""
-    ).trim();
-    return flag === "1" || flag === "true";
+    const flag = (deps.env[KNOWLEDGE_AUTH_ENV] ?? deps.env.PRIMUS_KNOWLEDGE_AUTH_ENABLED ?? "")
+      .trim()
+      .toLowerCase();
+    if (flag === "0" || flag === "false") return false;
+    return true;
   };
 
-  const buildAuthHeaders = (): Record<string, string> => {
+  const headerForToken = (token: string): Record<string, string> =>
+    token.startsWith("sk-") ? { "X-API-Key": token } : { Authorization: `Bearer ${token}` };
+
+  const buildAuthHeaders = async (): Promise<Record<string, string>> => {
     if (!isAuthEnabled()) return {};
     const exe = deps.env.PRIMUS_EXE?.trim();
     if (!exe) throw new Error("尚未登录知识库账号，请在「设置 → 知识库」右上角配置账号后重试");
     let token = "";
     try {
-      token = deps.readToken(exe, KNOWLEDGE_SECRET_ID).trim();
+      token = (await deps.readToken(exe, KNOWLEDGE_SECRET_ID)).trim();
     } catch {
       throw new Error("尚未登录知识库账号，请在「设置 → 知识库」右上角配置账号后重试");
     }
     if (!token) throw new Error("尚未登录知识库账号，请在「设置 → 知识库」右上角配置账号后重试");
-    return token.startsWith("sk-") ? { "X-API-Key": token } : { Authorization: `Bearer ${token}` };
+    return headerForToken(token);
   };
 
-  async function apiCall(
+  const tryRefreshAuthHeaders = async (): Promise<Record<string, string> | null> => {
+    if (!isAuthEnabled() || !deps.refreshToken) return null;
+    const exe = deps.env.PRIMUS_EXE?.trim();
+    if (!exe) return null;
+    try {
+      const refreshed = (await deps.refreshToken(exe))?.trim();
+      return refreshed ? headerForToken(refreshed) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  async function apiCallOnce(
     method: "GET" | "POST",
-    path: string,
+    url: string,
+    authHeaders: Record<string, string>,
     body: Record<string, unknown> | undefined,
     userSignal: AbortSignal | undefined,
   ): Promise<unknown> {
-    const authHeaders = buildAuthHeaders();
-    const url = `${resolveBaseUrl()}${path}`;
     const linked = linkedSignal(userSignal, REQUEST_TIMEOUT_MS);
     try {
       const headers: Record<string, string> = {
@@ -287,6 +342,28 @@ export function createKnowledge(deps: KnowledgeDeps = defaultDeps()) {
       throw e;
     } finally {
       linked.done();
+    }
+  }
+
+  async function apiCall(
+    method: "GET" | "POST",
+    path: string,
+    body: Record<string, unknown> | undefined,
+    userSignal: AbortSignal | undefined,
+  ): Promise<unknown> {
+    const authHeaders = await buildAuthHeaders();
+    const url = `${resolveBaseUrl()}${path}`;
+    try {
+      return await apiCallOnce(method, url, authHeaders, body, userSignal);
+    } catch (e) {
+      if (e instanceof HttpStatusError && e.status === 401 && isAuthEnabled()) {
+        const refreshedHeaders = await tryRefreshAuthHeaders();
+        if (refreshedHeaders) {
+          const retryUrl = `${resolveBaseUrl()}${path}`;
+          return await apiCallOnce(method, retryUrl, refreshedHeaders, body, userSignal);
+        }
+      }
+      throw e;
     }
   }
 
@@ -403,7 +480,8 @@ export function createKnowledge(deps: KnowledgeDeps = defaultDeps()) {
                 return `- ${escapeAngle(kb.name)} [kb_id=${kb.id}]${countPart}${descPart}`;
               }),
             ];
-            return ok(lines.join("\n"), { count: kbs.length });
+            const out = truncateUtf8(lines.join("\n"), MAX_OUTPUT_BYTES);
+            return ok(out.text, { count: kbs.length, truncated: out.truncated });
           }
 
           const qs = new URLSearchParams({
@@ -451,12 +529,17 @@ export function createKnowledge(deps: KnowledgeDeps = defaultDeps()) {
           } else {
             const kbs = await fetchKnowledgeBases(signal);
             if (kbs.length === 0) return ok("当前没有可检索的知识库。", { hits: 0 });
-            targets = kbs.slice(0, MAX_CONCURRENT_KBS).map((k) => ({ id: k.id, name: k.name }));
+            targets = kbs.map((k) => ({ id: k.id, name: k.name }));
           }
 
-          const groups = await Promise.all(
-            targets.map((kb) => searchSingleKb(kb, query, topK, signal)),
-          );
+          const groups: SearchHit[][] = [];
+          for (let i = 0; i < targets.length; i += MAX_CONCURRENT_KBS) {
+            const batch = targets.slice(i, i + MAX_CONCURRENT_KBS);
+            const batchResults = await Promise.all(
+              batch.map((kb) => searchSingleKb(kb, query, topK, signal)),
+            );
+            groups.push(...batchResults);
+          }
           const seen = new Set<string>();
           const merged = groups
             .flat()

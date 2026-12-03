@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "@/components/icons";
 import { type ChannelStatus, getPlatform, type MarketInstalled } from "@/lib/platform";
 import { strings } from "@/lib/strings";
@@ -12,6 +12,7 @@ import {
 import type { PluginAction } from "./plugin-connection-panel";
 import { encodeQr, qrToPath } from "./qr-code";
 
+const tm = strings.settings.market;
 const tp = strings.settings.market.plugin;
 
 function statusText(status: ChannelStatus): string {
@@ -35,15 +36,7 @@ function statusText(status: ChannelStatus): string {
   }
 }
 
-function QrBox({ url }: { url: string }) {
-  const rendered = useMemo(() => {
-    try {
-      return qrToPath(encodeQr(url));
-    } catch {
-      return null;
-    }
-  }, [url]);
-  if (!rendered) return null;
+function QrBox({ rendered }: { rendered: { viewBoxSize: number; path: string } }) {
   return (
     <div className="rounded-xl border border-border bg-white p-3">
       <svg
@@ -73,39 +66,90 @@ export function PluginChannelPanel({
     plugin: inst.name,
     state: "disconnected",
   });
+  const [statusLoadFailed, setStatusLoadFailed] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
   const [pin, setPin] = useState("");
   const [error, setError] = useState("");
   const [working, setWorking] = useState(false);
+  const actionSeqRef = useRef(0);
 
   useEffect(() => {
+    void reloadKey;
     let active = true;
+    let sawWatchEvent = false;
+    const startSeq = actionSeqRef.current;
     setError("");
-    getPlatform()
-      .then(async (p) => {
+    setStatusLoadFailed(false);
+    void (async () => {
+      let p: Awaited<ReturnType<typeof getPlatform>>;
+      try {
+        p = await getPlatform();
+      } catch (e) {
+        if (!active) return;
+        setStatusLoadFailed(true);
+        setError(e instanceof Error ? e.message : tp.channelActionFailed);
+        return;
+      }
+      if (!active) return;
+
+      let watchError = "";
+      try {
         await p.channelWatch((next) => {
           if (active && next.plugin === inst.name) {
+            sawWatchEvent = true;
+            setStatusLoadFailed(false);
             setStatus(next);
             if (next.state !== "error") setError("");
           }
         });
+      } catch (e) {
+        if (!active) return;
+        watchError = e instanceof Error ? e.message : tp.channelActionFailed;
+      }
+      if (!active) return;
+
+      try {
         const current = await p.channelStatus(inst.name);
-        if (active) setStatus(current);
-      })
-      .catch(() => {});
+        if (!active) return;
+        if (!sawWatchEvent && actionSeqRef.current === startSeq) {
+          setStatus(current);
+          setStatusLoadFailed(false);
+        }
+        if (watchError && !sawWatchEvent) setError(watchError);
+      } catch (e) {
+        if (!active) return;
+        if (!sawWatchEvent && actionSeqRef.current === startSeq) {
+          setStatusLoadFailed(true);
+        }
+        setError(e instanceof Error ? e.message : tp.channelActionFailed);
+      }
+    })();
     return () => {
       active = false;
     };
-  }, [inst.name]);
+  }, [inst.name, reloadKey]);
+
+  const qrRendered = useMemo(() => {
+    if (status.state !== "qr" || !status.qrUrl) return null;
+    try {
+      return qrToPath(encodeQr(status.qrUrl));
+    } catch {
+      return null;
+    }
+  }, [status.state, status.qrUrl]);
 
   if (!inst.channel) return null;
 
   const canConnect = !!inst.enabled && !inst.broken;
   const busy = disabled || working;
+  const qrFailed = !statusLoadFailed && status.state === "qr" && !qrRendered;
 
   const connect = () =>
     void run(inst.name, async () => {
+      actionSeqRef.current += 1;
       setWorking(true);
       setError("");
+      setStatusLoadFailed(false);
       setPin("");
       try {
         const p = await getPlatform();
@@ -136,8 +180,10 @@ export function PluginChannelPanel({
 
   const disconnect = () =>
     void run(inst.name, async () => {
+      actionSeqRef.current += 1;
       setWorking(true);
       setError("");
+      setStatusLoadFailed(false);
       setPin("");
       try {
         const p = await getPlatform();
@@ -150,13 +196,15 @@ export function PluginChannelPanel({
       }
     });
 
-  const showDisconnect = status.state !== "disconnected";
+  const showDisconnect = !statusLoadFailed && status.state !== "disconnected";
   const showConnect =
+    !statusLoadFailed &&
     canConnect &&
     (status.state === "disconnected" ||
       status.state === "expired" ||
       status.state === "error" ||
       status.state === "qr");
+  const alertMessage = error || (qrFailed ? tp.channelActionFailed : "");
 
   return (
     <section aria-label={tp.channelTitle} className="flex flex-col items-start gap-2.5">
@@ -164,17 +212,17 @@ export function PluginChannelPanel({
       <p className="text-xs text-muted">{tp.channelHint}</p>
       <p className="text-2xs text-muted">{tp.channelPlaintext}</p>
       <p role="status" className="flex items-center gap-1.5 text-xs text-fg">
-        {status.state === "connecting" && (
+        {!statusLoadFailed && status.state === "connecting" && (
           <Icon name="loader" size="xs" className="session-spinner text-muted" />
         )}
-        <span>{statusText(status)}</span>
+        <span>{statusLoadFailed || qrFailed ? tp.channelActionFailed : statusText(status)}</span>
       </p>
-      {error && <SettingsAlert message={error} />}
+      {alertMessage && <SettingsAlert message={alertMessage} />}
       {!inst.enabled && !inst.broken && (
         <p className="text-xs text-muted">{tp.channelDisabledHint}</p>
       )}
-      {status.state === "qr" && status.qrUrl && <QrBox url={status.qrUrl} />}
-      {status.state === "need_pin" && (
+      {!statusLoadFailed && qrRendered && <QrBox rendered={qrRendered} />}
+      {!statusLoadFailed && status.state === "need_pin" && (
         <div className="flex flex-wrap items-center gap-2">
           <input
             type="text"
@@ -196,12 +244,24 @@ export function PluginChannelPanel({
         </div>
       )}
       <div className="flex flex-wrap gap-2">
+        {statusLoadFailed && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => setReloadKey((k) => k + 1)}
+            className={settingsPrimaryButtonClass}
+          >
+            {tm.retry}
+          </button>
+        )}
         {showConnect && (
           <button
             type="button"
             disabled={busy}
             onClick={connect}
-            className={status.state === "qr" ? settingsButtonClass : settingsPrimaryButtonClass}
+            className={
+              status.state === "qr" && !qrFailed ? settingsButtonClass : settingsPrimaryButtonClass
+            }
           >
             {status.state === "qr"
               ? tp.channelRefreshQr

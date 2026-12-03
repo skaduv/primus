@@ -2149,20 +2149,39 @@ pub(crate) async fn market_install(
     tauri::async_runtime::spawn_blocking(move || {
         if kind == "plugin" {
             let channels = app.state::<Arc<crate::channels::ChannelHost>>();
-            let _ = channels.disconnect(&app, &name, false);
-            let res = crate::market::install_plugin(
+            let was_running = channels.is_running(&name);
+            let mut disconnected = false;
+            let res = crate::market::plugin::install_plugin_with_hook(
                 &dirs,
                 &app.state::<ModelConfigState>(),
                 &name,
                 &version,
                 &located,
                 &data,
+                || {
+                    if was_running {
+                        let _ = channels.disconnect(&app, &name, false);
+                        disconnected = true;
+                    }
+                },
             );
-            if let Ok(ref entry) = res
-                && entry.record.channel.is_some()
-                && entry.enabled == Some(true)
-            {
-                channels.start_if_saved(&app, &name);
+            match &res {
+                Ok(entry) if entry.record.channel.is_some() && entry.enabled == Some(true) => {
+                    channels.start_if_saved(&app, &name);
+                }
+                Err(_) if disconnected => {
+                    let still_usable = crate::market::installed(&dirs).into_iter().any(|e| {
+                        e.record.kind == "plugin"
+                            && e.record.name == name
+                            && e.record.channel.is_some()
+                            && e.enabled == Some(true)
+                            && !e.broken
+                    });
+                    if still_usable {
+                        channels.start_if_saved(&app, &name);
+                    }
+                }
+                _ => {}
             }
             res
         } else {
@@ -2187,12 +2206,12 @@ pub(crate) fn market_uninstall(
 ) -> Result<(), CapabilityError> {
     let dirs = crate::market::MarketDirs::new(&paths);
     if kind == "plugin" {
-        let _ = channels.disconnect(&app, &name, true);
-        return Ok(crate::market::uninstall_plugin(
-            &dirs,
-            &model_config,
-            &name,
-        )?);
+        let _ = channels.disconnect(&app, &name, false);
+        crate::market::uninstall_plugin(&dirs, &model_config, &name)?;
+        if let Err(e) = channels.clear_data(&name) {
+            eprintln!("[channels] 卸载后清理 {name} 数据目录失败：{e}");
+        }
+        return Ok(());
     }
     Ok(crate::market::uninstall(&dirs, &kind, &name)?)
 }

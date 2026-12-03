@@ -70,12 +70,12 @@ fn tooltip(running: usize, schedules: usize, channels: usize) -> String {
 
 fn schedule_quit_message(schedules: usize) -> String {
     format!(
-        "{schedules} 个定时任务已启用。退出后到点不会运行，下次启动只补跑 12 小时内错过的一次。确定退出吗？"
+        "{schedules} 个定时任务已启用，退出后到点不会运行，下次启动只补跑 12 小时内错过的一次。"
     )
 }
 
 fn channel_quit_message(channels: usize) -> String {
-    format!("{channels} 个消息渠道已连接。退出后将暂时无法在微信等渠道收到回复。确定退出吗？")
+    format!("{channels} 个消息渠道已连接，退出后将暂时无法在微信等渠道收到回复。")
 }
 
 /// 启用中的定时任务数（ADR 0030）
@@ -93,7 +93,24 @@ fn channel_count(app: &AppHandle) -> usize {
 }
 
 fn quit_confirm_message(running: usize) -> String {
-    format!("{running} 个会话正在运行。退出会停止这些会话，确定退出吗？")
+    format!("{running} 个会话正在运行，退出会停止这些会话。")
+}
+
+fn build_quit_message(running: usize, schedules: usize, channels: usize) -> String {
+    let mut parts = Vec::new();
+    if running > 0 {
+        parts.push(quit_confirm_message(running));
+    }
+    if schedules > 0 {
+        parts.push(schedule_quit_message(schedules));
+    }
+    if channels > 0 {
+        parts.push(channel_quit_message(channels));
+    }
+    if parts.is_empty() {
+        return "确定退出吗？".to_owned();
+    }
+    format!("{}\n确定退出吗？", parts.join("\n"))
 }
 
 /// 每隔 `step` 检查一次 `running`，直到为 0 或超过 `timeout`；返回是否已全部停下。
@@ -119,10 +136,11 @@ fn running_count(app: &AppHandle) -> usize {
 
 /// 创建托盘图标与菜单，并在后台线程刷新运行中会话数。主窗口创建之后在 setup 中调用。
 pub(crate) fn init(app: &AppHandle) -> tauri::Result<()> {
+    let initial = (running_count(app), schedule_count(app), channel_count(app));
     let status = MenuItem::with_id(
         app,
         MENU_STATUS,
-        running_status(0, schedule_count(app), channel_count(app)),
+        running_status(initial.0, initial.1, initial.2),
         false,
         None::<&str>,
     )?;
@@ -132,7 +150,7 @@ pub(crate) fn init(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[&status, &separator, &open, &quit])?;
     let tray = TrayIconBuilder::with_id(TRAY_ID)
         .icon(tauri::include_image!("icons/32x32.png"))
-        .tooltip(tooltip(0, schedule_count(app), channel_count(app)))
+        .tooltip(tooltip(initial.0, initial.1, initial.2))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -159,7 +177,7 @@ pub(crate) fn init(app: &AppHandle) -> tauri::Result<()> {
     std::thread::Builder::new()
         .name("primus-tray".into())
         .spawn(move || {
-            let mut shown = (0, schedule_count(&handle), channel_count(&handle));
+            let mut shown = initial;
             loop {
                 std::thread::sleep(POLL_INTERVAL);
                 let now = (
@@ -235,17 +253,7 @@ fn request_quit(app: &AppHandle) {
         app.exit(0);
         return;
     }
-    let mut parts = Vec::new();
-    if running > 0 {
-        parts.push(quit_confirm_message(running));
-    }
-    if schedules > 0 {
-        parts.push(schedule_quit_message(schedules));
-    }
-    if channels > 0 {
-        parts.push(channel_quit_message(channels));
-    }
-    let message = parts.join("\n");
+    let message = build_quit_message(running, schedules, channels);
     let handle = app.clone();
     app.dialog()
         .message(message)
@@ -305,6 +313,11 @@ mod tests {
     #[test]
     fn quit_confirm_names_running_count() {
         assert!(quit_confirm_message(3).starts_with("3 个会话正在运行"));
+        let combined = build_quit_message(2, 1, 1);
+        assert_eq!(combined.matches("确定退出吗？").count(), 1);
+        assert!(combined.ends_with("确定退出吗？"));
+        let single = build_quit_message(0, 0, 1);
+        assert_eq!(single.matches("确定退出吗？").count(), 1);
     }
 
     #[test]

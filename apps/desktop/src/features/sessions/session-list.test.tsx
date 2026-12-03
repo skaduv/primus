@@ -69,6 +69,7 @@ describe("会话列表", () => {
       expect(activeRow.className).toContain("font-medium");
       expect(activeRow.className).toContain("text-ink");
       expect(activeRow.className).toContain("bg-white/85");
+      expect(activeRow.className).toContain("focus-visible:ring-2");
     });
   });
 

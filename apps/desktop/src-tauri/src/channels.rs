@@ -6,7 +6,7 @@
 //!   数据目录隔离（`<用户根>/app/channels/<名>/`，约束 C2）、状态转发与 Core 会话桥接。
 //! - 渠道消息在闲聊目录以无人值守 `edit` 模式运行（复用 `open_channel` 与 `primus-guard` 硬限制），
 //!   每轮结束后立即关闭 Core 释放名额与文件锁，会话文件照常进会话列表，电脑端随时可打开续聊。
-//! - 仅支持文本与图片双向收发，以及 `/new`、`/stop` 两条内置快捷指令。
+//! - 支持按 `conversationId` 隔离会话映射，支持文本与图片双向收发，以及 `/new`、`/stop` 两条内置快捷指令。
 
 use std::collections::HashMap;
 use std::fs;
@@ -14,7 +14,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const TURN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const ABORT_GRACE: Duration = Duration::from_secs(20);
 const POLL_STEP: Duration = Duration::from_secs(1);
+const STOP_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+const INBOUND_QUEUE_CAP: usize = 32;
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_INBOUND_IMAGES: usize = 4;
 const IMAGE_MAX_EDGE: u32 = 1568;
@@ -80,20 +82,30 @@ struct InboundMessage {
     images: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 按 `conversationId` 隔离的会话映射持久化文件（兼容读取旧单会话 `sessionFile` 字段）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SavedSession {
-    session_file: String,
+struct SessionStore {
+    #[serde(default)]
+    conversations: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_file: Option<String>,
 }
 
 type StatusListener = Box<dyn Fn(ChannelStatus) + Send + Sync>;
+
+#[derive(Default)]
+struct SessionGate {
+    stopped: bool,
+    active_session: Option<String>,
+}
 
 struct RunningPlugin {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     child: Arc<Mutex<Option<Child>>>,
     job: Arc<Mutex<Option<Job>>>,
     stop: Arc<AtomicBool>,
-    active_session: Arc<Mutex<Option<String>>>,
+    session_gate: Arc<Mutex<SessionGate>>,
 }
 
 impl RunningPlugin {
@@ -108,15 +120,38 @@ impl RunningPlugin {
         stdin.flush()
     }
 
-    fn stop_process(&self, send_logout: bool) {
+    /// 标记停止并取出当前活动会话键（与 `register_session` 共享同一把锁，杜绝断开后仍提交 prompt）。
+    fn mark_stopped_and_take_session(&self) -> Option<String> {
         self.stop.store(true, Ordering::Release);
-        if send_logout {
-            let _ = self.send_json(&json!({ "type": "logout" }));
-        } else {
-            let _ = self.send_json(&json!({ "type": "stop" }));
+        let mut gate = lock(&self.session_gate);
+        gate.stopped = true;
+        gate.active_session.take()
+    }
+
+    /// 登记刚打开的 Core 会话；若停止已发生返回 `false`（调用方必须立即关闭会话且不提交 prompt）。
+    fn register_session(&self, key: &str) -> bool {
+        let mut gate = lock(&self.session_gate);
+        if gate.stopped || self.stop.load(Ordering::Acquire) {
+            return false;
         }
-        // 关闭 stdin 触发子进程主动退出，再由 Job / kill 兜底
-        drop(lock(&self.stdin).take());
+        gate.active_session = Some(key.to_owned());
+        true
+    }
+
+    fn clear_session(&self, key: &str) {
+        let mut gate = lock(&self.session_gate);
+        if gate.active_session.as_deref() == Some(key) {
+            gate.active_session = None;
+        }
+    }
+
+    fn current_session(&self) -> Option<String> {
+        lock(&self.session_gate).active_session.clone()
+    }
+
+    /// 幂等回收子进程与作业：不依赖获取 `stdin` 锁，确保阻塞写入或意外 EOF 都可彻底终止并 `wait` 回收。
+    fn reap_process(&self) {
+        self.stop.store(true, Ordering::Release);
         if let Some(job) = lock(&self.job).take() {
             let _ = job.terminate();
         }
@@ -124,6 +159,40 @@ impl RunningPlugin {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if let Ok(mut guard) = self.stdin.try_lock() {
+            drop(guard.take());
+        }
+    }
+
+    /// 限时尝试发送协议停止命令（`logout` / `stop`），超时或管道阻塞时直接强杀回收，绝不卡死断开与退出流程。
+    fn stop_process(&self, send_logout: bool) {
+        self.mark_stopped_and_take_session();
+        let cmd = if send_logout {
+            json!({ "type": "logout" })
+        } else {
+            json!({ "type": "stop" })
+        };
+        let stdin_arc = Arc::clone(&self.stdin);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let spawned = std::thread::Builder::new()
+            .name("primus-ch-stop".into())
+            .spawn(move || {
+                if let Ok(mut guard) = stdin_arc.try_lock() {
+                    if let Some(stdin) = guard.as_mut()
+                        && let Ok(mut line) = serde_json::to_vec(&cmd)
+                    {
+                        line.push(b'\n');
+                        let _ = stdin.write_all(&line);
+                        let _ = stdin.flush();
+                    }
+                    drop(guard.take());
+                }
+                let _ = done_tx.try_send(());
+            });
+        if spawned.is_ok() {
+            let _ = done_rx.recv_timeout(STOP_WRITE_TIMEOUT);
+        }
+        self.reap_process();
     }
 }
 
@@ -158,6 +227,10 @@ impl ChannelHost {
         self.root.join(name)
     }
 
+    pub(crate) fn is_running(&self, name: &str) -> bool {
+        lock(&self.inner).running.contains_key(name)
+    }
+
     pub(crate) fn set_listener(&self, listener: impl Fn(ChannelStatus) + Send + Sync + 'static) {
         *lock(&self.listener) = Some(Box::new(listener));
     }
@@ -179,6 +252,12 @@ impl ChannelHost {
             .count()
     }
 
+    fn emit_status(&self, status: ChannelStatus) {
+        if let Some(listener) = lock(&self.listener).as_ref() {
+            listener(status);
+        }
+    }
+
     fn update_status(&self, status: ChannelStatus) {
         let should_emit = {
             let mut inner = lock(&self.inner);
@@ -190,9 +269,43 @@ impl ChannelHost {
                 true
             }
         };
-        if should_emit && let Some(listener) = lock(&self.listener).as_ref() {
-            listener(status);
+        if should_emit {
+            self.emit_status(status);
         }
+    }
+
+    /// 仅当 `proc` 仍是当前登记的渠道实例且宿主未退出时更新状态，防止已移除的旧进程覆盖当前状态。
+    fn update_status_for(&self, proc: &Arc<RunningPlugin>, status: ChannelStatus) {
+        let should_emit = {
+            let mut inner = lock(&self.inner);
+            let is_current = !inner.shutting_down
+                && inner
+                    .running
+                    .get(&status.plugin)
+                    .is_some_and(|p| Arc::ptr_eq(p, proc));
+            if !is_current || inner.statuses.get(&status.plugin) == Some(&status) {
+                false
+            } else {
+                inner.statuses.insert(status.plugin.clone(), status.clone());
+                true
+            }
+        };
+        if should_emit {
+            self.emit_status(status);
+        }
+    }
+
+    /// 清除渠道数据目录（明文凭据、游标与会话映射）；目录原本不存在或删除成功返回 `Ok(())`，否则返回可重试错误。
+    pub(crate) fn clear_data(&self, name: &str) -> Result<(), String> {
+        check_kind("plugin", name).map_err(|e| e.to_string())?;
+        let dir = self.data_dir(name);
+        if !dir.exists() {
+            return Ok(());
+        }
+        if crate::skills::is_link(&dir) {
+            return Err("渠道数据目录是符号链接，拒绝自动删除，请手动检查后重试".into());
+        }
+        fs::remove_dir_all(&dir).map_err(|e| format!("清除渠道凭据目录失败，请关闭占用后重试：{e}"))
     }
 
     /// 开始连接（扫码登录）：校验插件已安装且已启用，拉起渠道进程并发送 `auth_start`。
@@ -225,7 +338,7 @@ impl ChannelHost {
             .map_err(|e| format!("发送验证码失败：{e}"))
     }
 
-    /// 断开渠道连接；`clear_data` 为真时清除本机明文凭据、游标与会话映射。
+    /// 断开渠道连接；`clear_data` 为真时清除本机明文凭据、游标与会话映射，删除失败时返回错误且保持已停止状态。
     pub(crate) fn disconnect(
         &self,
         app: &AppHandle,
@@ -235,20 +348,17 @@ impl ChannelHost {
         check_kind("plugin", name).map_err(|e| e.to_string())?;
         let proc = lock(&self.inner).running.remove(name);
         if let Some(proc) = proc {
-            if let Some(key) = lock(&proc.active_session).clone() {
+            if let Some(key) = proc.mark_stopped_and_take_session() {
                 let sessions = app.state::<AppSessions>();
                 let supervisor = app.state::<Supervisor>();
                 let _ = sessions.send(&supervisor, &key, &json!({ "type": "abort" }));
             }
             proc.stop_process(clear_data);
         }
-        if clear_data {
-            let dir = self.data_dir(name);
-            if dir.exists() && !crate::skills::is_link(&dir) {
-                let _ = fs::remove_dir_all(&dir);
-            }
-        }
         self.update_status(ChannelStatus::disconnected(name));
+        if clear_data {
+            self.clear_data(name)?;
+        }
         Ok(())
     }
 
@@ -261,6 +371,24 @@ impl ChannelHost {
         };
         for proc in running {
             proc.stop_process(false);
+        }
+    }
+
+    fn rollback_launch(&self, name: &str, proc: &Arc<RunningPlugin>) {
+        let removed = {
+            let mut inner = lock(&self.inner);
+            let same = inner
+                .running
+                .get(name)
+                .is_some_and(|p| Arc::ptr_eq(p, proc));
+            if same {
+                inner.running.remove(name);
+            }
+            same
+        };
+        proc.reap_process();
+        if removed {
+            self.update_status(ChannelStatus::disconnected(name));
         }
     }
 
@@ -302,6 +430,11 @@ impl ChannelHost {
 
         // 先停掉旧进程，保证同一渠道只有一个长轮询实例
         if let Some(old) = lock(&self.inner).running.remove(name) {
+            if let Some(key) = old.mark_stopped_and_take_session() {
+                let sessions = app.state::<AppSessions>();
+                let supervisor = app.state::<Supervisor>();
+                let _ = sessions.send(&supervisor, &key, &json!({ "type": "abort" }));
+            }
             old.stop_process(false);
         }
 
@@ -339,14 +472,16 @@ impl ChannelHost {
             let _ = child.wait();
             return Err(format!("无法将渠道进程放入作业：{e}"));
         }
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "无法接管渠道进程标准输入".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "无法接管渠道进程标准输出".to_string())?;
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("无法接管渠道进程标准输入".into());
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("无法接管渠道进程标准输出".into());
+        };
         let stderr = child.stderr.take();
 
         let proc = Arc::new(RunningPlugin {
@@ -354,7 +489,7 @@ impl ChannelHost {
             child: Arc::new(Mutex::new(Some(child))),
             job: Arc::new(Mutex::new(Some(job))),
             stop: Arc::new(AtomicBool::new(false)),
-            active_session: Arc::new(Mutex::new(None)),
+            session_gate: Arc::new(Mutex::new(SessionGate::default())),
         });
 
         lock(&self.inner)
@@ -368,7 +503,7 @@ impl ChannelHost {
             account: None,
             message: None,
         };
-        self.update_status(status.clone());
+        self.update_status_for(&proc, status.clone());
 
         if let Some(stderr) = stderr {
             let plugin_name = name.to_owned();
@@ -388,14 +523,14 @@ impl ChannelHost {
                 });
         }
 
-        // 入站消息串行处理线程：不阻塞 stdout 读线程，使 /stop 与心跳状态可即时处理
-        let (msg_tx, msg_rx) = mpsc::channel::<InboundMessage>();
+        // 有界入站队列：不阻塞 stdout 读线程，队列满时立即拒绝多余普通消息，确保 /stop 与状态事件即时送达
+        let (msg_tx, msg_rx) = mpsc::sync_channel::<InboundMessage>(INBOUND_QUEUE_CAP);
         {
             let worker_app = app.clone();
             let worker_name = name.to_owned();
             let worker_proc = Arc::clone(&proc);
             let worker_data = data_dir.clone();
-            let _ = std::thread::Builder::new()
+            if let Err(e) = std::thread::Builder::new()
                 .name(format!("primus-ch-turn-{worker_name}"))
                 .spawn(move || {
                     while let Ok(msg) = msg_rx.recv() {
@@ -404,15 +539,20 @@ impl ChannelHost {
                         }
                         handle_inbound(&worker_app, &worker_name, &worker_data, &worker_proc, msg);
                     }
-                });
+                })
+            {
+                self.rollback_launch(name, &proc);
+                return Err(format!("无法创建渠道消息处理线程：{e}"));
+            }
         }
 
-        // stdout 读线程（严格按 \n 切分）
+        // stdout 读线程（严格按 \n 切分，超长帧整帧跳过）
         {
             let reader_app = app.clone();
             let reader_name = name.to_owned();
             let reader_proc = Arc::clone(&proc);
-            let _ = std::thread::Builder::new()
+            let reader_data = data_dir.clone();
+            if let Err(e) = std::thread::Builder::new()
                 .name(format!("primus-ch-out-{reader_name}"))
                 .spawn(move || {
                     let mut reader = BufReader::new(stdout);
@@ -421,6 +561,13 @@ impl ChannelHost {
                         if n == 0 {
                             break;
                         }
+                        if n > MAX_LINE_BYTES {
+                            eprintln!(
+                                "[channel:{reader_name}] 跳过超长事件帧（{n} 字节 > 上限 {MAX_LINE_BYTES}）"
+                            );
+                            buf.clear();
+                            continue;
+                        }
                         let raw = trim_crlf(&buf);
                         if !raw.is_empty()
                             && let Ok(val) = serde_json::from_slice::<Value>(raw)
@@ -428,6 +575,7 @@ impl ChannelHost {
                             dispatch_plugin_event(
                                 &reader_app,
                                 &reader_name,
+                                &reader_data,
                                 &reader_proc,
                                 &msg_tx,
                                 val,
@@ -436,9 +584,11 @@ impl ChannelHost {
                         buf.clear();
                     }
                     drop(msg_tx);
-                    // 进程退出收尾：若不是主动停止且当前映射仍是本进程，将状态标为断开或错误
+                    // 幂等回收子进程（执行 wait，不依赖已断开的 stdin）
+                    reader_proc.reap_process();
+                    // 同一次加锁检查实例身份、移除映射并原子写入 EOF 错误状态
                     if let Some(host) = reader_app.try_state::<Arc<ChannelHost>>() {
-                        let is_current = {
+                        let emit = {
                             let mut inner = lock(&host.inner);
                             let same = inner
                                 .running
@@ -447,22 +597,43 @@ impl ChannelHost {
                             if same {
                                 inner.running.remove(&reader_name);
                             }
-                            same && !inner.shutting_down
-                        };
-                        if is_current && !reader_proc.stop.load(Ordering::Acquire) {
-                            let prev = host.status(&reader_name);
-                            if prev.state != "expired" && prev.state != "disconnected" {
-                                host.update_status(ChannelStatus {
-                                    plugin: reader_name.clone(),
-                                    state: "error".into(),
-                                    qr_url: None,
-                                    account: prev.account,
-                                    message: Some("渠道连接已中断，请重新连接".into()),
-                                });
+                            if same
+                                && !inner.shutting_down
+                                && !reader_proc.stop.load(Ordering::Acquire)
+                            {
+                                let prev = inner
+                                    .statuses
+                                    .get(&reader_name)
+                                    .cloned()
+                                    .unwrap_or_else(|| ChannelStatus::disconnected(&reader_name));
+                                if prev.state != "expired" && prev.state != "disconnected" {
+                                    let err_status = ChannelStatus {
+                                        plugin: reader_name.clone(),
+                                        state: "error".into(),
+                                        qr_url: None,
+                                        account: prev.account,
+                                        message: Some("渠道连接已中断，请重新连接".into()),
+                                    };
+                                    inner
+                                        .statuses
+                                        .insert(reader_name.clone(), err_status.clone());
+                                    Some(err_status)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
                             }
+                        };
+                        if let Some(st) = emit {
+                            host.emit_status(st);
                         }
                     }
-                });
+                })
+            {
+                self.rollback_launch(name, &proc);
+                return Err(format!("无法创建渠道输出读取线程：{e}"));
+            }
         }
 
         if let Err(e) = proc.send_json(&json!({ "type": initial_cmd })) {
@@ -493,11 +664,22 @@ pub(crate) fn start(app: &AppHandle) {
     }
 }
 
+fn cleanup_inbound_images(data_dir: &Path, images: &[String]) {
+    let media_dir = data_dir.join(MEDIA_DIR);
+    for raw_path in images {
+        let p = PathBuf::from(raw_path);
+        if is_inside(&media_dir, &p) {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
 fn dispatch_plugin_event(
     app: &AppHandle,
     name: &str,
+    data_dir: &Path,
     proc: &Arc<RunningPlugin>,
-    msg_tx: &Sender<InboundMessage>,
+    msg_tx: &SyncSender<InboundMessage>,
     val: Value,
 ) {
     let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
@@ -520,40 +702,49 @@ fn dispatch_plugin_event(
                 .get("message")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            host.update_status(ChannelStatus {
-                plugin: name.to_owned(),
-                state,
-                qr_url,
-                account,
-                message,
-            });
+            host.update_status_for(
+                proc,
+                ChannelStatus {
+                    plugin: name.to_owned(),
+                    state,
+                    qr_url,
+                    account,
+                    message,
+                },
+            );
         }
         "inbound" => {
             if let Ok(msg) = serde_json::from_value::<InboundMessage>(val) {
                 let cmd = msg.text.trim();
-                // /stop 不排队，立即中止当前正在运行的 Core 会话
+                // /stop 不排队，立即尝试中止当前正在运行的 Core 会话
                 if cmd == "/stop" {
-                    if let Some(key) = lock(&proc.active_session).clone() {
+                    let reply = if let Some(key) = proc.current_session() {
                         let sessions = app.state::<AppSessions>();
                         let supervisor = app.state::<Supervisor>();
-                        let _ = sessions.send(&supervisor, &key, &json!({ "type": "abort" }));
-                        let _ = proc.send_json(&json!({
-                            "type": "send_reply",
-                            "conversationId": msg.conversation_id,
-                            "text": "已停止当前回复。",
-                            "images": [],
-                        }));
+                        match sessions.send(&supervisor, &key, &json!({ "type": "abort" })) {
+                            Ok(()) => "已提交停止请求，正在中止当前回复…",
+                            Err(_) => "当前回复已结束或无法停止。",
+                        }
                     } else {
-                        let _ = proc.send_json(&json!({
-                            "type": "send_reply",
-                            "conversationId": msg.conversation_id,
-                            "text": "当前没有正在进行的回复。",
-                            "images": [],
-                        }));
-                    }
+                        "当前没有正在进行的回复。"
+                    };
+                    let _ = proc.send_json(&json!({
+                        "type": "send_reply",
+                        "conversationId": msg.conversation_id,
+                        "text": reply,
+                        "images": [],
+                    }));
                     return;
                 }
-                let _ = msg_tx.send(msg);
+                if let Err(TrySendError::Full(dropped)) = msg_tx.try_send(msg) {
+                    cleanup_inbound_images(data_dir, &dropped.images);
+                    let _ = proc.send_json(&json!({
+                        "type": "send_reply",
+                        "conversationId": dropped.conversation_id,
+                        "text": "当前待处理消息较多，请稍后再发。",
+                        "images": [],
+                    }));
+                }
             }
         }
         _ => {}
@@ -570,11 +761,17 @@ fn handle_inbound(
     let conv_id = msg.conversation_id.clone();
     let trimmed = msg.text.trim();
     if trimmed == "/new" {
-        let _ = fs::remove_file(data_dir.join(SESSION_FILE));
+        let reply = match remove_session_file(data_dir, &conv_id) {
+            Ok(()) => "已开启新对话，可以直接发送问题或图片。",
+            Err(e) => {
+                eprintln!("[channel:{name}] 清除旧会话映射失败：{e}");
+                "暂时无法开启新对话，请稍后重试。"
+            }
+        };
         let _ = proc.send_json(&json!({
             "type": "send_reply",
             "conversationId": conv_id,
-            "text": "已开启新对话，可以直接发送问题或图片。",
+            "text": reply,
             "images": [],
         }));
         return;
@@ -598,12 +795,7 @@ fn handle_inbound(
         }
     }
     // 读完内存即可清理临时入站图片，避免磁盘堆积
-    for raw_path in &msg.images {
-        let p = PathBuf::from(raw_path);
-        if is_inside(&media_dir, &p) {
-            let _ = fs::remove_file(&p);
-        }
-    }
+    cleanup_inbound_images(data_dir, &msg.images);
 
     if trimmed.is_empty() && prompt_images.is_empty() {
         let reply = if image_errors.is_empty() {
@@ -632,13 +824,25 @@ fn handle_inbound(
         "active": true,
     }));
 
-    let outcome = run_core_turn(app, name, data_dir, proc, &prompt_text, prompt_images);
+    let outcome = run_core_turn(
+        app,
+        name,
+        data_dir,
+        &conv_id,
+        proc,
+        &prompt_text,
+        prompt_images,
+    );
 
     let _ = proc.send_json(&json!({
         "type": "typing",
         "conversationId": conv_id,
         "active": false,
     }));
+
+    if proc.stop.load(Ordering::Acquire) {
+        return;
+    }
 
     let (reply_text, reply_images) = match outcome {
         Ok(turn) => (turn.text, turn.images),
@@ -662,23 +866,91 @@ struct TurnResult {
     images: Vec<String>,
 }
 
-fn load_session_file(data_dir: &Path) -> Option<String> {
-    let bytes = fs::read(data_dir.join(SESSION_FILE)).ok()?;
-    let saved: SavedSession = serde_json::from_slice(&bytes).ok()?;
-    let p = Path::new(&saved.session_file);
-    p.is_file().then_some(saved.session_file)
+fn load_session_store(data_dir: &Path) -> SessionStore {
+    let Ok(bytes) = fs::read(data_dir.join(SESSION_FILE)) else {
+        return SessionStore::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-fn save_session_file(data_dir: &Path, session_file: &str) {
+fn write_session_store(data_dir: &Path, store: &SessionStore) -> io::Result<()> {
+    let target = data_dir.join(SESSION_FILE);
+    if store.conversations.is_empty() && store.session_file.is_none() {
+        return match fs::remove_file(&target) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+    }
     let tmp = data_dir.join(format!("{SESSION_FILE}.{}.tmp", std::process::id()));
-    let payload = match serde_json::to_vec(&SavedSession {
-        session_file: session_file.to_owned(),
-    }) {
+    let payload = serde_json::to_vec(store).map_err(io::Error::other)?;
+    fs::write(&tmp, payload)?;
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn load_session_file(data_dir: &Path, conv_id: &str) -> Option<String> {
+    let store = load_session_store(data_dir);
+    let candidate = store.conversations.get(conv_id).cloned().or(
+        // 仅在尚未迁入多会话映射表时兼容旧单会话文件
+        if store.conversations.is_empty() {
+            store.session_file
+        } else {
+            None
+        },
+    )?;
+    Path::new(&candidate).is_file().then_some(candidate)
+}
+
+fn save_session_file(data_dir: &Path, conv_id: &str, session_file: &str) {
+    let mut store = load_session_store(data_dir);
+    store.session_file = None;
+    store
+        .conversations
+        .insert(conv_id.to_owned(), session_file.to_owned());
+    let _ = write_session_store(data_dir, &store);
+}
+
+fn remove_session_file(data_dir: &Path, conv_id: &str) -> io::Result<()> {
+    let target = data_dir.join(SESSION_FILE);
+    let bytes = match fs::read(&target) {
         Ok(b) => b,
-        Err(_) => return,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
-    if fs::write(&tmp, payload).is_ok() {
-        let _ = fs::rename(&tmp, data_dir.join(SESSION_FILE));
+    let mut store: SessionStore = match serde_json::from_slice(&bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            return match fs::remove_file(&target) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            };
+        }
+    };
+    store.conversations.remove(conv_id);
+    if store.conversations.is_empty() {
+        store.session_file = None;
+    }
+    write_session_store(data_dir, &store)
+}
+
+fn is_missing_or_corrupt_session(err: &SessionError, saved_path: Option<&str>) -> bool {
+    if saved_path.is_some_and(|p| !Path::new(p).is_file()) {
+        return true;
+    }
+    match err {
+        SessionError::NotFound(_) => true,
+        SessionError::Io(ioe) => {
+            matches!(
+                ioe.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            )
+        }
+        _ => false,
     }
 }
 
@@ -686,15 +958,20 @@ fn run_core_turn(
     app: &AppHandle,
     plugin_name: &str,
     data_dir: &Path,
+    conv_id: &str,
     proc: &Arc<RunningPlugin>,
     message: &str,
     images: Vec<Value>,
 ) -> Result<TurnResult, String> {
+    if proc.stop.load(Ordering::Acquire) {
+        return Err("渠道已断开连接。".into());
+    }
+
     let paths = app.state::<DataPaths>();
     let sessions = app.state::<AppSessions>();
     let supervisor = app.state::<Supervisor>();
 
-    let saved = load_session_file(data_dir);
+    let saved = load_session_file(data_dir, conv_id);
     let (tx, rx) = mpsc::channel::<Value>();
     let sink: Channel<CoreBatch> = Channel::new(move |body| {
         if let InvokeResponseBody::Json(text) = body {
@@ -709,12 +986,18 @@ fn run_core_turn(
             Err(SessionError::InUse(_)) => {
                 return Err("当前对话正在电脑端打开，发 /new 可开启新对话。".into());
             }
+            Err(SessionError::Updating) => {
+                return Err("应用正在安装更新，请稍后再试。".into());
+            }
+            Err(SessionError::Quitting) => {
+                return Err("应用正在退出。".into());
+            }
             Err(SessionError::Supervisor(SupervisorError::LimitReached(_))) => {
                 return Err("当前运行中的会话已达上限，请稍后再试。".into());
             }
-            Err(_) if saved.is_some() => {
-                // 历史会话文件损坏或已删除时自动开新会话
-                let _ = fs::remove_file(data_dir.join(SESSION_FILE));
+            Err(ref e) if saved.is_some() && is_missing_or_corrupt_session(e, saved.as_deref()) => {
+                // 仅在确认历史会话文件丢失或损坏时清除该会话映射并新开会话
+                let _ = remove_session_file(data_dir, conv_id);
                 let key = sessions
                     .open_channel(&supervisor, &paths, None, "edit", sink)
                     .map_err(|e| format!("无法打开对话：{e}"))?;
@@ -723,12 +1006,17 @@ fn run_core_turn(
             Err(e) => return Err(format!("无法打开对话：{e}")),
         };
 
-    *lock(&proc.active_session) = Some(key.clone());
+    // 打开会话后协调停止标志：若断开已在期间发生，立即关闭该会话并不提交 prompt
+    if !proc.register_session(&key) {
+        sessions.close(&supervisor, &key);
+        return Err("渠道已断开连接。".into());
+    }
 
     let mut conv = ChannelConv {
         sessions: &sessions,
         supervisor: &supervisor,
         key: &key,
+        images_dir: paths.images_dir(),
         rx,
         next_id: 0,
         settled: false,
@@ -784,10 +1072,10 @@ fn run_core_turn(
         && let Some(file) = state.pointer("/data/sessionFile").and_then(Value::as_str)
         && !file.is_empty()
     {
-        save_session_file(data_dir, file);
+        save_session_file(data_dir, conv_id, file);
     }
 
-    *lock(&proc.active_session) = None;
+    proc.clear_session(&key);
     sessions.close(&supervisor, &key);
     result
 }
@@ -818,6 +1106,7 @@ struct ChannelConv<'a> {
     sessions: &'a AppSessions,
     supervisor: &'a Supervisor,
     key: &'a str,
+    images_dir: PathBuf,
     rx: Receiver<Value>,
     next_id: u64,
     settled: bool,
@@ -868,7 +1157,7 @@ impl ChannelConv<'_> {
                 }
             }
             Some("tool_execution_end") => {
-                // 捕获 generate_image 生成的图片路径，回传给渠道发给用户
+                // 捕获 generate_image 生成的图片路径：仅允许位于生成图片目录内且非符号链接的普通文件
                 if record.get("toolName").and_then(Value::as_str) == Some("generate_image")
                     && record
                         .pointer("/result/details/status")
@@ -879,11 +1168,15 @@ impl ChannelConv<'_> {
                         .and_then(Value::as_array)
                 {
                     for item in arr {
-                        if let Some(p) = item.get("path").and_then(Value::as_str)
-                            && Path::new(p).is_file()
-                            && !self.images.iter().any(|existing| existing == p)
-                        {
-                            self.images.push(p.to_owned());
+                        if let Some(p) = item.get("path").and_then(Value::as_str) {
+                            let candidate = Path::new(p);
+                            if !crate::skills::is_link(candidate)
+                                && is_inside(&self.images_dir, candidate)
+                                && candidate.is_file()
+                                && !self.images.iter().any(|existing| existing == p)
+                            {
+                                self.images.push(p.to_owned());
+                            }
                         }
                     }
                 }
@@ -994,6 +1287,7 @@ fn trim_crlf(buf: &[u8]) -> &[u8] {
 }
 
 /// 严格按 `\n` 读一行，超长行丢弃余下字节防 OOM（AGENTS.md 第 5 节）。
+/// 返回实际消耗的字节数；当返回值大于 `cap` 时表示该行已截断。
 fn read_line_capped<R: BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
@@ -1032,18 +1326,28 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn line_reader_splits_only_on_lf_and_strips_crlf() {
+    fn line_reader_splits_only_on_lf_and_reports_oversized_frames() {
         let data = b"{\"a\":\"hello\xe2\x80\xa8world\"}\r\n{\"b\":2}\n";
         let mut reader = Cursor::new(&data[..]);
         let mut buf = Vec::new();
 
-        assert!(read_line_capped(&mut reader, &mut buf, 1024).unwrap() > 0);
+        let n1 = read_line_capped(&mut reader, &mut buf, 1024).unwrap();
+        assert!(n1 > 0 && n1 <= 1024);
         assert_eq!(trim_crlf(&buf), b"{\"a\":\"hello\xe2\x80\xa8world\"}");
 
-        assert!(read_line_capped(&mut reader, &mut buf, 1024).unwrap() > 0);
+        let n2 = read_line_capped(&mut reader, &mut buf, 1024).unwrap();
+        assert!(n2 > 0 && n2 <= 1024);
         assert_eq!(trim_crlf(&buf), b"{\"b\":2}");
 
         assert_eq!(read_line_capped(&mut reader, &mut buf, 1024).unwrap(), 0);
+
+        // 超长帧返回真实消耗字节数 > cap，调用方可据此整帧跳过
+        let over = b"1234567890\nok\n";
+        let mut reader2 = Cursor::new(&over[..]);
+        assert!(read_line_capped(&mut reader2, &mut buf, 4).unwrap() > 4);
+        let ok_n = read_line_capped(&mut reader2, &mut buf, 4).unwrap();
+        assert_eq!(ok_n, 3);
+        assert_eq!(trim_crlf(&buf), b"ok");
     }
 
     #[test]
@@ -1083,6 +1387,71 @@ mod tests {
         assert_eq!(host.connected_count(), 1);
         assert_eq!(*lock(&seen), vec!["qr", "connected"]);
 
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn session_store_isolates_conversations_and_preserves_on_temporary_errors() {
+        let base = std::env::temp_dir().join(format!("primus-ch-sess-{}", std::process::id()));
+        let _ = fs::create_dir_all(&base);
+        let f1 = base.join("s1.jsonl");
+        let f2 = base.join("s2.jsonl");
+        fs::write(&f1, b"{}").unwrap();
+        fs::write(&f2, b"{}").unwrap();
+
+        save_session_file(&base, "conv-a", f1.to_str().unwrap());
+        save_session_file(&base, "conv-b", f2.to_str().unwrap());
+        assert_eq!(load_session_file(&base, "conv-a").as_deref(), f1.to_str());
+        assert_eq!(load_session_file(&base, "conv-b").as_deref(), f2.to_str());
+
+        // /new 只清除当前 conversationId，不影响其他会话
+        remove_session_file(&base, "conv-a").unwrap();
+        assert!(load_session_file(&base, "conv-a").is_none());
+        assert_eq!(load_session_file(&base, "conv-b").as_deref(), f2.to_str());
+
+        // 暂时性错误（如 Updating）不视为历史损坏
+        assert!(!is_missing_or_corrupt_session(
+            &SessionError::Updating,
+            f2.to_str()
+        ));
+        assert!(is_missing_or_corrupt_session(
+            &SessionError::NotFound("x".into()),
+            f2.to_str()
+        ));
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn stale_plugin_instance_cannot_overwrite_current_status() {
+        let tmp = std::env::temp_dir().join(format!("primus-ch-stale-{}", std::process::id()));
+        let paths = DataPaths::new(
+            crate::paths::DataRoot {
+                path: tmp.clone(),
+                source: crate::paths::DataRootSource::Dev,
+            },
+            "S-1-5-21-test",
+        );
+        let host = ChannelHost::new(&paths);
+        let stale = Arc::new(RunningPlugin {
+            stdin: Arc::new(Mutex::new(None)),
+            child: Arc::new(Mutex::new(None)),
+            job: Arc::new(Mutex::new(None)),
+            stop: Arc::new(AtomicBool::new(false)),
+            session_gate: Arc::new(Mutex::new(SessionGate::default())),
+        });
+        host.update_status_for(
+            &stale,
+            ChannelStatus {
+                plugin: "weixin".into(),
+                state: "connected".into(),
+                qr_url: None,
+                account: None,
+                message: None,
+            },
+        );
+        assert_eq!(host.status("weixin").state, "disconnected");
+        assert_eq!(host.connected_count(), 0);
         let _ = fs::remove_dir_all(tmp);
     }
 

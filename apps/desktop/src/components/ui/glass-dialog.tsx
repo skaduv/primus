@@ -44,7 +44,7 @@ function GlassDialogContent({
           tintColor={tintColor ?? (dark ? "32,32,36" : undefined)}
           veil={dark ? 0.9 : 0.94}
         >
-          <div className={cn("w-[min(calc(100vw-2rem),400px)] p-6 text-fg", bodyClassName)}>
+          <div className={cn("text-fg", bodyClassName ?? "w-[min(calc(100vw-2rem),400px)] p-6")}>
             {children}
           </div>
         </GlassSurface>

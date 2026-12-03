@@ -1163,7 +1163,8 @@ function InstalledRow({
     </StatusPill>
   ) : null;
 
-  const isExpandedUnlisted = !entry && inst.kind === "plugin" && inst.connector && detailOpen;
+  const isExpandedUnlisted =
+    !entry && inst.kind === "plugin" && Boolean(inst.connector || inst.channel) && detailOpen;
 
   return (
     <li

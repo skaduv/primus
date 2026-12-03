@@ -629,10 +629,14 @@ fn apply_core_env(
             "PRIMUS_SCHEDULES_DIR",
             crate::schedules::schedules_dir(paths),
         )
-        // 知识库服务地址与鉴权头开关：primus-knowledge 请求 Primind（WeKnora）接口
+        // 知识库服务地址、配置文件路径与鉴权头开关：primus-knowledge 每次请求从配置文件读取最新地址与令牌
         .env(
             "PRIMUS_KNOWLEDGE_BASE_URL",
             crate::knowledge::effective_base_url(&paths.app_dir()),
+        )
+        .env(
+            "PRIMUS_KNOWLEDGE_SETTINGS",
+            crate::knowledge::config_file_path(&paths.app_dir()),
         )
         .env(
             "PRIMUS_KNOWLEDGE_AUTH",
@@ -2209,6 +2213,7 @@ Module.registerHooks({
             "PRIMUS_SUBAGENT_SETTINGS",
             "PRIMUS_APP_SETTINGS",
             "PRIMUS_KNOWLEDGE_BASE_URL",
+            "PRIMUS_KNOWLEDGE_SETTINGS",
             "PRIMUS_KNOWLEDGE_AUTH",
             "PRIMUS_EXE",
             "NODE_OPTIONS",

@@ -80,6 +80,29 @@ interface RemoteModelItem {
 }
 
 const DEFAULT_SEPARATORS = ["\n\n", "\n", "。", "！", "？", ";", "；"] as const;
+const DOCS_PAGE_SIZE = 50;
+const CHUNKS_PAGE_SIZE = 20;
+
+function extractPageMeta(
+  payload: unknown,
+  receivedCount: number,
+  pageSize: number,
+  loadedTotal: number,
+): { total?: number; hasMore: boolean } {
+  const root = asRecord(payload);
+  const nested = asRecord(root?.data);
+  const total =
+    num(root?.total) ?? num(nested?.total) ?? num(root?.total_count) ?? num(nested?.total_count);
+  const explicitHasMore =
+    typeof root?.has_more === "boolean"
+      ? root.has_more
+      : typeof nested?.has_more === "boolean"
+        ? nested.has_more
+        : undefined;
+  const hasMore =
+    explicitHasMore ?? (total !== undefined ? loadedTotal < total : receivedCount >= pageSize);
+  return { ...(total !== undefined ? { total } : {}), hasMore };
+}
 
 const asRecord = (v: unknown): Record<string, unknown> | undefined =>
   typeof v === "object" && v !== null && !Array.isArray(v)
@@ -219,13 +242,20 @@ export function KnowledgeView({
   const [activeKbId, setActiveKbId] = useState<string | null>(null);
   const [docsRefreshTick, setDocsRefreshTick] = useState(0);
   const [docs, setDocs] = useState<KnowledgeDocItem[]>([]);
+  const [docsPage, setDocsPage] = useState(1);
+  const [docsTotal, setDocsTotal] = useState<number | undefined>(undefined);
+  const [docsHasMore, setDocsHasMore] = useState(false);
   const [loadingDocs, setLoadingDocs] = useState(false);
+  const [loadingMoreDocs, setLoadingMoreDocs] = useState(false);
   const [docsError, setDocsError] = useState<string | null>(null);
   const [filterText, setFilterText] = useState("");
 
   const [expandedDocId, setExpandedDocId] = useState<string | null>(null);
   const [chunks, setChunks] = useState<KnowledgeChunkItem[]>([]);
+  const [chunksPage, setChunksPage] = useState(1);
+  const [chunksHasMore, setChunksHasMore] = useState(false);
   const [loadingChunks, setLoadingChunks] = useState(false);
+  const [loadingMoreChunks, setLoadingMoreChunks] = useState(false);
   const [chunksError, setChunksError] = useState<string | null>(null);
   const [copiedChunkId, setCopiedChunkId] = useState<string | null>(null);
 
@@ -234,6 +264,11 @@ export function KnowledgeView({
   const chunksReqSeq = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastRefreshTrigger = useRef(refreshTrigger);
+  const prevCreateOpenRef = useRef(false);
+  const basesRef = useRef(bases);
+  basesRef.current = bases;
+  const authStatusRef = useRef(authStatus);
+  authStatusRef.current = authStatus;
 
   const loadBases = useCallback(async () => {
     const seq = ++basesReqSeq.current;
@@ -358,20 +393,24 @@ export function KnowledgeView({
     setShowAdvancedUrl(Boolean(custom));
   }, [dialogOpen, authStatus]);
 
-  // 每次打开新建知识库弹窗时初始化表单并加载默认模型列表
+  // 仅在新建知识库弹窗从关闭变为打开时重置表单并加载默认模型，避免后台刷新清空用户输入
   useEffect(() => {
-    if (!createDialogOpen) return;
+    const justOpened = createDialogOpen && !prevCreateOpenRef.current;
+    prevCreateOpenRef.current = createDialogOpen;
+    if (!justOpened) return;
     setCreateError(null);
     setNewName("");
     setNewDesc("");
     setShowModelConfig(false);
 
-    const fallbackEmbedding = bases.find((b) => b.embeddingModelId)?.embeddingModelId ?? "";
-    const fallbackSummary = bases.find((b) => b.summaryModelId)?.summaryModelId ?? "";
+    const currentBases = basesRef.current;
+    const fallbackEmbedding = currentBases.find((b) => b.embeddingModelId)?.embeddingModelId ?? "";
+    const fallbackSummary = currentBases.find((b) => b.summaryModelId)?.summaryModelId ?? "";
     setEmbeddingModelId(fallbackEmbedding);
     setSummaryModelId(fallbackSummary);
 
-    if (authStatus && !authStatus.loggedIn) return;
+    const currentAuth = authStatusRef.current;
+    if (currentAuth && !currentAuth.loggedIn) return;
     let cancelled = false;
     getPlatform()
       .then((p) => p.knowledgeRequest("GET", "/api/v1/models"))
@@ -399,47 +438,67 @@ export function KnowledgeView({
     return () => {
       cancelled = true;
     };
-  }, [createDialogOpen, authStatus, bases]);
+  }, [createDialogOpen]);
+
+  const mapDocItems = useCallback(
+    (json: unknown): KnowledgeDocItem[] =>
+      unwrapList(json).flatMap((d) => {
+        const id = str(d.id);
+        if (!id) return [];
+        const title = str(d.title) ?? str(d.file_name) ?? str(d.name) ?? id;
+        const fileSize = num(d.file_size) ?? num(d.size);
+        const status = str(d.parse_status) ?? str(d.status);
+        return [
+          {
+            id,
+            title,
+            ...(fileSize !== undefined ? { fileSize } : {}),
+            ...(status !== undefined ? { status } : {}),
+          },
+        ];
+      }),
+    [],
+  );
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: docsRefreshTick 用于手动刷新当前弹窗内文档
   useEffect(() => {
     setExpandedDocId(null);
     setChunks([]);
+    setChunksPage(1);
+    setChunksHasMore(false);
     setChunksError(null);
     setFilterText("");
     if (!activeKbId) {
       setDocs([]);
+      setDocsPage(1);
+      setDocsTotal(undefined);
+      setDocsHasMore(false);
       setDocsError(null);
+      setLoadingDocs(false);
+      setLoadingMoreDocs(false);
       return;
     }
     const seq = ++docsReqSeq.current;
     setLoadingDocs(true);
+    setLoadingMoreDocs(false);
     setDocsError(null);
+    setDocsPage(1);
+    setDocsTotal(undefined);
+    setDocsHasMore(false);
     getPlatform()
       .then((p) =>
         p.knowledgeRequest(
           "GET",
-          `/api/v1/knowledge-bases/${encodeURIComponent(activeKbId)}/knowledge?page=1&page_size=50`,
+          `/api/v1/knowledge-bases/${encodeURIComponent(activeKbId)}/knowledge?page=1&page_size=${DOCS_PAGE_SIZE}`,
         ),
       )
       .then((json) => {
         if (seq !== docsReqSeq.current) return;
-        const list = unwrapList(json).flatMap((d) => {
-          const id = str(d.id);
-          if (!id) return [];
-          const title = str(d.title) ?? str(d.file_name) ?? str(d.name) ?? id;
-          const fileSize = num(d.file_size) ?? num(d.size);
-          const status = str(d.parse_status) ?? str(d.status);
-          return [
-            {
-              id,
-              title,
-              ...(fileSize !== undefined ? { fileSize } : {}),
-              ...(status !== undefined ? { status } : {}),
-            },
-          ];
-        });
+        const list = mapDocItems(json);
+        const meta = extractPageMeta(json, list.length, DOCS_PAGE_SIZE, list.length);
         setDocs(list);
+        setDocsTotal(meta.total);
+        setDocsHasMore(meta.hasMore);
       })
       .catch((e) => {
         if (seq === docsReqSeq.current) {
@@ -451,7 +510,52 @@ export function KnowledgeView({
           setLoadingDocs(false);
         }
       });
-  }, [activeKbId, docsRefreshTick]);
+  }, [activeKbId, docsRefreshTick, mapDocItems]);
+
+  const loadMoreDocs = () => {
+    if (!activeKbId || loadingDocs || loadingMoreDocs || !docsHasMore) return;
+    const nextPage = docsPage + 1;
+    const seq = docsReqSeq.current;
+    setLoadingMoreDocs(true);
+    setDocsError(null);
+    getPlatform()
+      .then((p) =>
+        p.knowledgeRequest(
+          "GET",
+          `/api/v1/knowledge-bases/${encodeURIComponent(activeKbId)}/knowledge?page=${nextPage}&page_size=${DOCS_PAGE_SIZE}`,
+        ),
+      )
+      .then((json) => {
+        if (seq !== docsReqSeq.current) return;
+        const incoming = mapDocItems(json);
+        setDocs((prev) => {
+          const seen = new Set(prev.map((d) => d.id));
+          const merged = [...prev, ...incoming.filter((d) => !seen.has(d.id))];
+          const meta = extractPageMeta(json, incoming.length, DOCS_PAGE_SIZE, merged.length);
+          setDocsTotal(meta.total);
+          setDocsHasMore(meta.hasMore);
+          return merged;
+        });
+        setDocsPage(nextPage);
+      })
+      .catch((e) => {
+        if (seq === docsReqSeq.current) {
+          setDocsError(errorMessage(e, t.loadDocsFailed));
+        }
+      })
+      .finally(() => {
+        if (seq === docsReqSeq.current) {
+          setLoadingMoreDocs(false);
+        }
+      });
+  };
+
+  const mapChunkItems = (json: unknown, docId: string, baseOffset: number): KnowledgeChunkItem[] =>
+    unwrapList(json).map((c, idx) => ({
+      id: str(c.id) ?? `${docId}-${baseOffset + idx}`,
+      index: num(c.chunk_index) ?? num(c.seq_id) ?? num(c.seq) ?? baseOffset + idx,
+      content: str(c.content) ?? str(c.text) ?? "",
+    }));
 
   const toggleDocChunks = (docId: string) => {
     if (!activeKbId) return;
@@ -459,29 +563,34 @@ export function KnowledgeView({
       chunksReqSeq.current++;
       setExpandedDocId(null);
       setChunks([]);
+      setChunksPage(1);
+      setChunksHasMore(false);
       setChunksError(null);
+      setLoadingChunks(false);
+      setLoadingMoreChunks(false);
       return;
     }
     const seq = ++chunksReqSeq.current;
     setExpandedDocId(docId);
     setChunks([]);
+    setChunksPage(1);
+    setChunksHasMore(false);
     setChunksError(null);
     setLoadingChunks(true);
+    setLoadingMoreChunks(false);
     getPlatform()
       .then((p) =>
         p.knowledgeRequest(
           "GET",
-          `/api/v1/chunks/${encodeURIComponent(docId)}?page=1&page_size=20`,
+          `/api/v1/chunks/${encodeURIComponent(docId)}?page=1&page_size=${CHUNKS_PAGE_SIZE}`,
         ),
       )
       .then((json) => {
         if (seq !== chunksReqSeq.current) return;
-        const list = unwrapList(json).map((c, idx) => ({
-          id: str(c.id) ?? `${docId}-${idx}`,
-          index: num(c.chunk_index) ?? num(c.seq_id) ?? num(c.seq) ?? idx,
-          content: str(c.content) ?? str(c.text) ?? "",
-        }));
+        const list = mapChunkItems(json, docId, 0);
+        const meta = extractPageMeta(json, list.length, CHUNKS_PAGE_SIZE, list.length);
         setChunks(list);
+        setChunksHasMore(meta.hasMore);
       })
       .catch((e) => {
         if (seq === chunksReqSeq.current) {
@@ -491,6 +600,44 @@ export function KnowledgeView({
       .finally(() => {
         if (seq === chunksReqSeq.current) {
           setLoadingChunks(false);
+        }
+      });
+  };
+
+  const loadMoreChunks = () => {
+    if (!expandedDocId || loadingChunks || loadingMoreChunks || !chunksHasMore) return;
+    const docId = expandedDocId;
+    const nextPage = chunksPage + 1;
+    const seq = chunksReqSeq.current;
+    setLoadingMoreChunks(true);
+    setChunksError(null);
+    getPlatform()
+      .then((p) =>
+        p.knowledgeRequest(
+          "GET",
+          `/api/v1/chunks/${encodeURIComponent(docId)}?page=${nextPage}&page_size=${CHUNKS_PAGE_SIZE}`,
+        ),
+      )
+      .then((json) => {
+        if (seq !== chunksReqSeq.current) return;
+        setChunks((prev) => {
+          const incoming = mapChunkItems(json, docId, prev.length);
+          const seen = new Set(prev.map((c) => c.id));
+          const merged = [...prev, ...incoming.filter((c) => !seen.has(c.id))];
+          const meta = extractPageMeta(json, incoming.length, CHUNKS_PAGE_SIZE, merged.length);
+          setChunksHasMore(meta.hasMore);
+          return merged;
+        });
+        setChunksPage(nextPage);
+      })
+      .catch((e) => {
+        if (seq === chunksReqSeq.current) {
+          setChunksError(errorMessage(e, t.loadChunksFailed));
+        }
+      })
+      .finally(() => {
+        if (seq === chunksReqSeq.current) {
+          setLoadingMoreChunks(false);
         }
       });
   };
@@ -642,11 +789,21 @@ export function KnowledgeView({
       basesReqSeq.current++;
       docsReqSeq.current++;
       chunksReqSeq.current++;
+      setLoadingBases(false);
+      setLoadingDocs(false);
+      setLoadingMoreDocs(false);
+      setLoadingChunks(false);
+      setLoadingMoreChunks(false);
       setBases([]);
       setActiveKbId(null);
       setDocs([]);
+      setDocsPage(1);
+      setDocsTotal(undefined);
+      setDocsHasMore(false);
       setExpandedDocId(null);
       setChunks([]);
+      setChunksPage(1);
+      setChunksHasMore(false);
       setBasesError(null);
       setDocsError(null);
       setChunksError(null);
@@ -877,7 +1034,10 @@ export function KnowledgeView({
                   <GlassDialogTitle className="truncate">{activeKb?.name}</GlassDialogTitle>
                   {!loadingDocs && (
                     <span className="shrink-0 rounded-md bg-black/[0.05] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.08]">
-                      {docs.length} {t.docCountUnit}
+                      {docsTotal !== undefined && docsTotal > docs.length
+                        ? `${docs.length} / ${docsTotal}`
+                        : (docsTotal ?? docs.length)}{" "}
+                      {t.docCountUnit}
                     </span>
                   )}
                 </div>
@@ -1058,6 +1218,23 @@ export function KnowledgeView({
                                   </div>
                                 );
                               })}
+                              {chunksHasMore && (
+                                <div className="flex justify-center pt-1">
+                                  <button
+                                    type="button"
+                                    disabled={loadingMoreChunks}
+                                    onClick={loadMoreChunks}
+                                    className={cn(settingsButtonClass, "h-7 px-3 text-xs")}
+                                  >
+                                    {loadingMoreChunks && (
+                                      <Icon name="loader" size="xs" className="session-spinner" />
+                                    )}
+                                    <span>
+                                      {loadingMoreChunks ? t.loadingMore : t.loadMoreChunks}
+                                    </span>
+                                  </button>
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
@@ -1065,6 +1242,21 @@ export function KnowledgeView({
                     </div>
                   );
                 })}
+                {docsHasMore && (
+                  <div className="flex justify-center px-6 py-3.5">
+                    <button
+                      type="button"
+                      disabled={loadingMoreDocs}
+                      onClick={loadMoreDocs}
+                      className={cn(settingsButtonClass, "h-8 px-3.5 text-xs")}
+                    >
+                      {loadingMoreDocs && (
+                        <Icon name="loader" size="xs" className="session-spinner" />
+                      )}
+                      <span>{loadingMoreDocs ? t.loadingMore : t.loadMoreDocs}</span>
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>

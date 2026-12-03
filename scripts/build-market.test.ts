@@ -363,6 +363,21 @@ describe("build-market：生成索引与安装包（ADR 0024 第 6 节）", () =
     expect(() => build()).toThrow("未知的键 value");
   });
 
+  it("渠道插件允许三级入口路径（如 channel/sub/worker.js）作为可加载资源", () => {
+    const root = repo({
+      "plugins/chan/market.yaml": yaml(
+        "channel:\n  runtime: node\n  entry: channel/sub/worker.js\n  auth: qr\n",
+      ),
+      "plugins/chan/channel/sub/worker.js": "console.log('ready');\n",
+    });
+    const built = buildMarket({ root, generatedAt: 1 });
+    expect(built.index.entries[0]?.versions[0]?.channel).toEqual({
+      runtime: "node",
+      entry: "channel/sub/worker.js",
+      auth: "qr",
+    });
+  });
+
   it("图标同样扫描密钥，错误里不回显匹配到的内容", () => {
     const token = `ghp_${"B".repeat(36)}`;
     const root = repo(
