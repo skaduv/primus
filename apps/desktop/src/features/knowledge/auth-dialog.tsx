@@ -157,7 +157,11 @@ export function AuthDialog({
                   <span className="truncate text-sm font-medium text-fg">
                     {authStatus.username ?? authStatus.email ?? td.currentAccount}
                   </span>
-                  <StatusPill tone="success">{t.connected}</StatusPill>
+                  {authStatus.needsRelogin ? (
+                    <StatusPill tone="warning">{t.needsRelogin}</StatusPill>
+                  ) : (
+                    <StatusPill tone="success">{t.connected}</StatusPill>
+                  )}
                 </div>
                 {(authStatus.email || authStatus.tenantName) && (
                   <p className="mt-0.5 truncate text-xs text-muted">
@@ -180,6 +184,13 @@ export function AuthDialog({
               <span>{loggingOut ? td.loggingOut : td.logout}</span>
             </button>
           </div>
+        )}
+
+        {authStatus?.loggedIn && authStatus.needsRelogin && (
+          <SettingsAlert message={t.needsRelogin} className="mt-4" />
+        )}
+        {authStatus?.insecure && (
+          <SettingsAlert tone="neutral" role="status" message={t.insecureNotice} className="mt-4" />
         )}
 
         {authError && <SettingsAlert message={authError} className="mt-4" />}

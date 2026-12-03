@@ -96,7 +96,8 @@ export function KnowledgeView({
     (status: KnowledgeAuthStatus | null) => {
       const pending = pendingRefreshRef.current;
       pendingRefreshRef.current = false;
-      if (status && !status.loggedIn) {
+      // 未登录或登录已过期：不拉列表（必然 401），顶部提示引导打开账号弹窗
+      if (status && (!status.loggedIn || status.needsRelogin)) {
         if (pending) setDialogOpen(true);
         return;
       }
@@ -118,7 +119,7 @@ export function KnowledgeView({
       pendingRefreshRef.current = true;
       return;
     }
-    if (authStatus && !authStatus.loggedIn) {
+    if (authStatus && (!authStatus.loggedIn || authStatus.needsRelogin)) {
       setDialogOpen(true);
       return;
     }
@@ -163,10 +164,31 @@ export function KnowledgeView({
   );
 
   const needsLoginForCreate = authStatus !== null && !authStatus.loggedIn;
+  const needsRelogin = authStatus?.loggedIn === true && authStatus.needsRelogin === true;
   const deletingKb = deletingId !== null;
 
   return (
     <div className="flex flex-col gap-5">
+      {needsRelogin && (
+        <SettingsAlert
+          message={
+            <span className="flex flex-wrap items-center justify-between gap-3">
+              <span>{t.needsRelogin}</span>
+              <button
+                type="button"
+                onClick={() => setDialogOpen(true)}
+                className={cn(settingsButtonClass, "h-7 shrink-0 px-2.5 text-xs")}
+              >
+                <Icon name="log-in" size="xs" />
+                <span>{t.reloginAction}</span>
+              </button>
+            </span>
+          }
+        />
+      )}
+      {authStatus?.insecure && (
+        <SettingsAlert tone="neutral" role="status" message={t.insecureNotice} />
+      )}
       {basesError && (
         <SettingsAlert
           message={

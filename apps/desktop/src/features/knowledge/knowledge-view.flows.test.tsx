@@ -172,6 +172,42 @@ describe("知识库视图：账号与服务地址", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("登录已过期：顶部提示重新登录且不请求列表，点「重新登录」打开账号弹窗并标注过期", async () => {
+    const { knowledgeRequest } = installPlatform({
+      authStatus: async () => status({ email: "alice@example.com", needsRelogin: true }),
+      request: async () => basesPayload("A"),
+    });
+    const view = renderWithSettings();
+    const relogin = await screen.findByRole("button", { name: t.reloginAction });
+    expect(screen.getAllByText(t.needsRelogin).length).toBeGreaterThan(0);
+    expect(knowledgeRequest).not.toHaveBeenCalled();
+    fireEvent.click(relogin);
+    expect(view.onOpenChange).toHaveBeenCalledWith(true);
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getAllByText(t.needsRelogin).length).toBeGreaterThan(0);
+    expect(within(dialog).queryByText(t.connected)).toBeNull();
+  });
+
+  it("http 明文服务：页面顶部与账号弹窗都提示连接未加密；https 时不提示", async () => {
+    installPlatform({
+      authStatus: async () =>
+        status({ email: "alice@example.com", baseUrl: "http://10.0.0.2:8080", insecure: true }),
+      request: async () => basesPayload("A"),
+    });
+    const view = renderWithSettings();
+    await screen.findByRole("button", { name: /A/ });
+    expect(screen.getAllByText(t.insecureNotice)).toHaveLength(1);
+    act(() => view.open());
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(t.insecureNotice)).toBeTruthy();
+    view.unmount();
+
+    installPlatform({ request: async () => basesPayload("B") });
+    renderWithSettings();
+    await screen.findByRole("button", { name: /B/ });
+    expect(screen.queryByText(t.insecureNotice)).toBeNull();
+  });
+
   it("退出登录后清空知识库列表，迟到的旧列表响应不会再写回", async () => {
     let call = 0;
     const late = deferred<unknown>();
