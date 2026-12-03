@@ -245,7 +245,11 @@ body {
 body {
   background: var(--wallpaper);
   color: var(--color-fg);
-  /* 全局使用灰度对称抗锯齿：避免 Windows ClearType 将微软雅黑细横画压成 1px 导致横细发虚及红蓝彩边 */
+  /*
+   * 灰度抗锯齿：仅对 macOS 上的 WebKit / Chromium 生效（关掉亚像素渲染、字形更细更一致）。
+   * Windows（WebView2 / Chromium）会忽略这一属性，ClearType 彩边与细横画问题不受它影响，
+   * Windows 上的清晰度靠字体回落顺序（标准 Microsoft YaHei 优先）与避免亚像素偏移 / 离屏合成层来保证。
+   */
   -webkit-font-smoothing: antialiased;
 }
 
@@ -1233,9 +1237,17 @@ html.page-hidden *::after {
   display: none;
 }
 
-/* 长用户消息折叠时底部渐隐，提示还有更多内容 */
-.user-bubble-collapsed {
-  mask-image: linear-gradient(to bottom, #000 calc(100% - 2.2em), transparent);
+/*
+ * 长用户消息折叠时底部渐隐，提示还有更多内容：用一层与气泡同色的渐变盖层，
+ * 不用 mask-image（会让正文走离屏合成层，非整数缩放下文字发虚）
+ */
+.user-bubble-fade {
+  pointer-events: none;
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  height: 2.2em;
+  background: linear-gradient(to bottom, transparent, var(--color-bubble));
 }
 
 @media (prefers-reduced-motion: reduce) {
