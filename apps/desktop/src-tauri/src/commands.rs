@@ -396,6 +396,17 @@ pub(crate) fn memory_settings_set(
     Ok(settings)
 }
 
+/// 请求 Primind（WeKnora）知识库接口（`/api/v1/*`）；按开关自动附加请求头鉴权凭证。
+#[tauri::command(async)]
+pub(crate) async fn knowledge_request(
+    paths: State<'_, DataPaths>,
+    method: String,
+    path: String,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    crate::knowledge::request(&paths.vault_dir(), &method, &path, body).await
+}
+
 /// 通知与提示音设置（ADR 0023）。文件不存在或无效时为默认值，读取失败时报错。
 #[tauri::command]
 pub(crate) fn notification_settings_get(

@@ -787,3 +787,14 @@ export interface ScheduleInput {
   model: string;
   enabled: boolean;
 }
+
+// ---------- primus-knowledge：Primind（WeKnora）知识库检索 ----------
+
+/** 知识库工具名（primus-knowledge 注册的自定义只读工具） */
+export const KNOWLEDGE_TOOL = "knowledge";
+/** 知识库服务根地址（薄壳传给 Core） */
+export const KNOWLEDGE_BASE_URL_ENV = "PRIMUS_KNOWLEDGE_BASE_URL";
+/** 知识库请求是否启用鉴权头（"1" / "0"，薄壳传给 Core） */
+export const KNOWLEDGE_AUTH_ENV = "PRIMUS_KNOWLEDGE_AUTH";
+/** 鉴权令牌在保险库中的键名 */
+export const KNOWLEDGE_SECRET_ID = "account:token";

@@ -120,6 +120,8 @@ export function createTauriPlatform(): Platform {
     sshClearSecret: (serverId) => call("sshClearSecret", { serverId }),
     usageStats: (query) => call("usageStats", { query }),
     usageHeatmap: (query) => call("usageHeatmap", { query }),
+    knowledgeRequest: (method, path, body) =>
+      call("knowledgeRequest", { method, path, body: body ?? null }),
 
     authStatus: () => call("authStatus"),
     authLogin: () => call("authLogin"),

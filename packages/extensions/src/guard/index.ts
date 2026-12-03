@@ -27,6 +27,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { fileURLToPath } from "node:url";
 import {
   IMAGEGEN_TOOL,
+  KNOWLEDGE_TOOL,
   MEMORY_TOOL,
   SCHEDULE_TOOL,
   SCHEDULES_DIR_ENV,
@@ -410,6 +411,7 @@ export function decide(
   if (call.toolName === SUBAGENT_TOOL) return decideSubagent(mode, call);
   if (WEB_TOOL_NAMES.has(call.toolName)) return "allow";
   if (call.toolName === MEMORY_TOOL) return "allow";
+  if (call.toolName === KNOWLEDGE_TOOL) return "allow";
   // 定时任务（ADR 0030）：只写 App 的定时任务目录且路径不可控，完全访问的任务由工具自己确认
   if (call.toolName === SCHEDULE_TOOL) return "allow";
   const raw = targetPath(call);
@@ -603,6 +605,8 @@ export function decidePlan(
   if (WEB_TOOL_NAMES.has(call.toolName)) return undefined;
   // 跨会话记忆只写 App 的记忆目录（ADR 0029）：交给常规规则（放行）
   if (call.toolName === MEMORY_TOOL) return undefined;
+  // 知识库检索工具只读：交给常规规则（放行）
+  if (call.toolName === KNOWLEDGE_TOOL) return undefined;
   // 远程 SSH（ADR 0027）：计划模式禁止写远程文件与修改类远程命令；只读远程命令与读/列仍需每次确认
   if (call.toolName === SSH_WRITE_TOOL) return "deny";
   if (call.toolName === SSH_EXEC_TOOL) {

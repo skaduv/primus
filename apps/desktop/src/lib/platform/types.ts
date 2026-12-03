@@ -445,6 +445,12 @@ export interface Platform {
   usageStats(query: UsageCallsQuery): Promise<UsageCallsPage>;
   /** 在 SQLite 按范围聚合用量总览和每日模型调用。 */
   usageHeatmap(query: UsageHeatmapQuery): Promise<UsageHeatmapData>;
+  /** 请求 Primind（WeKnora）知识库接口（`/api/v1/*`） */
+  knowledgeRequest(
+    method: "GET" | "POST" | "PUT" | "DELETE",
+    path: string,
+    body?: Record<string, unknown>,
+  ): Promise<unknown>;
 
   /** 账号状态；账号服务接入前恒为未登录 */
   authStatus(): Promise<AuthStatus>;
@@ -895,6 +901,7 @@ export const COMMANDS = {
   sshClearSecret: "ssh_clear_secret",
   usageStats: "usage_stats",
   usageHeatmap: "usage_heatmap",
+  knowledgeRequest: "knowledge_request",
   authStatus: "auth_status",
   authLogin: "auth_login",
   authLogout: "auth_logout",

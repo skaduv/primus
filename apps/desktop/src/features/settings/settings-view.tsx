@@ -17,6 +17,7 @@ import { WindowTitleBar } from "@/components/layout/window-controls";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/glass-tabs";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
+import { KnowledgeView } from "@/features/knowledge/knowledge-view";
 import { ScheduleSettings } from "@/features/schedules/schedule-settings";
 import { strings } from "@/lib/strings";
 import { cn } from "@/lib/utils";
@@ -150,7 +151,9 @@ export function SettingsView() {
   }, []);
 
   const contentWidthClass =
-    group === "usage" || group === "capabilities" ? "max-w-[840px]" : "max-w-[740px]";
+    group === "usage" || group === "capabilities" || group === "knowledge"
+      ? "max-w-[840px]"
+      : "max-w-[740px]";
 
   return (
     <div className="flex h-screen w-screen flex-col gap-2 overflow-hidden px-2 pb-2 text-fg">
@@ -270,6 +273,8 @@ export function SettingsView() {
                 <UsageSettings />
               ) : group === "agent" ? (
                 <AgentSettings />
+              ) : group === "knowledge" ? (
+                <KnowledgeView />
               ) : group === "archived" ? (
                 <ArchivedSettings />
               ) : group === "capabilities" ? (

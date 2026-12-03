@@ -628,6 +628,16 @@ fn apply_core_env(
         .env(
             "PRIMUS_SCHEDULES_DIR",
             crate::schedules::schedules_dir(paths),
+        )
+        // 知识库服务地址与鉴权头开关：primus-knowledge 请求 Primind（WeKnora）接口
+        .env("PRIMUS_KNOWLEDGE_BASE_URL", crate::knowledge::base_url())
+        .env(
+            "PRIMUS_KNOWLEDGE_AUTH",
+            if crate::knowledge::auth_enabled() {
+                "1"
+            } else {
+                "0"
+            },
         );
     // 内置模型/图片/搜索统一经薄壳本地回环代理中转（ADR 0028），真实密钥不离开 Primus.exe
     if let Some(ep) = proxy {
@@ -2195,6 +2205,8 @@ Module.registerHooks({
             "PRIMUS_MEMORY_SETTINGS",
             "PRIMUS_SUBAGENT_SETTINGS",
             "PRIMUS_APP_SETTINGS",
+            "PRIMUS_KNOWLEDGE_BASE_URL",
+            "PRIMUS_KNOWLEDGE_AUTH",
             "PRIMUS_EXE",
             "NODE_OPTIONS",
             "NODE_TLS_REJECT_UNAUTHORIZED",

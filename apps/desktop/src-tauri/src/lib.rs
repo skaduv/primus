@@ -16,6 +16,7 @@ mod fs_watch;
 mod git;
 mod images;
 mod job;
+mod knowledge;
 mod local_proxy;
 mod maintenance;
 mod market;
@@ -559,6 +560,7 @@ pub fn run() {
             commands::web_settings_set,
             commands::memory_settings_get,
             commands::memory_settings_set,
+            commands::knowledge_request,
             commands::notification_settings_get,
             commands::notification_settings_set,
             commands::notification_show,

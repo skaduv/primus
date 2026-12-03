@@ -22,7 +22,7 @@ const NAV_SECTIONS: readonly {
   items: readonly SettingsGroup[];
 }[] = [
   { key: "general", items: ["general", "account", "usage"] },
-  { key: "workspace", items: ["agent", "schedules", "archived", "capabilities"] },
+  { key: "workspace", items: ["agent", "knowledge", "schedules", "archived", "capabilities"] },
   { key: "system", items: ["advanced", "about"] },
 ];
 
@@ -31,6 +31,7 @@ const GROUP_ICONS = {
   account: "user",
   usage: "chart",
   agent: "atom",
+  knowledge: "layers",
   archived: "archive",
   capabilities: "puzzle",
   schedules: "calendar",

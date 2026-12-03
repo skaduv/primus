@@ -69,6 +69,11 @@ export function SessionsSidebar({ width }: { width: number }) {
                 onSelect={() => router.push("/settings/?group=account")}
               />
               <GlassPopoverItem
+                icon={<Icon name="layers" />}
+                label={t.menuKnowledge}
+                onSelect={() => router.push("/settings/?group=knowledge")}
+              />
+              <GlassPopoverItem
                 icon={<Icon name="chart" />}
                 label={t.menuUsage}
                 onSelect={() => router.push("/settings/?group=usage")}

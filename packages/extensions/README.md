@@ -14,6 +14,7 @@
 | `imagegen` | 自定义工具 `generate_image` | 对话内生成图片（ADR 0018） | — |
 | `web` | 自定义工具 `web_search`、`web_fetch`（只读、联网，guard 任何模式放行）；`before_agent_start` | 联网搜索（内置 LangSearch，两把密钥轮流、故障切换）与读取网页（公网 http / https，HTML 转 Markdown，分段与页内查找）；按设置里的“联网”开关（`PRIMUS_WEB_SETTINGS`）每轮增减工具，打开时在系统提示词加当前日期（ADR 0020） | — |
 | `memory` | 自定义工具 `memory`（`list` / `read` / `save` / `delete`，guard 任何模式放行）；`session_start`、`session_compact`、`tool_call`、`before_agent_start` | 跨会话记忆（ADR 0029）：每条一个 Markdown 文件，存 `users/<SID>/memory/global` 与 `memory/workspaces/<wsid>`（闲聊目录只有全局），路径只由扩展拼接并校验，写前脱敏；按设置里的“记忆”开关（`PRIMUS_MEMORY_SETTINGS`）每轮增减工具，打开时在系统提示词加 `<memory>` 索引（会话内冻结、压缩后重算） | — |
+| `knowledge` | 自定义工具 `knowledge`（`list` / `search` / `read`，只读，guard 任何模式放行） | 连接 Primind（WeKnora）知识库服务检索知识库列表、文档与分块内容（按 `PRIMUS_KNOWLEDGE_BASE_URL` 与 `PRIMUS_KNOWLEDGE_AUTH` 请求头开关调用，返回文本转义尖括号并标记为外部来源） | — |
 
 数据格式：`{ "v": 1, "type": "<主题>", "data": { ... } }`，通过 `ctx.ui.setWidget("primus:<主题>", [JSON])` 发送。
 

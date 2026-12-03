@@ -10,7 +10,7 @@
 // - 子 Agent 进程不加载本模块（见 src/index.ts 的 childModules）。
 
 import { readFileSync } from "node:fs";
-import { MEMORY_TOOL, SSH_TOOLS, WEB_TOOLS } from "@primus/protocol";
+import { KNOWLEDGE_TOOL, MEMORY_TOOL, SSH_TOOLS, WEB_TOOLS } from "@primus/protocol";
 import { type PromptOptions, syncActiveTools } from "../web/index.ts";
 import { mcpSecretValues, redactSecrets } from "./redact.ts";
 import {
@@ -146,9 +146,15 @@ const MCP_RESOURCE = new Set([
   "read_mcp_resource",
 ]);
 
-/** 会带入外部内容的工具：联网、MCP、远程 SSH */
+/** 会带入外部内容的工具：联网、知识库、MCP、远程 SSH */
 export function isExternalTool(name: string): boolean {
-  return WEB.has(name) || SSH.has(name) || name.startsWith("mcp__") || MCP_RESOURCE.has(name);
+  return (
+    WEB.has(name) ||
+    name === KNOWLEDGE_TOOL ||
+    SSH.has(name) ||
+    name.startsWith("mcp__") ||
+    MCP_RESOURCE.has(name)
+  );
 }
 
 /** 会话记录里（当前分支）是否调用过外部工具 */

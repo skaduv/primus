@@ -52,6 +52,7 @@ import {
 } from "../types";
 import { createMockCapabilities } from "./capabilities";
 import { MOCK_CHANGED_FILES, mockChangeDiff, mockChanges, mockRevert } from "./checkpoint";
+import { mockKnowledgeRequest } from "./knowledge";
 import { createMockMarket } from "./market";
 import {
   continueScenario,
@@ -1501,6 +1502,7 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
       return buildMockUsageStats(query, now(), sessionRef);
     },
     usageHeatmap: async (query) => buildMockUsageHeatmap(query, now()),
+    knowledgeRequest: (method, path, body) => mockKnowledgeRequest(method, path, body),
 
     authStatus: async () => structuredClone(MOCK_AUTH),
     authLogin: async () => {

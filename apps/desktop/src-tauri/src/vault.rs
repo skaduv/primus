@@ -36,6 +36,9 @@ pub(crate) fn is_valid_id(id: &str) -> bool {
 /// 远程 SSH 服务器密码在保险库中的前缀（ADR 0027）。
 pub(crate) const SSH_SECRET_PREFIX: &str = "ssh:";
 
+/// 统一账号令牌在保险库中的键名（知识库等共享账号服务启用鉴权后读取）。
+pub(crate) const ACCOUNT_TOKEN_ID: &str = "account:token";
+
 /// 远程 SSH 服务器 ID 校验：只允许小写字母、数字与 `-`，长度 1–48（覆盖 UUID 与自定义短 ID）。
 pub(crate) fn is_valid_ssh_id(id: &str) -> bool {
     (1..=48).contains(&id.len())
@@ -50,10 +53,12 @@ pub(crate) fn ssh_secret_id(server_id: &str) -> Option<String> {
     is_valid_ssh_id(&lower).then(|| format!("{SSH_SECRET_PREFIX}{lower}"))
 }
 
-/// `--secret` 模式接受的保险库名字：仅限用户自己的 `provider:<渠道 ID>` 或 `ssh:<服务器 ID>`。
+/// `--secret` 模式接受的保险库名字：仅限用户自己的 `provider:<渠道 ID>`、`ssh:<服务器 ID>` 或 `account:token`。
 pub(crate) fn is_secret_name(name: &str) -> bool {
-    name.strip_prefix(crate::providers::SECRET_PREFIX)
-        .is_some_and(crate::providers::is_valid_id)
+    name == ACCOUNT_TOKEN_ID
+        || name
+            .strip_prefix(crate::providers::SECRET_PREFIX)
+            .is_some_and(crate::providers::is_valid_id)
         || name
             .strip_prefix(SSH_SECRET_PREFIX)
             .is_some_and(is_valid_ssh_id)
@@ -463,7 +468,11 @@ mod tests {
         for bad in ["", "Model", "a b", "a/b", "a\"", &"x".repeat(65)] {
             assert!(!is_valid_id(bad), "{bad:?}");
         }
-        assert!(is_secret_name("provider:ioply") && is_secret_name("provider:my-gw-2"));
+        assert!(
+            is_secret_name("provider:ioply")
+                && is_secret_name("provider:my-gw-2")
+                && is_secret_name(ACCOUNT_TOKEN_ID)
+        );
         for bad in [
             "model-token",
             "provider:",
@@ -528,6 +537,11 @@ mod tests {
             secret_value("ssh:550e8400-e29b-41d4-a716-446655440000"),
             Err(SecretExit::Denied),
             "合法 ssh:<id> 仅对作业内调用方开放"
+        );
+        assert_eq!(
+            secret_value(ACCOUNT_TOKEN_ID),
+            Err(SecretExit::Denied),
+            "account:token 仅对作业内调用方开放"
         );
         assert_eq!(secret_value("ssh:bad id"), Err(SecretExit::NotFound));
         assert_eq!(
