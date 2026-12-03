@@ -29,7 +29,6 @@ const td = t.authDialog;
 export interface KnowledgeViewProps {
   settingsOpen?: boolean;
   onSettingsOpenChange?: (open: boolean) => void;
-  onAuthStatusChange?: (status: KnowledgeAuthStatus) => void;
 }
 
 interface KnowledgeBaseItem {
@@ -124,11 +123,7 @@ function statusMeta(raw: string | undefined): {
   return { label: raw, tone: "neutral" };
 }
 
-export function KnowledgeView({
-  settingsOpen,
-  onSettingsOpenChange,
-  onAuthStatusChange,
-}: KnowledgeViewProps = {}) {
+export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeViewProps = {}) {
   const formId = useId();
   const [internalSettingsOpen, setInternalSettingsOpen] = useState(false);
   const dialogOpen = settingsOpen ?? internalSettingsOpen;
@@ -175,13 +170,9 @@ export function KnowledgeView({
   const chunksReqSeq = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const applyAuthStatus = useCallback(
-    (status: KnowledgeAuthStatus) => {
-      setAuthStatus(status);
-      onAuthStatusChange?.(status);
-    },
-    [onAuthStatusChange],
-  );
+  const applyAuthStatus = useCallback((status: KnowledgeAuthStatus) => {
+    setAuthStatus(status);
+  }, []);
 
   const loadBases = useCallback(async () => {
     const seq = ++basesReqSeq.current;
@@ -333,14 +324,14 @@ export function KnowledgeView({
       .then((p) =>
         p.knowledgeRequest(
           "GET",
-          `/api/v1/chunks/${encodeURIComponent(selectedKbId)}/${encodeURIComponent(docId)}?page=1&page_size=20`,
+          `/api/v1/chunks/${encodeURIComponent(docId)}?page=1&page_size=20`,
         ),
       )
       .then((json) => {
         if (seq !== chunksReqSeq.current) return;
         const list = unwrapList(json).map((c, idx) => ({
           id: str(c.id) ?? `${docId}-${idx}`,
-          index: num(c.chunk_index) ?? num(c.seq) ?? idx,
+          index: num(c.chunk_index) ?? num(c.seq_id) ?? num(c.seq) ?? idx,
           content: str(c.content) ?? str(c.text) ?? "",
         }));
         setChunks(list);
@@ -433,393 +424,333 @@ export function KnowledgeView({
   }, [docs, filterText]);
 
   const busyAuth = submittingLogin || loggingOut;
-  const needsLogin = authStatus !== null && !authStatus.loggedIn;
+
+  const handleRefresh = useCallback(() => {
+    if (authStatus && !authStatus.loggedIn) {
+      setDialogOpen(true);
+      return;
+    }
+    setRefreshTick((n) => n + 1);
+    void loadBases();
+  }, [authStatus, loadBases, setDialogOpen]);
 
   return (
     <div className="flex flex-col gap-5">
-      {checkingAuth ? (
-        <div className="settings-card flex min-h-[320px] flex-col items-center justify-center gap-3 rounded-2xl px-6 py-12 text-sm text-muted">
-          <Icon name="loader" size="md" className="session-spinner text-muted" />
-          <span>{t.loadingBases}</span>
-        </div>
-      ) : needsLogin ? (
-        <div className="settings-card flex flex-col items-center rounded-2xl px-6 py-12 text-center sm:px-10">
-          <span
-            aria-hidden="true"
-            className="grid size-12 place-items-center rounded-2xl bg-black/[0.04] text-fg ring-1 ring-inset ring-black/[0.06] dark:bg-white/[0.07] dark:ring-white/[0.09]"
-          >
-            <Icon name="layers" size="lg" />
-          </span>
-          <h3 className="mt-4 text-lg font-semibold tracking-tight text-fg">{t.unauthTitle}</h3>
-          <p className="mt-2 max-w-md text-sm leading-relaxed text-muted">{t.unauthDescription}</p>
-          <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-            {(
-              [
-                { icon: "folder-open", label: t.unauthFeatures.browse },
-                { icon: "file-text", label: t.unauthFeatures.chunks },
-                { icon: "thinking", label: t.unauthFeatures.rag },
-              ] as const
-            ).map((item) => (
-              <span
-                key={item.label}
-                className="inline-flex items-center gap-1.5 rounded-full bg-black/[0.035] px-3 py-1 text-xs text-muted ring-1 ring-inset ring-black/[0.05] dark:bg-white/[0.055] dark:ring-white/[0.08]"
-              >
-                <Icon name={item.icon} size="xs" className="text-muted" />
-                <span>{item.label}</span>
+      {basesError && (
+        <SettingsAlert
+          message={
+            <span className="flex flex-wrap items-center justify-between gap-3">
+              <span>{basesError}</span>
+              <span className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleRefresh}
+                  className={cn(settingsButtonClass, "h-7 px-2.5 text-xs")}
+                >
+                  <Icon name="refresh" size="xs" />
+                  <span>{t.retry}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDialogOpen(true)}
+                  className={cn(settingsButtonClass, "h-7 px-2.5 text-xs")}
+                >
+                  <Icon name="settings" size="xs" />
+                  <span>{t.settingsAction}</span>
+                </button>
               </span>
-            ))}
-          </div>
-          <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
-            <button
-              type="button"
-              onClick={() => setDialogOpen(true)}
-              className={cn(settingsPrimaryButtonClass, "h-9 px-4")}
-            >
-              <Icon name="key" size="sm" />
-              <span>{t.unauthAction}</span>
-            </button>
-          </div>
-          {authStatus?.baseUrl && (
-            <div className="mt-6 inline-flex items-center gap-1.5 text-xs text-muted">
-              <Icon name="globe" size="xs" className="text-muted" />
-              <span>{t.currentServiceLabel}：</span>
-              <span className="font-mono text-fg">{authStatus.baseUrl}</span>
-            </div>
-          )}
-        </div>
-      ) : (
-        <>
-          {basesError && (
-            <SettingsAlert
-              message={
-                <span className="flex flex-wrap items-center justify-between gap-3">
-                  <span>{basesError}</span>
-                  <span className="flex shrink-0 items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRefreshTick((n) => n + 1);
-                        void loadBases();
-                      }}
-                      className={cn(settingsButtonClass, "h-7 px-2.5 text-xs")}
-                    >
-                      <Icon name="refresh" size="xs" />
-                      <span>{t.retry}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDialogOpen(true)}
-                      className={cn(settingsButtonClass, "h-7 px-2.5 text-xs")}
-                    >
-                      <Icon name="settings" size="xs" />
-                      <span>{t.settingsAction}</span>
-                    </button>
-                  </span>
-                </span>
-              }
-            />
-          )}
+            </span>
+          }
+        />
+      )}
 
-          <div className="settings-card grid min-w-0 grid-cols-1 overflow-hidden rounded-2xl md:grid-cols-[272px_minmax(0,1fr)] md:divide-x md:divide-black/[0.055] dark:md:divide-white/[0.06]">
-            {/* 左栏：知识库导航列表 */}
-            <div className="flex min-w-0 flex-col border-b border-black/[0.055] md:border-b-0 dark:border-white/[0.06]">
-              <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-black/[0.055] bg-black/[0.015] px-4 dark:border-white/[0.06] dark:bg-white/[0.02]">
-                <div className="flex min-w-0 items-center gap-2">
-                  <span className="text-xs font-semibold tracking-wide text-fg">
-                    {t.basesTitle}
-                  </span>
-                  {!loadingBases && (
-                    <span className="rounded-md bg-black/[0.045] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.07]">
-                      {bases.length} {t.baseCountUnit}
+      <div className="settings-card grid min-w-0 grid-cols-1 overflow-hidden rounded-2xl md:grid-cols-[272px_minmax(0,1fr)] md:divide-x md:divide-black/[0.055] dark:md:divide-white/[0.06]">
+        {/* 左栏：知识库导航列表 */}
+        <div className="flex min-w-0 flex-col border-b border-black/[0.055] md:border-b-0 dark:border-white/[0.06]">
+          <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-black/[0.055] bg-black/[0.015] px-4 dark:border-white/[0.06] dark:bg-white/[0.02]">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="text-xs font-semibold tracking-wide text-fg">{t.basesTitle}</span>
+              {!checkingAuth && !loadingBases && (
+                <span className="rounded-md bg-black/[0.045] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.07]">
+                  {bases.length} {t.baseCountUnit}
+                </span>
+              )}
+            </div>
+            <Tooltip content={t.refresh}>
+              <button
+                type="button"
+                aria-label={t.refresh}
+                disabled={checkingAuth || loadingBases}
+                onClick={handleRefresh}
+                className={settingsIconButtonClass}
+              >
+                <Icon
+                  name={checkingAuth || loadingBases ? "loader" : "refresh"}
+                  size="sm"
+                  className={cn((checkingAuth || loadingBases) && "session-spinner")}
+                />
+              </button>
+            </Tooltip>
+          </div>
+
+          <div className="scroll-thin flex min-h-[240px] flex-1 flex-col gap-1 overflow-y-auto p-2 md:max-h-[560px] md:min-h-[420px]">
+            {(checkingAuth || loadingBases) && bases.length === 0 ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2.5 px-4 py-10 text-sm text-muted">
+                <Icon name="loader" size="sm" className="session-spinner text-muted" />
+                <span>{t.loadingBases}</span>
+              </div>
+            ) : bases.length === 0 ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-1.5 px-4 py-10 text-center">
+                <span
+                  aria-hidden="true"
+                  className="grid size-10 place-items-center rounded-xl bg-black/[0.04] text-muted ring-1 ring-inset ring-black/[0.05] dark:bg-white/[0.06] dark:ring-white/[0.08]"
+                >
+                  <Icon name="layers" size="md" />
+                </span>
+                <p className="mt-1 text-sm font-medium text-fg">{t.emptyBases}</p>
+                <p className="text-xs leading-relaxed text-muted">{t.emptyBasesHint}</p>
+              </div>
+            ) : (
+              bases.map((kb) => {
+                const active = kb.id === selectedKbId;
+                return (
+                  <button
+                    key={kb.id}
+                    type="button"
+                    aria-current={active ? "true" : undefined}
+                    onClick={() => setSelectedKbId(kb.id)}
+                    className={cn(
+                      "group flex w-full cursor-pointer items-start gap-2.5 rounded-xl px-3 py-2.5 text-left transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/45",
+                      active
+                        ? "bg-black/[0.055] ring-1 ring-inset ring-black/[0.06] dark:bg-white/[0.09] dark:ring-white/[0.09]"
+                        : "hover:bg-black/[0.025] dark:hover:bg-white/[0.04]",
+                    )}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg ring-1 ring-inset transition-colors duration-150",
+                        active
+                          ? "bg-surface text-fg ring-black/[0.07] dark:bg-white/[0.1] dark:ring-white/[0.12]"
+                          : "bg-black/[0.035] text-muted ring-black/[0.04] dark:bg-white/[0.05] dark:ring-white/[0.06]",
+                      )}
+                    >
+                      <Icon name={active ? "folder-open" : "folder"} size="xs" />
                     </span>
-                  )}
-                </div>
-                <Tooltip content={t.refresh}>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-center justify-between gap-2">
+                        <span className="truncate text-sm font-medium text-fg">{kb.name}</span>
+                        {kb.docCount !== undefined && (
+                          <span className="shrink-0 rounded-md bg-black/[0.045] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.07]">
+                            {kb.docCount}
+                          </span>
+                        )}
+                      </span>
+                      {kb.description && (
+                        <span className="mt-0.5 line-clamp-2 block text-xs leading-relaxed text-muted">
+                          {kb.description}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        {/* 右栏：文档列表与切片内容 */}
+        <div className="flex min-w-0 flex-col">
+          <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-black/[0.055] bg-black/[0.015] px-4 dark:border-white/[0.06] dark:bg-white/[0.02]">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="truncate text-xs font-semibold tracking-wide text-fg">
+                {selectedKb ? selectedKb.name : t.docsTitle}
+              </span>
+              {selectedKb && !loadingDocs && (
+                <span className="shrink-0 rounded-md bg-black/[0.045] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.07]">
+                  {docs.length} {t.docCountUnit}
+                </span>
+              )}
+            </div>
+
+            {selectedKb && (
+              <div className="relative flex w-40 shrink-0 items-center sm:w-52">
+                <span className="pointer-events-none absolute left-2.5 flex text-muted">
+                  <Icon name="search" size="xs" />
+                </span>
+                <input
+                  type="text"
+                  value={filterText}
+                  onChange={(e) => setFilterText(e.target.value)}
+                  placeholder={t.searchDocsPlaceholder}
+                  aria-label={t.searchDocsPlaceholder}
+                  className={cn(settingsInputClass, "h-7 py-1 pr-7 pl-7 text-xs")}
+                />
+                {filterText && (
                   <button
                     type="button"
-                    aria-label={t.refresh}
-                    disabled={loadingBases}
-                    onClick={() => {
-                      setRefreshTick((n) => n + 1);
-                      void loadBases();
-                    }}
-                    className={settingsIconButtonClass}
+                    aria-label={t.clearSearch}
+                    onClick={() => setFilterText("")}
+                    className="absolute right-1.5 grid size-5 cursor-pointer place-items-center rounded text-muted hover:bg-hover hover:text-fg"
                   >
-                    <Icon
-                      name={loadingBases ? "loader" : "refresh"}
-                      size="sm"
-                      className={cn(loadingBases && "session-spinner")}
-                    />
+                    <Icon name="x" size="2xs" />
                   </button>
-                </Tooltip>
+                )}
               </div>
+            )}
+          </div>
 
-              <div className="scroll-thin flex min-h-[240px] flex-1 flex-col gap-1 overflow-y-auto p-2 md:max-h-[560px] md:min-h-[420px]">
-                {loadingBases && bases.length === 0 ? (
-                  <div className="flex flex-1 flex-col items-center justify-center gap-2.5 px-4 py-10 text-sm text-muted">
+          {selectedKb?.description && (
+            <p className="border-b border-black/[0.045] px-4 py-2.5 text-xs leading-relaxed text-muted dark:border-white/[0.05]">
+              {selectedKb.description}
+            </p>
+          )}
+
+          <div className="scroll-thin flex min-h-[300px] flex-1 flex-col overflow-y-auto md:max-h-[560px] md:min-h-[420px]">
+            {!selectedKb ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 py-12 text-center">
+                <span
+                  aria-hidden="true"
+                  className="grid size-10 place-items-center rounded-xl bg-black/[0.04] text-muted ring-1 ring-inset ring-black/[0.05] dark:bg-white/[0.06] dark:ring-white/[0.08]"
+                >
+                  <Icon name="file-text" size="md" />
+                </span>
+                <p className="text-sm text-muted">{t.selectBaseHint}</p>
+              </div>
+            ) : (
+              <>
+                {docsError && (
+                  <div className="p-4">
+                    <SettingsAlert message={docsError} />
+                  </div>
+                )}
+
+                {loadingDocs ? (
+                  <div className="flex flex-1 items-center justify-center gap-2 px-4 py-12 text-sm text-muted">
                     <Icon name="loader" size="sm" className="session-spinner text-muted" />
-                    <span>{t.loadingBases}</span>
+                    <span>{t.loadingDocs}</span>
                   </div>
-                ) : bases.length === 0 ? (
-                  <div className="flex flex-1 flex-col items-center justify-center gap-1.5 px-4 py-10 text-center">
+                ) : filteredDocs.length === 0 ? (
+                  <div className="flex flex-1 flex-col items-center justify-center gap-1.5 px-6 py-12 text-center">
                     <span
                       aria-hidden="true"
                       className="grid size-10 place-items-center rounded-xl bg-black/[0.04] text-muted ring-1 ring-inset ring-black/[0.05] dark:bg-white/[0.06] dark:ring-white/[0.08]"
                     >
-                      <Icon name="layers" size="md" />
+                      <Icon name={docs.length === 0 ? "file-text" : "search"} size="md" />
                     </span>
-                    <p className="mt-1 text-sm font-medium text-fg">{t.emptyBases}</p>
-                    <p className="text-xs leading-relaxed text-muted">{t.emptyBasesHint}</p>
+                    <p className="mt-1 text-sm font-medium text-fg">
+                      {docs.length === 0 ? t.emptyDocs : t.emptyFilteredDocs}
+                    </p>
+                    {docs.length === 0 && (
+                      <p className="text-xs leading-relaxed text-muted">{t.emptyDocsHint}</p>
+                    )}
                   </div>
                 ) : (
-                  bases.map((kb) => {
-                    const active = kb.id === selectedKbId;
-                    return (
-                      <button
-                        key={kb.id}
-                        type="button"
-                        aria-current={active ? "true" : undefined}
-                        onClick={() => setSelectedKbId(kb.id)}
-                        className={cn(
-                          "group flex w-full cursor-pointer items-start gap-2.5 rounded-xl px-3 py-2.5 text-left transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/45",
-                          active
-                            ? "bg-black/[0.055] ring-1 ring-inset ring-black/[0.06] dark:bg-white/[0.09] dark:ring-white/[0.09]"
-                            : "hover:bg-black/[0.025] dark:hover:bg-white/[0.04]",
-                        )}
-                      >
-                        <span
-                          aria-hidden="true"
-                          className={cn(
-                            "mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg ring-1 ring-inset transition-colors duration-150",
-                            active
-                              ? "bg-surface text-fg ring-black/[0.07] dark:bg-white/[0.1] dark:ring-white/[0.12]"
-                              : "bg-black/[0.035] text-muted ring-black/[0.04] dark:bg-white/[0.05] dark:ring-white/[0.06]",
-                          )}
-                        >
-                          <Icon name={active ? "folder-open" : "folder"} size="xs" />
-                        </span>
-                        <span className="min-w-0 flex-1">
-                          <span className="flex items-center justify-between gap-2">
-                            <span className="truncate text-sm font-medium text-fg">{kb.name}</span>
-                            {kb.docCount !== undefined && (
-                              <span className="shrink-0 rounded-md bg-black/[0.045] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.07]">
-                                {kb.docCount}
-                              </span>
+                  <div className="divide-y divide-black/[0.05] dark:divide-white/[0.06]">
+                    {filteredDocs.map((doc) => {
+                      const open = expandedDocId === doc.id;
+                      const meta = statusMeta(doc.status);
+                      const sizeLabel = formatBytes(doc.fileSize);
+                      return (
+                        <div key={doc.id} className="flex flex-col">
+                          <button
+                            type="button"
+                            aria-expanded={open}
+                            onClick={() => toggleDocChunks(doc.id)}
+                            className={cn(
+                              "flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/45",
+                              open
+                                ? "bg-black/[0.025] dark:bg-white/[0.04]"
+                                : "hover:bg-black/[0.02] dark:hover:bg-white/[0.03]",
                             )}
-                          </span>
-                          {kb.description && (
-                            <span className="mt-0.5 line-clamp-2 block text-xs leading-relaxed text-muted">
-                              {kb.description}
+                          >
+                            <span className="flex min-w-0 flex-1 items-center gap-2.5">
+                              <FileIcon name={fileIconForName(doc.title)} size="sm" />
+                              <span className="min-w-0 flex-1 truncate text-sm font-medium text-fg">
+                                {doc.title}
+                              </span>
                             </span>
-                          )}
-                        </span>
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            </div>
+                            <span className="flex shrink-0 items-center gap-2.5">
+                              {sizeLabel && (
+                                <span className="text-xs text-muted tabular-nums">{sizeLabel}</span>
+                              )}
+                              {meta && <StatusPill tone={meta.tone}>{meta.label}</StatusPill>}
+                              <Icon
+                                name={open ? "chevron-down" : "chevron-right"}
+                                size="sm"
+                                className="text-muted"
+                              />
+                            </span>
+                          </button>
 
-            {/* 右栏：文档列表与切片内容 */}
-            <div className="flex min-w-0 flex-col">
-              <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-black/[0.055] bg-black/[0.015] px-4 dark:border-white/[0.06] dark:bg-white/[0.02]">
-                <div className="flex min-w-0 items-center gap-2">
-                  <span className="truncate text-xs font-semibold tracking-wide text-fg">
-                    {selectedKb ? selectedKb.name : t.docsTitle}
-                  </span>
-                  {selectedKb && !loadingDocs && (
-                    <span className="shrink-0 rounded-md bg-black/[0.045] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.07]">
-                      {docs.length} {t.docCountUnit}
-                    </span>
-                  )}
-                </div>
-
-                {selectedKb && (
-                  <div className="relative flex w-40 shrink-0 items-center sm:w-52">
-                    <span className="pointer-events-none absolute left-2.5 flex text-muted">
-                      <Icon name="search" size="xs" />
-                    </span>
-                    <input
-                      type="text"
-                      value={filterText}
-                      onChange={(e) => setFilterText(e.target.value)}
-                      placeholder={t.searchDocsPlaceholder}
-                      aria-label={t.searchDocsPlaceholder}
-                      className={cn(settingsInputClass, "h-7 py-1 pr-7 pl-7 text-xs")}
-                    />
-                    {filterText && (
-                      <button
-                        type="button"
-                        aria-label={t.clearSearch}
-                        onClick={() => setFilterText("")}
-                        className="absolute right-1.5 grid size-5 cursor-pointer place-items-center rounded text-muted hover:bg-hover hover:text-fg"
-                      >
-                        <Icon name="x" size="2xs" />
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {selectedKb?.description && (
-                <p className="border-b border-black/[0.045] px-4 py-2.5 text-xs leading-relaxed text-muted dark:border-white/[0.05]">
-                  {selectedKb.description}
-                </p>
-              )}
-
-              <div className="scroll-thin flex min-h-[300px] flex-1 flex-col overflow-y-auto md:max-h-[560px] md:min-h-[420px]">
-                {!selectedKb ? (
-                  <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 py-12 text-center">
-                    <span
-                      aria-hidden="true"
-                      className="grid size-10 place-items-center rounded-xl bg-black/[0.04] text-muted ring-1 ring-inset ring-black/[0.05] dark:bg-white/[0.06] dark:ring-white/[0.08]"
-                    >
-                      <Icon name="file-text" size="md" />
-                    </span>
-                    <p className="text-sm text-muted">{t.selectBaseHint}</p>
-                  </div>
-                ) : (
-                  <>
-                    {docsError && (
-                      <div className="p-4">
-                        <SettingsAlert message={docsError} />
-                      </div>
-                    )}
-
-                    {loadingDocs ? (
-                      <div className="flex flex-1 items-center justify-center gap-2 px-4 py-12 text-sm text-muted">
-                        <Icon name="loader" size="sm" className="session-spinner text-muted" />
-                        <span>{t.loadingDocs}</span>
-                      </div>
-                    ) : filteredDocs.length === 0 ? (
-                      <div className="flex flex-1 flex-col items-center justify-center gap-1.5 px-6 py-12 text-center">
-                        <span
-                          aria-hidden="true"
-                          className="grid size-10 place-items-center rounded-xl bg-black/[0.04] text-muted ring-1 ring-inset ring-black/[0.05] dark:bg-white/[0.06] dark:ring-white/[0.08]"
-                        >
-                          <Icon name={docs.length === 0 ? "file-text" : "search"} size="md" />
-                        </span>
-                        <p className="mt-1 text-sm font-medium text-fg">
-                          {docs.length === 0 ? t.emptyDocs : t.emptyFilteredDocs}
-                        </p>
-                        {docs.length === 0 && (
-                          <p className="text-xs leading-relaxed text-muted">{t.emptyDocsHint}</p>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="divide-y divide-black/[0.05] dark:divide-white/[0.06]">
-                        {filteredDocs.map((doc) => {
-                          const open = expandedDocId === doc.id;
-                          const meta = statusMeta(doc.status);
-                          const sizeLabel = formatBytes(doc.fileSize);
-                          return (
-                            <div key={doc.id} className="flex flex-col">
-                              <button
-                                type="button"
-                                aria-expanded={open}
-                                onClick={() => toggleDocChunks(doc.id)}
-                                className={cn(
-                                  "flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/45",
-                                  open
-                                    ? "bg-black/[0.025] dark:bg-white/[0.04]"
-                                    : "hover:bg-black/[0.02] dark:hover:bg-white/[0.03]",
-                                )}
-                              >
-                                <span className="flex min-w-0 flex-1 items-center gap-2.5">
-                                  <FileIcon name={fileIconForName(doc.title)} size="sm" />
-                                  <span className="min-w-0 flex-1 truncate text-sm font-medium text-fg">
-                                    {doc.title}
-                                  </span>
-                                </span>
-                                <span className="flex shrink-0 items-center gap-2.5">
-                                  {sizeLabel && (
-                                    <span className="text-xs text-muted tabular-nums">
-                                      {sizeLabel}
-                                    </span>
-                                  )}
-                                  {meta && <StatusPill tone={meta.tone}>{meta.label}</StatusPill>}
+                          {open && (
+                            <div className="border-t border-black/[0.045] bg-black/[0.018] px-4 py-3.5 dark:border-white/[0.05] dark:bg-white/[0.025]">
+                              {loadingChunks ? (
+                                <div className="flex items-center gap-2 py-3 text-xs text-muted">
                                   <Icon
-                                    name={open ? "chevron-down" : "chevron-right"}
-                                    size="sm"
-                                    className="text-muted"
+                                    name="loader"
+                                    size="xs"
+                                    className="session-spinner text-muted"
                                   />
-                                </span>
-                              </button>
-
-                              {open && (
-                                <div className="border-t border-black/[0.045] bg-black/[0.018] px-4 py-3.5 dark:border-white/[0.05] dark:bg-white/[0.025]">
-                                  {loadingChunks ? (
-                                    <div className="flex items-center gap-2 py-3 text-xs text-muted">
-                                      <Icon
-                                        name="loader"
-                                        size="xs"
-                                        className="session-spinner text-muted"
-                                      />
-                                      <span>{t.loadingChunks}</span>
-                                    </div>
-                                  ) : chunksError ? (
-                                    <SettingsAlert message={chunksError} />
-                                  ) : chunks.length === 0 ? (
-                                    <p className="py-2 text-xs text-muted">{t.emptyChunks}</p>
-                                  ) : (
-                                    <div className="scroll-thin flex max-h-80 flex-col gap-2.5 overflow-y-auto pr-1">
-                                      {chunks.map((c) => {
-                                        const copied = copiedChunkId === c.id;
-                                        return (
-                                          <div
-                                            key={c.id}
-                                            className="rounded-xl bg-surface p-3.5 ring-1 ring-inset ring-black/[0.06] dark:bg-white/[0.045] dark:ring-white/[0.08]"
-                                          >
-                                            <div className="mb-1.5 flex items-center justify-between gap-2">
-                                              <span className="rounded-md bg-black/[0.04] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.07]">
-                                                {t.chunkLabel} #{c.index}
-                                              </span>
-                                              <Tooltip
-                                                content={copied ? t.copiedChunk : t.copyChunk}
-                                              >
-                                                <button
-                                                  type="button"
-                                                  aria-label={t.copyChunk}
-                                                  onClick={() => handleCopyChunk(c)}
-                                                  className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 text-2xs text-muted transition-colors hover:bg-hover hover:text-fg"
-                                                >
-                                                  <Icon
-                                                    name={copied ? "check" : "copy"}
-                                                    size="xs"
-                                                    className={
-                                                      copied ? "text-success" : "text-muted"
-                                                    }
-                                                  />
-                                                  {copied && (
-                                                    <span className="text-success">
-                                                      {t.copiedChunk}
-                                                    </span>
-                                                  )}
-                                                </button>
-                                              </Tooltip>
-                                            </div>
-                                            <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-fg">
-                                              {c.content}
-                                            </p>
-                                          </div>
-                                        );
-                                      })}
-                                    </div>
-                                  )}
+                                  <span>{t.loadingChunks}</span>
+                                </div>
+                              ) : chunksError ? (
+                                <SettingsAlert message={chunksError} />
+                              ) : chunks.length === 0 ? (
+                                <p className="py-2 text-xs text-muted">{t.emptyChunks}</p>
+                              ) : (
+                                <div className="scroll-thin flex max-h-80 flex-col gap-2.5 overflow-y-auto pr-1">
+                                  {chunks.map((c) => {
+                                    const copied = copiedChunkId === c.id;
+                                    return (
+                                      <div
+                                        key={c.id}
+                                        className="rounded-xl bg-surface p-3.5 ring-1 ring-inset ring-black/[0.06] dark:bg-white/[0.045] dark:ring-white/[0.08]"
+                                      >
+                                        <div className="mb-1.5 flex items-center justify-between gap-2">
+                                          <span className="rounded-md bg-black/[0.04] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.07]">
+                                            {t.chunkLabel} #{c.index}
+                                          </span>
+                                          <Tooltip content={copied ? t.copiedChunk : t.copyChunk}>
+                                            <button
+                                              type="button"
+                                              aria-label={t.copyChunk}
+                                              onClick={() => handleCopyChunk(c)}
+                                              className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 text-2xs text-muted transition-colors hover:bg-hover hover:text-fg"
+                                            >
+                                              <Icon
+                                                name={copied ? "check" : "copy"}
+                                                size="xs"
+                                                className={copied ? "text-success" : "text-muted"}
+                                              />
+                                              {copied && (
+                                                <span className="text-success">
+                                                  {t.copiedChunk}
+                                                </span>
+                                              )}
+                                            </button>
+                                          </Tooltip>
+                                        </div>
+                                        <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-fg">
+                                          {c.content}
+                                        </p>
+                                      </div>
+                                    );
+                                  })}
                                 </div>
                               )}
                             </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
                 )}
-              </div>
-            </div>
+              </>
+            )}
           </div>
-        </>
-      )}
+        </div>
+      </div>
 
       {/* 右上角「设置」按钮打开的知识库账号配置弹窗 */}
       <GlassDialog

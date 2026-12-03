@@ -57,7 +57,7 @@ describe("知识库视图", () => {
     });
   });
 
-  it("未登录时展示引导页，可在设置弹窗中输入账号密码登录并自动加载知识库", async () => {
+  it("未登录时直接展示干净的知识库工作台空态，可在设置弹窗中输入账号密码登录并自动加载", async () => {
     let loggedIn = false;
     const statusOf = (): KnowledgeAuthStatus => ({
       loggedIn,
@@ -89,12 +89,20 @@ describe("知识库视图", () => {
       knowledgeRequest,
     } as unknown as Platform);
 
-    render(<KnowledgeView />);
+    const onOpenChange = vi.fn();
+    const { rerender } = render(
+      <KnowledgeView settingsOpen={false} onSettingsOpenChange={onOpenChange} />,
+    );
 
-    expect(await screen.findByText(t.unauthTitle)).toBeTruthy();
+    expect(await screen.findByText(t.emptyBases)).toBeTruthy();
+    expect(screen.getByText(t.selectBaseHint)).toBeTruthy();
     expect(knowledgeRequest).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: t.unauthAction }));
+    const closeDialog = (next: boolean) => {
+      onOpenChange(next);
+      rerender(<KnowledgeView settingsOpen={next} onSettingsOpenChange={closeDialog} />);
+    };
+    rerender(<KnowledgeView settingsOpen={true} onSettingsOpenChange={closeDialog} />);
     fireEvent.change(await screen.findByLabelText(td.emailLabel), {
       target: { value: "alice@example.com" },
     });
@@ -108,6 +116,7 @@ describe("知识库视图", () => {
         email: "alice@example.com",
         password: "pass-123",
       });
+      expect(onOpenChange).toHaveBeenCalledWith(false);
     });
     expect(await screen.findByRole("button", { name: /产品知识库/ })).toBeTruthy();
     expect(await screen.findByText("快速上手.md")).toBeTruthy();

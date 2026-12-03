@@ -1724,17 +1724,6 @@ export const strings = {
     copyChunk: "复制分块内容",
     copiedChunk: "已复制",
     connected: "已连接",
-    disconnected: "未登录",
-    unauthTitle: "连接 Primind 知识库",
-    unauthDescription:
-      "配置您的 Primind（WeKnora）账号后，即可在此浏览知识库文档与分块原文，AI 对话也将自动获得知识库检索能力。",
-    unauthAction: "配置账号并登录",
-    unauthFeatures: {
-      browse: "目录与文档预览",
-      chunks: "切片原文查阅",
-      rag: "对话中自动检索引用",
-    },
-    currentServiceLabel: "服务地址",
     authDialog: {
       title: "知识库账号设置",
       description:

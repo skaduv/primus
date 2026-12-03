@@ -164,9 +164,9 @@ export async function mockKnowledgeRequest(
     return { success: true, data: structuredClone(list) };
   }
 
-  const chunksMatch = /^\/api\/v1\/chunks\/([^/]+)\/([^/]+)$/.exec(route);
-  if (method === "GET" && chunksMatch?.[2]) {
-    const docId = decodeURIComponent(chunksMatch[2]);
+  const chunksMatch = /^\/api\/v1\/chunks\/([^/]+)$/.exec(route);
+  if (method === "GET" && chunksMatch?.[1]) {
+    const docId = decodeURIComponent(chunksMatch[1]);
     return { success: true, data: structuredClone(MOCK_CHUNKS[docId] ?? []) };
   }
 

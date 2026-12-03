@@ -127,7 +127,8 @@ describe("primus-knowledge 知识库工具", () => {
     expect(res.content[0]?.text).toContain("第一段正文");
     expect(readToken).toHaveBeenCalledWith("C:\\Primus\\Primus.exe", "account:token");
 
-    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const [calledUrl, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(calledUrl).toBe("http://kb.example.test/api/v1/chunks/doc-1?page=1&page_size=10");
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer jwt-unified-token");
   });
 

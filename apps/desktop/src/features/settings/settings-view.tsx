@@ -19,7 +19,6 @@ import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { KnowledgeView } from "@/features/knowledge/knowledge-view";
 import { ScheduleSettings } from "@/features/schedules/schedule-settings";
-import type { KnowledgeAuthStatus } from "@/lib/platform";
 import { strings } from "@/lib/strings";
 import { cn } from "@/lib/utils";
 import { type ThemeMode, useAppearanceStore } from "@/stores/appearance-store";
@@ -32,7 +31,7 @@ import { AgentSettings } from "./agent-settings";
 import { ArchivedSettings } from "./archived-settings";
 import { CapabilitySettings } from "./capability-settings";
 import { GROUPS, type SettingsGroup, SettingsNavList } from "./settings-nav";
-import { Row, Section, SettingsAlert, StatusPill, settingsButtonClass } from "./settings-section";
+import { Row, Section, SettingsAlert, settingsButtonClass } from "./settings-section";
 import { UsageSettings } from "./usage-settings";
 
 const t = strings.settings;
@@ -135,7 +134,6 @@ export function SettingsView() {
   const [group, setGroup] = useState<SettingsGroup>("general");
   const [scrolled, setScrolled] = useState(false);
   const [knowledgeSettingsOpen, setKnowledgeSettingsOpen] = useState(false);
-  const [knowledgeAuth, setKnowledgeAuth] = useState<KnowledgeAuthStatus | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   // 静态导出没有服务端：在客户端读查询参数选中分组（不用 useSearchParams，免去 Suspense 边界）
   useEffect(() => {
@@ -262,21 +260,7 @@ export function SettingsView() {
                   </div>
                 )}
                 {group === "knowledge" && (
-                  <div className="flex shrink-0 items-center gap-2.5">
-                    {knowledgeAuth && (
-                      <StatusPill
-                        tone={knowledgeAuth.loggedIn ? "success" : "neutral"}
-                        className="max-w-[200px]"
-                      >
-                        <span className="truncate">
-                          {knowledgeAuth.loggedIn
-                            ? (knowledgeAuth.username ??
-                              knowledgeAuth.email ??
-                              strings.knowledge.connected)
-                            : strings.knowledge.disconnected}
-                        </span>
-                      </StatusPill>
-                    )}
+                  <div className="flex shrink-0 items-center">
                     <button
                       type="button"
                       aria-label={strings.knowledge.settingsAriaLabel}
@@ -309,7 +293,6 @@ export function SettingsView() {
                 <KnowledgeView
                   settingsOpen={knowledgeSettingsOpen}
                   onSettingsOpenChange={setKnowledgeSettingsOpen}
-                  onAuthStatusChange={setKnowledgeAuth}
                 />
               ) : group === "archived" ? (
                 <ArchivedSettings />

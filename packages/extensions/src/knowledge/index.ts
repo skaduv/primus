@@ -500,30 +500,32 @@ export function createKnowledge(deps: KnowledgeDeps = defaultDeps()) {
         case "read": {
           const kbId = str(params.kb_id);
           const knowledgeId = str(params.knowledge_id);
-          if (!kbId || !knowledgeId) return fail("read 需要同时提供 kb_id 与 knowledge_id");
+          if (!knowledgeId) return fail("read 需要提供 knowledge_id");
           const qs = new URLSearchParams({
             page: String(page),
             page_size: String(DEFAULT_CHUNK_PAGE_SIZE),
           });
-          const encodedKbId = safeSegment(kbId, "kb_id");
           const encodedDocId = safeSegment(knowledgeId, "knowledge_id");
           const json = await apiCall(
             "GET",
-            `/api/v1/chunks/${encodedKbId}/${encodedDocId}?${qs.toString()}`,
+            `/api/v1/chunks/${encodedDocId}?${qs.toString()}`,
             undefined,
             signal,
           );
           const chunks = unwrapArray(json);
           if (chunks.length === 0) {
             return ok(`文档 ${knowledgeId} 第 ${page} 页没有更多分块。`, {
-              kbId,
+              ...(kbId ? { kbId } : {}),
               knowledgeId,
               count: 0,
             });
           }
           const blocks = chunks.map((c, idx) => {
             const seq =
-              num(c.chunk_index) ?? num(c.seq) ?? (page - 1) * DEFAULT_CHUNK_PAGE_SIZE + idx;
+              num(c.chunk_index) ??
+              num(c.seq_id) ??
+              num(c.seq) ??
+              (page - 1) * DEFAULT_CHUNK_PAGE_SIZE + idx;
             const content = str(c.content) ?? str(c.text) ?? "";
             return `### Chunk #${seq}\n${escapeAngle(content)}`;
           });
@@ -532,7 +534,7 @@ export function createKnowledge(deps: KnowledgeDeps = defaultDeps()) {
             MAX_OUTPUT_BYTES,
           );
           return ok(out.text, {
-            kbId,
+            ...(kbId ? { kbId } : {}),
             knowledgeId,
             page,
             count: chunks.length,
