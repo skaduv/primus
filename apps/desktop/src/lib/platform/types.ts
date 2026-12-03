@@ -601,9 +601,9 @@ export interface Platform {
   marketInstall(kind: MarketKind, name: string, version: string): Promise<MarketInstalled>;
   /**
    * 卸载市场安装的条目：删目录；MCP 同时删掉 env.json 里它的值（`mcp.json` 条目由前端先删）。
-   * MCP 的目录已不在时只清 env.json，视为成功
+   * MCP 的目录已不在时只清 env.json，视为成功。渠道插件卸载成功但本机渠道数据未能清除时返回警告文本
    */
-  marketUninstall(kind: MarketKind, name: string): Promise<void>;
+  marketUninstall(kind: MarketKind, name: string): Promise<string | null | undefined>;
   /** 市场安装的条目（含 `mcp.json` 里目录已丢失的 MCP，`missing`） */
   marketInstalledList(): Promise<MarketInstalled[]>;
   /** 启停市场装的插件，下一次拉起 Core 时生效 */
@@ -616,8 +616,8 @@ export interface Platform {
   channelAuthInput(name: string, code: string): Promise<void>;
   /** 断开渠道插件连接并清除本机凭据 */
   channelDisconnect(name: string): Promise<void>;
-  /** 订阅渠道连接状态推送 */
-  channelWatch(onChange: (status: ChannelStatus) => void): Promise<void>;
+  /** 订阅渠道连接状态推送（可多处同时订阅），返回退订函数；不再需要时（如组件卸载）必须调用 */
+  channelWatch(onChange: (status: ChannelStatus) => void): Promise<() => void>;
   /** 市场 MCP 保存的环境变量（`<用户根>\app\market\env.json`，明文）；没有时为空对象 */
   marketEnvGet(name: string): Promise<Record<string, string>>;
   /** 整体替换市场 MCP 保存的环境变量（明文保存在本机）；空对象删除记录 */

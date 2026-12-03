@@ -72,11 +72,14 @@ export function PluginChannelPanel({
   const [error, setError] = useState("");
   const [working, setWorking] = useState(false);
   const actionSeqRef = useRef(0);
+  // 收到的 watch 事件计数：connect() 返回期间已有推送时，以推送为准（推送更新、不被旧的 connecting 覆盖）
+  const watchEventsRef = useRef(0);
 
   useEffect(() => {
     void reloadKey;
     let active = true;
     let sawWatchEvent = false;
+    let unsubscribe: (() => void) | null = null;
     const startSeq = actionSeqRef.current;
     setError("");
     setStatusLoadFailed(false);
@@ -94,14 +97,21 @@ export function PluginChannelPanel({
 
       let watchError = "";
       try {
-        await p.channelWatch((next) => {
+        const off = await p.channelWatch((next) => {
           if (active && next.plugin === inst.name) {
             sawWatchEvent = true;
+            watchEventsRef.current += 1;
             setStatusLoadFailed(false);
             setStatus(next);
             if (next.state !== "error") setError("");
           }
         });
+        // 订阅返回前组件已卸载或重新加载：立即退订，避免泄漏订阅
+        if (!active) {
+          off();
+          return;
+        }
+        unsubscribe = off;
       } catch (e) {
         if (!active) return;
         watchError = e instanceof Error ? e.message : tp.channelActionFailed;
@@ -126,6 +136,8 @@ export function PluginChannelPanel({
     })();
     return () => {
       active = false;
+      unsubscribe?.();
+      unsubscribe = null;
     };
   }, [inst.name, reloadKey]);
 
@@ -153,8 +165,10 @@ export function PluginChannelPanel({
       setPin("");
       try {
         const p = await getPlatform();
+        const eventsBefore = watchEventsRef.current;
         const next = await p.channelConnect(inst.name);
-        setStatus(next);
+        // 等待期间已推送过更新的状态（如二维码）时不再用返回的 connecting 覆盖
+        if (watchEventsRef.current === eventsBefore) setStatus(next);
       } catch (e) {
         setError(e instanceof Error ? e.message : tp.channelActionFailed);
       } finally {

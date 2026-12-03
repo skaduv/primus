@@ -130,10 +130,10 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
   );
   const env = new Map(Object.entries(structuredClone(options.env ?? {})));
   const channelStates = new Map<string, ChannelStatus>();
-  let channelListener: ((status: ChannelStatus) => void) | null = null;
+  const channelListeners = new Set<(status: ChannelStatus) => void>();
   const setChannelStatus = (status: ChannelStatus) => {
     channelStates.set(status.plugin, status);
-    channelListener?.(structuredClone(status));
+    for (const listener of [...channelListeners]) listener(structuredClone(status));
   };
   let cached: string | null = null;
   let installSeq = 0;
@@ -250,6 +250,7 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
         throw new PlatformError(strings.settings.market.mcp.notInstalled.replace("{name}", name));
       }
       installed.delete(name);
+      return null;
     },
     marketPluginSetEnabled: async (name, enabled) => {
       const had = installed.get(name);
@@ -285,7 +286,12 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
       setChannelStatus({ plugin: name, state: "disconnected" });
     },
     channelWatch: async (onChange) => {
-      channelListener = onChange;
+      // 每次订阅包一层，同一回调订阅两次也能分别退订
+      const listener = (status: ChannelStatus) => onChange(status);
+      channelListeners.add(listener);
+      return () => {
+        channelListeners.delete(listener);
+      };
     },
     marketEnvGet: async (name) => structuredClone(env.get(name) ?? {}),
     marketEnvSet: async (name, values) => {

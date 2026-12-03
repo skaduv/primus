@@ -2165,23 +2165,8 @@ pub(crate) async fn market_install(
                     }
                 },
             );
-            match &res {
-                Ok(entry) if entry.record.channel.is_some() && entry.enabled == Some(true) => {
-                    channels.start_if_saved(&app, &name);
-                }
-                Err(_) if disconnected => {
-                    let still_usable = crate::market::installed(&dirs).into_iter().any(|e| {
-                        e.record.kind == "plugin"
-                            && e.record.name == name
-                            && e.record.channel.is_some()
-                            && e.enabled == Some(true)
-                            && !e.broken
-                    });
-                    if still_usable {
-                        channels.start_if_saved(&app, &name);
-                    }
-                }
-                _ => {}
+            if crate::market::plugin::channel_should_resume(&dirs, &name, &res, disconnected) {
+                channels.start_if_saved(&app, &name);
             }
             res
         } else {
@@ -2194,7 +2179,8 @@ pub(crate) async fn market_install(
 }
 
 /// 卸载市场安装的条目（只删带匹配 `install.json` 的目录）；MCP 同时删掉 `env.json` 里它的值
-/// （它在 `mcp.json` 里的条目由前端先删）。
+/// （它在 `mcp.json` 里的条目由前端先删）。卸载已成功但渠道数据没能清除时返回警告文本
+/// （下次启动时会再清理没有对应插件的渠道数据目录），否则返回 `null`。
 #[tauri::command(async)]
 pub(crate) fn market_uninstall(
     app: tauri::AppHandle,
@@ -2203,17 +2189,21 @@ pub(crate) fn market_uninstall(
     channels: State<'_, Arc<crate::channels::ChannelHost>>,
     kind: String,
     name: String,
-) -> Result<(), CapabilityError> {
+) -> Result<Option<String>, CapabilityError> {
     let dirs = crate::market::MarketDirs::new(&paths);
     if kind == "plugin" {
         let _ = channels.disconnect(&app, &name, false);
         crate::market::uninstall_plugin(&dirs, &model_config, &name)?;
         if let Err(e) = channels.clear_data(&name) {
             eprintln!("[channels] 卸载后清理 {name} 数据目录失败：{e}");
+            return Ok(Some(format!(
+                "插件已卸载，但本机渠道数据（含登录凭据）未能清除：{e}。下次启动乾元时会再次尝试清除。"
+            )));
         }
-        return Ok(());
+        return Ok(None);
     }
-    Ok(crate::market::uninstall(&dirs, &kind, &name)?)
+    crate::market::uninstall(&dirs, &kind, &name)?;
+    Ok(None)
 }
 
 /// 市场安装的条目（带 `install.json` 的目录，以及 `mcp.json` 里目录已丢失的 MCP）。
@@ -2238,12 +2228,12 @@ pub(crate) fn market_plugin_set_enabled(
         let _ = channels.disconnect(&app, &name, false);
     }
     let dirs = crate::market::MarketDirs::new(&paths);
-    Ok(crate::market::plugin::set_enabled(
-        &dirs,
-        &model_config,
-        &name,
-        enabled,
-    )?)
+    let entry = crate::market::plugin::set_enabled(&dirs, &model_config, &name, enabled)?;
+    // 重新启用渠道插件时恢复已保存凭据的连接（没有凭据时什么也不做）
+    if enabled && entry.record.channel.is_some() && !entry.broken {
+        channels.start_if_saved(&app, &name);
+    }
+    Ok(entry)
 }
 
 /// 查询某个渠道插件当前的连接状态（ADR 0031）。
@@ -2285,15 +2275,25 @@ pub(crate) fn channel_disconnect(
     channels.disconnect(&app, &name, true).map_err(Into::into)
 }
 
-/// 订阅渠道连接状态变化（二维码、扫码确认、在线、过期、错误）。
+/// 订阅渠道连接状态变化（二维码、扫码确认、在线、过期、错误），返回订阅 ID；可同时有多个订阅者，
+/// 不再需要时用 `channel_unwatch` 退订。
 #[tauri::command]
 pub(crate) fn channel_watch(
     channels: State<'_, Arc<crate::channels::ChannelHost>>,
     on_event: Channel<crate::channels::ChannelStatus>,
-) {
-    channels.set_listener(move |status| {
+) -> u64 {
+    channels.subscribe(move |status| {
         let _ = on_event.send(status);
-    });
+    })
+}
+
+/// 退订 `channel_watch`；订阅已不存在时返回 `false`。
+#[tauri::command]
+pub(crate) fn channel_unwatch(
+    channels: State<'_, Arc<crate::channels::ChannelHost>>,
+    id: u64,
+) -> bool {
+    channels.unsubscribe(id)
 }
 
 /// 读取市场 MCP 保存的环境变量（`<用户根>/app/market/env.json`，明文）。

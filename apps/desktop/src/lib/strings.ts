@@ -1302,6 +1302,7 @@ export const strings = {
         channelDisconnected: "未连接",
         channelDisabledHint: "先启用插件，再扫码连接。",
         channelActionFailed: "渠道操作失败，请重试。",
+        uninstallDataLeft: "插件已卸载，但本机渠道数据未能清除",
       },
       mcp: {
         envTitle: "环境变量",

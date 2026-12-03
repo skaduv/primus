@@ -38,6 +38,7 @@ describe("PluginChannelPanel", () => {
       ...base,
       channelWatch: vi.fn(async (cb: (s: ChannelStatus) => void) => {
         watchers.push(cb);
+        return () => {};
       }),
     };
     setPlatformForTesting(platform);
@@ -197,6 +198,7 @@ describe("PluginChannelPanel", () => {
       ...base,
       channelWatch: vi.fn(async (cb: (s: ChannelStatus) => void) => {
         watchers.push(cb);
+        return () => {};
       }),
       channelStatus: vi.fn(
         () =>
@@ -224,5 +226,90 @@ describe("PluginChannelPanel", () => {
     resolveStatus({ plugin: "weixin", state: "disconnected" });
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.getByRole("status").textContent).toContain("live…01");
+  });
+
+  it("unsubscribes from channel status on unmount, including a watch that resolves late", async () => {
+    const base = {
+      ...createMockPlatform(),
+      ...createMockMarket({ installed: [WEIXIN_INSTALLED] }),
+    };
+    const off = vi.fn();
+    setPlatformForTesting({ ...base, channelWatch: vi.fn(async () => off) });
+    const { unmount } = render(
+      <PluginChannelPanel inst={WEIXIN_INSTALLED} disabled={false} run={async (_n, fn) => fn()} />,
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain(tp.channelDisconnected),
+    );
+    expect(off).not.toHaveBeenCalled();
+    unmount();
+    expect(off).toHaveBeenCalledTimes(1);
+
+    // 订阅尚未返回就卸载：返回后立即退订
+    let resolveWatch!: (off: () => void) => void;
+    const lateOff = vi.fn();
+    setPlatformForTesting({
+      ...base,
+      channelWatch: vi.fn(
+        () =>
+          new Promise<() => void>((resolve) => {
+            resolveWatch = resolve;
+          }),
+      ),
+    });
+    const late = render(
+      <PluginChannelPanel inst={WEIXIN_INSTALLED} disabled={false} run={async (_n, fn) => fn()} />,
+    );
+    await waitFor(() => expect(resolveWatch).toBeTypeOf("function"));
+    late.unmount();
+    resolveWatch(lateOff);
+    await waitFor(() => expect(lateOff).toHaveBeenCalledTimes(1));
+  });
+
+  it("keeps a QR pushed by watch while connect() is pending instead of the returned connecting", async () => {
+    const watchers: ((s: ChannelStatus) => void)[] = [];
+    const base = {
+      ...createMockPlatform(),
+      ...createMockMarket({ installed: [WEIXIN_INSTALLED] }),
+    };
+    setPlatformForTesting({
+      ...base,
+      channelWatch: vi.fn(async (cb: (s: ChannelStatus) => void) => {
+        watchers.push(cb);
+        return () => {};
+      }),
+      channelConnect: vi.fn(async (): Promise<ChannelStatus> => {
+        for (const cb of watchers)
+          cb({ plugin: "weixin", state: "qr", qrUrl: "https://weixin.qq.com/x/race" });
+        return { plugin: "weixin", state: "connecting" };
+      }),
+    });
+    render(
+      <PluginChannelPanel inst={WEIXIN_INSTALLED} disabled={false} run={async (_n, fn) => fn()} />,
+    );
+    await waitFor(() => expect(watchers).toHaveLength(1));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain(tp.channelDisconnected),
+    );
+    fireEvent.click(screen.getByRole("button", { name: tp.channelConnect }));
+    await waitFor(() => expect(screen.getByRole("img", { name: tp.channelQrPrompt })).toBeTruthy());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByRole("status").textContent).toContain(tp.channelQrPrompt);
+    expect(screen.getByRole("status").textContent).not.toContain(tp.channelConnecting);
+  });
+
+  it("mock market supports several channel subscribers with independent unsubscribe", async () => {
+    const market = createMockMarket({ installed: [WEIXIN_INSTALLED] });
+    const a: string[] = [];
+    const b: string[] = [];
+    const offA = await market.channelWatch((s) => a.push(s.state));
+    const offB = await market.channelWatch((s) => b.push(s.state));
+    await market.channelConnect("weixin");
+    offA();
+    await market.channelDisconnect("weixin");
+    offB();
+    await market.channelConnect("weixin");
+    expect(a).toEqual(["qr"]);
+    expect(b).toEqual(["qr", "disconnected"]);
   });
 });

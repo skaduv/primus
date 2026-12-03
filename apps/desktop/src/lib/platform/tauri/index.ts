@@ -236,10 +236,18 @@ export function createTauriPlatform(): Platform {
     channelConnect: (name) => call("channelConnect", { name }),
     channelAuthInput: (name, code) => call("channelAuthInput", { name, code }),
     channelDisconnect: (name) => call("channelDisconnect", { name }),
-    channelWatch: (onChange) => {
+    channelWatch: async (onChange) => {
       const channel = new Channel<ChannelStatus>();
       channel.onmessage = onChange;
-      return call("channelWatch", { onEvent: channel });
+      const id = await call<number>("channelWatch", { onEvent: channel });
+      let subscribed = true;
+      return () => {
+        if (!subscribed) return;
+        subscribed = false;
+        channel.onmessage = () => {};
+        // 退订不是 Platform 方法（只随 channelWatch 返回），直接调用薄壳命令；失败时薄壳端订阅会随窗口销毁
+        void invoke("channel_unwatch", { id }).catch(() => {});
+      };
     },
     marketEnvGet: (name) => call("marketEnvGet", { name }),
     marketEnvSet: (name, values) => call("marketEnvSet", { name, values }),
