@@ -83,6 +83,7 @@ fn is_resource(parts: &[String]) -> bool {
                 && ((rest.len() == 1 && (file.ends_with(".ts") || file.ends_with(".js")))
                     || (rest.len() == 2 && matches!(file.as_str(), "index.ts" | "index.js")))
         }
+        "channel" => (rest.len() == 1 || rest.len() == 2) && file.ends_with(".js"),
         "skills" if rest.len() > 1 => file == "SKILL.md",
         "skills" | "prompts" => file.ends_with(".md"),
         "themes" => file.ends_with(".json"),
@@ -183,6 +184,7 @@ pub(super) fn fill_enabled(dirs: &MarketDirs, entries: &mut [InstalledEntry]) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn install_plugin(
     dirs: &MarketDirs,
     config: &ModelConfigState,
@@ -190,6 +192,18 @@ pub(crate) fn install_plugin(
     version: &str,
     located: &Located,
     data: &[u8],
+) -> Result<InstalledEntry, MarketError> {
+    install_plugin_with_hook(dirs, config, name, version, located, data, || {})
+}
+
+pub(crate) fn install_plugin_with_hook(
+    dirs: &MarketDirs,
+    config: &ModelConfigState,
+    name: &str,
+    version: &str,
+    located: &Located,
+    data: &[u8],
+    before_replace: impl FnOnce(),
 ) -> Result<InstalledEntry, MarketError> {
     check_kind(KIND, name)?;
     config.with_market_plugin_settings(|core| {
@@ -209,6 +223,7 @@ pub(crate) fn install_plugin(
             // 先确认旧备份可被清除，避免文件损坏或超限时先替换了插件目录。
             super::mcp::env_check(dirs, name, &Default::default())?;
         }
+        before_replace();
         let mut entry = install::install(dirs, KIND, name, version, located, data)?;
         if clear_saved_credentials {
             // 连接契约已改变；旧 API Key 只属于旧端点，不能随新版本继续保留。
@@ -229,6 +244,27 @@ pub(crate) fn install_plugin(
         fill_enabled(dirs, std::slice::from_mut(&mut entry));
         Ok(entry)
     })
+}
+
+/// 渠道插件安装（升级）之后是否恢复后台连接（ADR 0031）：
+/// - 安装成功：新版本是渠道插件、已启用且文件完整时恢复；
+/// - 安装失败且安装钩子已断开旧连接：旧版本仍完整、已启用时恢复，避免一次失败的升级让渠道一直离线；
+/// - 安装失败但没断开过：什么也不用做。
+pub(crate) fn channel_should_resume(
+    dirs: &MarketDirs,
+    name: &str,
+    result: &Result<InstalledEntry, MarketError>,
+    disconnected: bool,
+) -> bool {
+    let usable =
+        |e: &InstalledEntry| e.record.channel.is_some() && e.enabled == Some(true) && !e.broken;
+    match result {
+        Ok(entry) => usable(entry),
+        Err(_) if disconnected => installed(dirs)
+            .iter()
+            .any(|e| e.record.kind == KIND && e.record.name == name && usable(e)),
+        Err(_) => false,
+    }
 }
 
 pub(crate) fn set_enabled(

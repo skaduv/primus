@@ -10,6 +10,7 @@ import { Tooltip } from "@/components/ui/tooltip";
 import { fileIconForName } from "@/features/chat/file-ref";
 import type { DirListing } from "@/lib/platform/types";
 import { strings } from "@/lib/strings";
+import { fillTemplate } from "@/lib/template";
 import { cn } from "@/lib/utils";
 import { breadcrumbs, formatModified, formatSize, joinPath, parentPath } from "./preview-model";
 
@@ -46,9 +47,10 @@ export function DirView({
 
   const shown = listing.entries.length;
   const truncatedText = listing.truncated
-    ? (listing.total >= DIR_SCAN_LIMIT ? t.truncatedMore : t.truncated)
-        .replace("{shown}", String(shown))
-        .replace("{total}", String(listing.total))
+    ? fillTemplate(listing.total >= DIR_SCAN_LIMIT ? t.truncatedMore : t.truncated, {
+        shown: String(shown),
+        total: String(listing.total),
+      })
     : null;
 
   return (
@@ -156,7 +158,7 @@ export function DirView({
       </div>
 
       <div className="flex min-h-7 shrink-0 flex-wrap items-center gap-x-3 border-border border-t px-3 py-1 text-2xs text-muted">
-        <span>{t.count.replace("{n}", String(entries.length))}</span>
+        <span>{fillTemplate(t.count, { n: String(entries.length) })}</span>
         {truncatedText && <span>{truncatedText}</span>}
       </div>
     </div>

@@ -396,6 +396,42 @@ pub(crate) fn memory_settings_set(
     Ok(settings)
 }
 
+/// 请求 Primind（WeKnora）知识库接口（`/api/v1/*`）；按开关自动附加请求头鉴权凭证并在 401 时自动刷新。
+#[tauri::command(async)]
+pub(crate) async fn knowledge_request(
+    paths: State<'_, DataPaths>,
+    method: String,
+    path: String,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    crate::knowledge::request(&paths, &method, &path, body).await
+}
+
+/// 读取知识库账号登录状态与当前服务地址（不返回密码与令牌）。
+#[tauri::command]
+pub(crate) fn knowledge_auth_status(
+    paths: State<'_, DataPaths>,
+) -> crate::knowledge::KnowledgeAuthStatus {
+    crate::knowledge::auth_status(&paths)
+}
+
+/// 使用 Primind（WeKnora）账号密码登录，令牌加密存入 DPAPI 保险库。
+#[tauri::command(async)]
+pub(crate) async fn knowledge_auth_login(
+    paths: State<'_, DataPaths>,
+    input: crate::knowledge::KnowledgeLoginInput,
+) -> Result<crate::knowledge::KnowledgeAuthStatus, String> {
+    crate::knowledge::auth_login(&paths, input).await
+}
+
+/// 退出知识库账号并清除保险库中的访问与刷新令牌。
+#[tauri::command(async)]
+pub(crate) async fn knowledge_auth_logout(
+    paths: State<'_, DataPaths>,
+) -> Result<crate::knowledge::KnowledgeAuthStatus, String> {
+    crate::knowledge::auth_logout(&paths).await
+}
+
 /// 通知与提示音设置（ADR 0023）。文件不存在或无效时为默认值，读取失败时报错。
 #[tauri::command]
 pub(crate) fn notification_settings_get(
@@ -2112,14 +2148,27 @@ pub(crate) async fn market_install(
     }
     tauri::async_runtime::spawn_blocking(move || {
         if kind == "plugin" {
-            crate::market::install_plugin(
+            let channels = app.state::<Arc<crate::channels::ChannelHost>>();
+            let was_running = channels.is_running(&name);
+            let mut disconnected = false;
+            let res = crate::market::plugin::install_plugin_with_hook(
                 &dirs,
                 &app.state::<ModelConfigState>(),
                 &name,
                 &version,
                 &located,
                 &data,
-            )
+                || {
+                    if was_running {
+                        let _ = channels.disconnect(&app, &name, false);
+                        disconnected = true;
+                    }
+                },
+            );
+            if crate::market::plugin::channel_should_resume(&dirs, &name, &res, disconnected) {
+                channels.start_if_saved(&app, &name);
+            }
+            res
         } else {
             crate::market::install(&dirs, &kind, &name, &version, &located, &data)
         }
@@ -2130,23 +2179,31 @@ pub(crate) async fn market_install(
 }
 
 /// 卸载市场安装的条目（只删带匹配 `install.json` 的目录）；MCP 同时删掉 `env.json` 里它的值
-/// （它在 `mcp.json` 里的条目由前端先删）。
+/// （它在 `mcp.json` 里的条目由前端先删）。卸载已成功但渠道数据没能清除时返回警告文本
+/// （下次启动时会再清理没有对应插件的渠道数据目录），否则返回 `null`。
 #[tauri::command(async)]
 pub(crate) fn market_uninstall(
+    app: tauri::AppHandle,
     paths: State<'_, DataPaths>,
     model_config: State<'_, ModelConfigState>,
+    channels: State<'_, Arc<crate::channels::ChannelHost>>,
     kind: String,
     name: String,
-) -> Result<(), CapabilityError> {
+) -> Result<Option<String>, CapabilityError> {
     let dirs = crate::market::MarketDirs::new(&paths);
     if kind == "plugin" {
-        return Ok(crate::market::uninstall_plugin(
-            &dirs,
-            &model_config,
-            &name,
-        )?);
+        let _ = channels.disconnect(&app, &name, false);
+        crate::market::uninstall_plugin(&dirs, &model_config, &name)?;
+        if let Err(e) = channels.clear_data(&name) {
+            eprintln!("[channels] 卸载后清理 {name} 数据目录失败：{e}");
+            return Ok(Some(format!(
+                "插件已卸载，但本机渠道数据（含登录凭据）未能清除：{e}。下次启动乾元时会再次尝试清除。"
+            )));
+        }
+        return Ok(None);
     }
-    Ok(crate::market::uninstall(&dirs, &kind, &name)?)
+    crate::market::uninstall(&dirs, &kind, &name)?;
+    Ok(None)
 }
 
 /// 市场安装的条目（带 `install.json` 的目录，以及 `mcp.json` 里目录已丢失的 MCP）。
@@ -2157,21 +2214,86 @@ pub(crate) fn market_installed_list(
     crate::market::installed(&crate::market::MarketDirs::new(&paths))
 }
 
-/// 启停已安装的独立插件，只影响新启动的 Core 进程。
+/// 启停已安装的独立插件，只影响新启动的 Core 进程；停用渠道插件时先停止其后台连接。
 #[tauri::command(async)]
 pub(crate) fn market_plugin_set_enabled(
+    app: tauri::AppHandle,
     paths: State<'_, DataPaths>,
     model_config: State<'_, ModelConfigState>,
+    channels: State<'_, Arc<crate::channels::ChannelHost>>,
     name: String,
     enabled: bool,
 ) -> Result<crate::market::InstalledEntry, CapabilityError> {
+    if !enabled {
+        let _ = channels.disconnect(&app, &name, false);
+    }
     let dirs = crate::market::MarketDirs::new(&paths);
-    Ok(crate::market::plugin::set_enabled(
-        &dirs,
-        &model_config,
-        &name,
-        enabled,
-    )?)
+    let entry = crate::market::plugin::set_enabled(&dirs, &model_config, &name, enabled)?;
+    // 重新启用渠道插件时恢复已保存凭据的连接（没有凭据时什么也不做）
+    if enabled && entry.record.channel.is_some() && !entry.broken {
+        channels.start_if_saved(&app, &name);
+    }
+    Ok(entry)
+}
+
+/// 查询某个渠道插件当前的连接状态（ADR 0031）。
+#[tauri::command]
+pub(crate) fn channel_status(
+    channels: State<'_, Arc<crate::channels::ChannelHost>>,
+    name: String,
+) -> crate::channels::ChannelStatus {
+    channels.status(&name)
+}
+
+/// 开始连接渠道插件（拉起渠道进程并发起扫码登录）。
+#[tauri::command(async)]
+pub(crate) fn channel_connect(
+    app: tauri::AppHandle,
+    channels: State<'_, Arc<crate::channels::ChannelHost>>,
+    name: String,
+) -> Result<crate::channels::ChannelStatus, CapabilityError> {
+    channels.connect(&app, &name).map_err(Into::into)
+}
+
+/// 提交手机端验证码（风控触发 `need_pin` 时）。
+#[tauri::command(async)]
+pub(crate) fn channel_auth_input(
+    channels: State<'_, Arc<crate::channels::ChannelHost>>,
+    name: String,
+    code: String,
+) -> Result<(), CapabilityError> {
+    channels.auth_input(&name, &code).map_err(Into::into)
+}
+
+/// 断开渠道插件连接并清除本机明文凭据与状态。
+#[tauri::command(async)]
+pub(crate) fn channel_disconnect(
+    app: tauri::AppHandle,
+    channels: State<'_, Arc<crate::channels::ChannelHost>>,
+    name: String,
+) -> Result<(), CapabilityError> {
+    channels.disconnect(&app, &name, true).map_err(Into::into)
+}
+
+/// 订阅渠道连接状态变化（二维码、扫码确认、在线、过期、错误），返回订阅 ID；可同时有多个订阅者，
+/// 不再需要时用 `channel_unwatch` 退订。
+#[tauri::command]
+pub(crate) fn channel_watch(
+    channels: State<'_, Arc<crate::channels::ChannelHost>>,
+    on_event: Channel<crate::channels::ChannelStatus>,
+) -> u64 {
+    channels.subscribe(move |status| {
+        let _ = on_event.send(status);
+    })
+}
+
+/// 退订 `channel_watch`；订阅已不存在时返回 `false`。
+#[tauri::command]
+pub(crate) fn channel_unwatch(
+    channels: State<'_, Arc<crate::channels::ChannelHost>>,
+    id: u64,
+) -> bool {
+    channels.unsubscribe(id)
 }
 
 /// 读取市场 MCP 保存的环境变量（`<用户根>/app/market/env.json`，明文）。

@@ -23,6 +23,7 @@ import {
 import { showPreview } from "@/features/files/preview-store";
 import { getPlatform } from "@/lib/platform";
 import { strings } from "@/lib/strings";
+import { fillTemplate } from "@/lib/template";
 import { cn } from "@/lib/utils";
 import { COPIED_MS } from "./copy-button";
 import { resolveFileRefPath } from "./file-ref";
@@ -111,15 +112,14 @@ export function useFileRefActions(): {
   const resolve = (el: HTMLElement): string | null => {
     const name = el.dataset.name ?? "";
     const path = resolveFileRefPath(el.dataset.path ?? "", base);
-    if (!path)
-      showNotice(el, (base ? t.unresolved : t.noWorkspace).replace("{name}", name), "error");
+    if (!path) showNotice(el, fillTemplate(base ? t.unresolved : t.noWorkspace, { name }), "error");
     return path;
   };
 
   const fail = (el: HTMLElement) => (e: unknown) =>
     showNotice(
       el,
-      t.openFailed.replace("{name}", el.dataset.name ?? "").replace("{reason}", reasonOf(e)),
+      fillTemplate(t.openFailed, { name: el.dataset.name ?? "", reason: reasonOf(e) }),
       "error",
     );
 
@@ -131,7 +131,7 @@ export function useFileRefActions(): {
       .then((platform) => platform.openPath(path))
       .then((outcome) => {
         if (outcome === "revealed")
-          showNotice(el, t.revealed.replace("{name}", el.dataset.name ?? ""), "info");
+          showNotice(el, fillTemplate(t.revealed, { name: el.dataset.name ?? "" }), "info");
       }, fail(el));
   };
 

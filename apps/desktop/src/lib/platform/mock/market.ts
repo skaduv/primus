@@ -3,9 +3,16 @@
 // 名字含 `tampered` 的条目模拟安装包 SHA-256 不符（code `integrity`）、`offline` 时第一次读取就以 code `network`
 // 拒绝、之后读取返回缓存并带上原因；卸载 MCP 同时删掉 env.json 里它的值。
 
-import { type MarketIndex, pluginConnectionContract, pluginConnector } from "@primus/protocol";
+import {
+  type MarketIndex,
+  pluginChannel,
+  pluginConnectionContract,
+  pluginConnector,
+} from "@primus/protocol";
+import { fillTemplate } from "@/lib/template";
 import { strings } from "../../strings";
 import {
+  type ChannelStatus,
   MARKET_INTEGRITY,
   MARKET_NETWORK,
   MARKET_UNSUPPORTED,
@@ -27,6 +34,11 @@ type MarketMethods = Pick<
   | "marketUninstall"
   | "marketInstalledList"
   | "marketPluginSetEnabled"
+  | "channelStatus"
+  | "channelConnect"
+  | "channelAuthInput"
+  | "channelDisconnect"
+  | "channelWatch"
   | "marketEnvGet"
   | "marketEnvSet"
   | "marketConfigMark"
@@ -118,6 +130,12 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
     (options.installed ?? []).map((e) => [e.name, structuredClone(e)]),
   );
   const env = new Map(Object.entries(structuredClone(options.env ?? {})));
+  const channelStates = new Map<string, ChannelStatus>();
+  const channelListeners = new Set<(status: ChannelStatus) => void>();
+  const setChannelStatus = (status: ChannelStatus) => {
+    channelStates.set(status.plugin, status);
+    for (const listener of [...channelListeners]) listener(structuredClone(status));
+  };
   let cached: string | null = null;
   let installSeq = 0;
   let fetchedAt = 0;
@@ -147,7 +165,11 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
         .find((e) => e.kind === kind && e.name === name)
         ?.versions.find((v) => v.version === version);
       const connector = kind === "plugin" ? pluginConnector(advertised?.mcp) : null;
-      if (kind === "plugin" && advertised?.mcp && !connector)
+      const channel = kind === "plugin" ? pluginChannel(advertised?.channel) : null;
+      if (
+        kind === "plugin" &&
+        ((advertised?.mcp && !connector) || (advertised?.channel && !channel))
+      )
         throw new PlatformError(strings.settings.market.statusHint.unsupported, MARKET_UNSUPPORTED);
       const caseConflict = [...installed.values()].find(
         (item) =>
@@ -193,6 +215,7 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
             owner: (keep && old?.connector?.owner) || entry.installId,
           };
         }
+        if (channel) entry.channel = channel;
       }
       if (kind === "mcp") {
         const old = installed.get(name);
@@ -219,27 +242,64 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
     marketUninstall: async (kind, name) => {
       const had = installed.get(name);
       if (kind === "mcp" || (kind === "plugin" && had?.connector)) env.delete(name);
+      if (kind === "plugin" && had?.channel) {
+        setChannelStatus({ plugin: name, state: "disconnected" });
+      }
       if (!had || had.kind !== kind || had.missing) {
         if (had?.kind === kind) installed.delete(name);
         if (kind === "mcp") return;
-        throw new PlatformError(strings.settings.market.mcp.notInstalled.replace("{name}", name));
+        throw new PlatformError(fillTemplate(strings.settings.market.mcp.notInstalled, { name }));
       }
       installed.delete(name);
+      return null;
     },
     marketPluginSetEnabled: async (name, enabled) => {
       const had = installed.get(name);
       if (had?.kind !== "plugin" || (enabled && had.broken))
         throw new PlatformError(strings.settings.market.plugin.toggleFailed);
+      if (!enabled && had.channel) {
+        setChannelStatus({ plugin: name, state: "disconnected" });
+      }
       const next = { ...had, enabled };
       installed.set(name, next);
       return structuredClone(next);
+    },
+    channelStatus: async (name) =>
+      structuredClone(channelStates.get(name) ?? { plugin: name, state: "disconnected" }),
+    channelConnect: async (name) => {
+      const had = installed.get(name);
+      if (had?.kind !== "plugin" || !had.channel || !had.enabled || had.broken) {
+        throw new PlatformError(strings.settings.market.plugin.changed);
+      }
+      const qr: ChannelStatus = {
+        plugin: name,
+        state: "qr",
+        qrUrl: `https://weixin.qq.com/x/primus-mock-${name}`,
+      };
+      setChannelStatus(qr);
+      return structuredClone(qr);
+    },
+    channelAuthInput: async (name, code) => {
+      if (!code.trim()) throw new PlatformError("验证码无效");
+      setChannelStatus({ plugin: name, state: "connected", account: "mock@im.bot" });
+    },
+    channelDisconnect: async (name) => {
+      setChannelStatus({ plugin: name, state: "disconnected" });
+    },
+    channelWatch: async (onChange) => {
+      // 每次订阅包一层，同一回调订阅两次也能分别退订
+      const listener = (status: ChannelStatus) => onChange(status);
+      channelListeners.add(listener);
+      return () => {
+        channelListeners.delete(listener);
+      };
     },
     marketEnvGet: async (name) => structuredClone(env.get(name) ?? {}),
     marketEnvSet: async (name, values) => {
       const tm = strings.settings.market.mcp;
       for (const k of Object.keys(values))
         if (k === "__proto__" || !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(k))
-          throw new PlatformError(tm.invalidEnvName.replace("{name}", k));
+          throw new PlatformError(fillTemplate(tm.invalidEnvName, { name: k }));
       if (Object.keys(values).length) env.set(name, structuredClone(values));
       else env.delete(name);
     },
@@ -247,15 +307,15 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
       const tm = strings.settings.market.mcp;
       for (const [k, v] of Object.entries(values)) {
         if (k === "__proto__" || !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(k))
-          throw new PlatformError(tm.invalidEnvName.replace("{name}", k));
+          throw new PlatformError(fillTemplate(tm.invalidEnvName, { name: k }));
         if (new TextEncoder().encode(v).length > 32 * 1024 || v.includes("\0"))
-          throw new PlatformError(tm.invalidEnvValue.replace("{name}", k));
+          throw new PlatformError(fillTemplate(tm.invalidEnvValue, { name: k }));
       }
     },
     marketConfigMark: async (name, installId, pending) => {
       const had = installed.get(name);
       if (!had || had.missing || had.kind !== "mcp" || !installId || had.installId !== installId)
-        throw new PlatformError(strings.settings.market.mcp.installChanged.replace("{name}", name));
+        throw new PlatformError(fillTemplate(strings.settings.market.mcp.installChanged, { name }));
       const {
         configPending: _pending,
         configEnvOnly: _envOnly,

@@ -54,6 +54,8 @@ import {
   MARKET_PACKAGE_LIMITS,
   parseMarketIndex,
   parseSemVer,
+  pluginChannel,
+  pluginChannelContract,
   pluginConnector,
   versionPackages,
 } from "../packages/protocol/src/market.ts";
@@ -99,7 +101,7 @@ const SKILL_YAML_KEYS = new Set([
   "changelog",
   "icon",
 ]);
-const PLUGIN_YAML_KEYS = new Set([...SKILL_YAML_KEYS, "mcp"]);
+const PLUGIN_YAML_KEYS = new Set([...SKILL_YAML_KEYS, "mcp", "channel"]);
 
 /** MCP market.yaml 在技能之外的已知键 */
 const MCP_YAML_KEYS = new Set([
@@ -498,7 +500,7 @@ function readSkill(root, name, errors) {
   return { entry, version, packages: [{ arch: null, files: packed }], icon, readme: common.readme };
 }
 
-/** Core 约定目录自动发现；独立插件不使用自定义 package.json 入口或 MCP。 */
+/** Core 约定目录自动发现；渠道插件允许 channel/*.js 与一层子目录 channel/<子目录>/*.js；独立插件不使用自定义 package.json 入口或 MCP。 */
 function pluginResource(path) {
   const [top, ...rest] = path.split("/");
   if (!rest.length) return false;
@@ -510,6 +512,8 @@ function pluginResource(path) {
         ((rest.length === 1 && /\.(js|ts)$/.test(file)) ||
           (rest.length === 2 && /^index\.(js|ts)$/.test(file)))
       );
+    case "channel":
+      return (rest.length === 1 || rest.length === 2) && file.endsWith(".js");
     case "skills":
       return rest.length === 1 ? file.endsWith(".md") : file === "SKILL.md";
     case "prompts":
@@ -543,6 +547,22 @@ function readPlugin(root, name, errors) {
         );
     }
   }
+  let channel;
+  if (meta.channel !== undefined) {
+    const raw = meta.channel;
+    if (meta.mcp !== undefined) {
+      fail("market.yaml 不能同时声明 mcp 与 channel");
+    } else if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      fail("market.yaml channel 应为渠道声明对象");
+    } else {
+      for (const key of Object.keys(raw))
+        if (!["runtime", "entry", "auth"].includes(key))
+          fail(`market.yaml channel 有未知的键 ${key}`);
+      channel = pluginChannel(raw);
+      if (!channel)
+        fail("插件 channel 须声明 runtime: node、entry: channel/[子目录/]*.js、auth: qr");
+    }
+  }
   const fileErrors = [];
   const files = listFiles(dir, "", fileErrors, []).filter(
     (f) => f.path !== "market.yaml" && f.path !== "README.md" && f.path !== common.iconFile,
@@ -555,14 +575,17 @@ function readPlugin(root, name, errors) {
     if (parts.includes("package.json") || parts.includes("node_modules"))
       fail(`${path}：插件使用约定目录，不支持自定义包清单或 node_modules，请将依赖打进扩展`);
   }
+  if (channel && !files.some((f) => f.path === channel.entry))
+    fail(`缺少 channel.entry 指定的入口文件 ${channel.entry}`);
   if (!files.some((f) => pluginResource(f.path)))
-    fail("缺少可加载的资源（extensions/、skills/、prompts/ 或 themes/）");
+    fail("缺少可加载的资源（extensions/、channel/、skills/、prompts/ 或 themes/）");
 
   const packed = packFiles(files, PLUGIN_LIMITS, fail);
   errors.push(...local);
   if (local.length) return null;
   const { entry, version, icon } = entryOf("plugin", name, common, meta.category);
   if (connector) version.mcp = { transport: "http", ...connector };
+  if (channel) version.channel = channel;
   return { entry, version, packages: [{ arch: null, files: packed }], icon, readme: common.readme };
 }
 
@@ -920,6 +943,14 @@ export function buildMarket({ root, previous, commit, generatedAt, prebuilt, onl
         errors.push(
           `${where}：版本 ${ver} 已发布，但 MCP 的启动模板变了（运行时、入口、远端连接或字段声明）；请在 market.yaml 里升版本号`,
         );
+        continue;
+      }
+      if (
+        same &&
+        kind === "plugin" &&
+        pluginChannelContract(same.channel) !== pluginChannelContract(item.version.channel)
+      ) {
+        errors.push(`${where}：版本 ${ver} 已发布，但渠道声明变了；请在 market.yaml 里升版本号`);
         continue;
       }
       if (same) {

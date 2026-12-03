@@ -5,6 +5,7 @@
 // 原组件是 iOS 上下文菜单（菜单语义），这里对应 Radix DropdownMenu。
 import { DropdownMenu as MenuPrimitive } from "radix-ui";
 import type { ComponentProps, ReactNode } from "react";
+import { useGlassDark } from "@/components/ui/glass";
 import { GlassSurface } from "@/components/ui/glass-surface";
 import { cn } from "@/lib/utils";
 
@@ -22,13 +23,14 @@ function GlassPopoverContent({
   align = "start",
   side = "bottom",
   sideOffset = 10,
-  tint = 0.55,
+  tint = 0.8,
   tintColor,
   minWidth = 220,
   className,
   children,
   ...props
 }: GlassPopoverContentProps) {
+  const dark = useGlassDark();
   return (
     <MenuPrimitive.Portal>
       <MenuPrimitive.Content
@@ -41,7 +43,13 @@ function GlassPopoverContent({
         )}
         {...props}
       >
-        <GlassSurface blur={30} radius={22} tint={tint} tintColor={tintColor}>
+        <GlassSurface
+          blur={30}
+          radius={22}
+          tint={tint}
+          tintColor={tintColor ?? (dark ? "32,32,36" : undefined)}
+          veil={dark ? 0.88 : 0.92}
+        >
           <div className="py-2" style={{ minWidth }}>
             {children}
           </div>
@@ -85,7 +93,7 @@ function GlassPopoverItem({
       <span className="flex min-w-0 flex-col gap-0.5">
         <span className="truncate text-sm leading-tight">{label}</span>
         {sublabel ? (
-          <span className="truncate text-xs leading-tight opacity-55">{sublabel}</span>
+          <span className="truncate text-xs leading-tight text-muted">{sublabel}</span>
         ) : null}
       </span>
     </MenuPrimitive.Item>

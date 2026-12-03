@@ -52,6 +52,7 @@ import {
 } from "../types";
 import { createMockCapabilities } from "./capabilities";
 import { MOCK_CHANGED_FILES, mockChangeDiff, mockChanges, mockRevert } from "./checkpoint";
+import { createMockKnowledgeClient } from "./knowledge";
 import { createMockMarket } from "./market";
 import {
   continueScenario,
@@ -453,6 +454,7 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
   const intervalMs = options.intervalMs ?? 16;
   const batchSize = options.batchSize ?? 4;
   const now = options.now ?? Date.now;
+  const mockKnowledge = createMockKnowledgeClient();
   const sessions = new Map<string, MockSession>();
   const workspaces = new Map<string, WorkspaceInfo>([
     [
@@ -1501,6 +1503,10 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
       return buildMockUsageStats(query, now(), sessionRef);
     },
     usageHeatmap: async (query) => buildMockUsageHeatmap(query, now()),
+    knowledgeRequest: (method, path, body) => mockKnowledge.request(method, path, body),
+    knowledgeAuthStatus: () => mockKnowledge.authStatus(),
+    knowledgeAuthLogin: (input) => mockKnowledge.authLogin(input),
+    knowledgeAuthLogout: () => mockKnowledge.authLogout(),
 
     authStatus: async () => structuredClone(MOCK_AUTH),
     authLogin: async () => {

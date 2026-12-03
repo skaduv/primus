@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/glass-dialog";
 import { getPlatform } from "@/lib/platform";
 import { strings } from "@/lib/strings";
+import { fillTemplate } from "@/lib/template";
 import { cn } from "@/lib/utils";
 import { type SshServerConfig, useSettingsStore } from "@/stores/settings-store";
 import {
@@ -392,7 +393,7 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
       return;
     }
     clipboard.writeText(cmd).then(
-      () => setNotice(t.copiedCommand.replace("{cmd}", cmd)),
+      () => setNotice(fillTemplate(t.copiedCommand, { cmd })),
       () => setNotice(t.copyFailed),
     );
   }
@@ -557,13 +558,14 @@ export function AdvancedSettings({ enabled }: { enabled: boolean }) {
                 </p>
                 {pendingHostKey.expectedFingerprint && (
                   <p className="font-mono break-all text-muted">
-                    {t.hostKeyExpected.replace("{fp}", pendingHostKey.expectedFingerprint)}
+                    {fillTemplate(t.hostKeyExpected, { fp: pendingHostKey.expectedFingerprint })}
                   </p>
                 )}
                 <p className="font-mono break-all text-fg">
-                  {t.hostKeyCurrent
-                    .replace("{algo}", pendingHostKey.algorithm)
-                    .replace("{fp}", pendingHostKey.fingerprint)}
+                  {fillTemplate(t.hostKeyCurrent, {
+                    algo: pendingHostKey.algorithm,
+                    fp: pendingHostKey.fingerprint,
+                  })}
                 </p>
                 <div className="pt-1">
                   <button

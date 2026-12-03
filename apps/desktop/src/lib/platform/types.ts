@@ -1,6 +1,7 @@
 import type {
   CoreBatch,
   MarketKind,
+  MarketPluginChannel,
   MarketPluginConnector,
   MemorySettings,
   RpcCommand,
@@ -332,6 +333,26 @@ export interface SubagentTranscript {
   truncated: boolean;
 }
 
+export interface KnowledgeAuthStatus {
+  loggedIn: boolean;
+  baseUrl: string;
+  defaultBaseUrl: string;
+  /** 当前生效地址是明文 http（薄壳只对本机 / 内网地址允许 http），可据此提示连接不加密 */
+  insecure?: boolean;
+  /** 已登录但凭证已失效（刷新被拒、续期后仍 401，或服务地址与登录时不一致），需要重新登录 */
+  needsRelogin?: boolean;
+  email?: string;
+  username?: string;
+  tenantName?: string;
+}
+
+export interface KnowledgeLoginInput {
+  email: string;
+  password: string;
+  /** 显式传入即生效（传 defaultBaseUrl 即恢复默认）；不传沿用当前生效地址 */
+  baseUrl?: string;
+}
+
 export interface Platform {
   appInfo(): Promise<AppInfo>;
 
@@ -444,6 +465,18 @@ export interface Platform {
   usageStats(query: UsageCallsQuery): Promise<UsageCallsPage>;
   /** 在 SQLite 按范围聚合用量总览和每日模型调用。 */
   usageHeatmap(query: UsageHeatmapQuery): Promise<UsageHeatmapData>;
+  /** 请求 Primind（WeKnora）知识库接口（`/api/v1/*`） */
+  knowledgeRequest(
+    method: "GET" | "POST" | "PUT" | "DELETE",
+    path: string,
+    body?: Record<string, unknown>,
+  ): Promise<unknown>;
+  /** 读取知识库账号登录状态与服务地址（不含密码与令牌） */
+  knowledgeAuthStatus(): Promise<KnowledgeAuthStatus>;
+  /** 使用 Primind（WeKnora）账号密码登录，令牌加密写入保险库 */
+  knowledgeAuthLogin(input: KnowledgeLoginInput): Promise<KnowledgeAuthStatus>;
+  /** 退出知识库账号并清除保险库中的访问与刷新令牌 */
+  knowledgeAuthLogout(): Promise<KnowledgeAuthStatus>;
 
   /** 账号状态；账号服务接入前恒为未登录 */
   authStatus(): Promise<AuthStatus>;
@@ -568,13 +601,23 @@ export interface Platform {
   marketInstall(kind: MarketKind, name: string, version: string): Promise<MarketInstalled>;
   /**
    * 卸载市场安装的条目：删目录；MCP 同时删掉 env.json 里它的值（`mcp.json` 条目由前端先删）。
-   * MCP 的目录已不在时只清 env.json，视为成功
+   * MCP 的目录已不在时只清 env.json，视为成功。渠道插件卸载成功但本机渠道数据未能清除时返回警告文本
    */
-  marketUninstall(kind: MarketKind, name: string): Promise<void>;
+  marketUninstall(kind: MarketKind, name: string): Promise<string | null | undefined>;
   /** 市场安装的条目（含 `mcp.json` 里目录已丢失的 MCP，`missing`） */
   marketInstalledList(): Promise<MarketInstalled[]>;
   /** 启停市场装的插件，下一次拉起 Core 时生效 */
   marketPluginSetEnabled(name: string, enabled: boolean): Promise<MarketInstalled>;
+  /** 查询渠道插件的连接状态 */
+  channelStatus(name: string): Promise<ChannelStatus>;
+  /** 开始连接渠道插件（发起扫码） */
+  channelConnect(name: string): Promise<ChannelStatus>;
+  /** 提交渠道登录验证码 */
+  channelAuthInput(name: string, code: string): Promise<void>;
+  /** 断开渠道插件连接并清除本机凭据 */
+  channelDisconnect(name: string): Promise<void>;
+  /** 订阅渠道连接状态推送（可多处同时订阅），返回退订函数；不再需要时（如组件卸载）必须调用 */
+  channelWatch(onChange: (status: ChannelStatus) => void): Promise<() => void>;
   /** 市场 MCP 保存的环境变量（`<用户根>\app\market\env.json`，明文）；没有时为空对象 */
   marketEnvGet(name: string): Promise<Record<string, string>>;
   /** 整体替换市场 MCP 保存的环境变量（明文保存在本机）；空对象删除记录 */
@@ -739,6 +782,30 @@ export interface MarketInstalled {
   enabled?: boolean;
   /** 插件：已安装版本的公开连接声明。owner 由本机生成，只有相同连接契约的更新沿用它。 */
   connector?: MarketPluginConnector & { owner: string };
+  /** 插件：已安装版本的消息渠道声明（如微信 ClawBot）。 */
+  channel?: MarketPluginChannel;
+}
+
+export type ChannelState =
+  | "disconnected"
+  | "connecting"
+  | "qr"
+  | "scanned"
+  | "need_pin"
+  | "connected"
+  | "expired"
+  | "error";
+
+export interface ChannelStatus {
+  plugin: string;
+  state: ChannelState;
+  qrUrl?: string;
+  account?: string;
+  message?: string;
+  /** `expired` 时的原因：`qr` 二维码过期 / 验证码错误过多（刷新二维码即可），`session` 登录会话失效 */
+  reason?: "qr" | "session";
+  /** `need_pin` 时递增的提示次数（验证码输错后与上次状态不同） */
+  attempt?: number;
 }
 
 /** 市场命令错误码：安装包大小或 SHA-256 与索引不符 */
@@ -864,6 +931,10 @@ export const COMMANDS = {
   sshClearSecret: "ssh_clear_secret",
   usageStats: "usage_stats",
   usageHeatmap: "usage_heatmap",
+  knowledgeRequest: "knowledge_request",
+  knowledgeAuthStatus: "knowledge_auth_status",
+  knowledgeAuthLogin: "knowledge_auth_login",
+  knowledgeAuthLogout: "knowledge_auth_logout",
   authStatus: "auth_status",
   authLogin: "auth_login",
   authLogout: "auth_logout",
@@ -914,6 +985,11 @@ export const COMMANDS = {
   marketUninstall: "market_uninstall",
   marketInstalledList: "market_installed_list",
   marketPluginSetEnabled: "market_plugin_set_enabled",
+  channelStatus: "channel_status",
+  channelConnect: "channel_connect",
+  channelAuthInput: "channel_auth_input",
+  channelDisconnect: "channel_disconnect",
+  channelWatch: "channel_watch",
   marketEnvGet: "market_env_get",
   marketEnvSet: "market_env_set",
   marketConfigMark: "market_config_mark",

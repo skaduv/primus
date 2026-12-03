@@ -29,7 +29,7 @@ import {
   SHELL_PADDING,
 } from "./panel-layout";
 import { ResizeHandle } from "./resize-handle";
-import { centerSeamStyle, OUTER_RADIUS, SEAM_BLEED } from "./seam";
+import { centerSeamStyle, centerShellStyle, OUTER_RADIUS, SEAM_BLEED } from "./seam";
 import { SessionsSidebar } from "./sessions-sidebar";
 import { useViewportSize } from "./use-viewport-size";
 import { WindowTitleBar } from "./window-controls";
@@ -110,33 +110,37 @@ export function AppShell() {
             ref={center.ref}
             aria-label={t.timeline}
             className={cn(
-              "seam-mask relative isolate flex min-h-0 flex-col overflow-hidden",
+              "relative isolate flex min-h-0 flex-col overflow-hidden",
               center.lockedWidth == null ? "flex-1" : "flex-none",
             )}
             style={{
               minWidth: 0,
               width: center.lockedWidth ?? undefined,
-              ...seamStyle(center.leftAttached, center.rightAttached, !center.windowMode),
+              ...shellStyle(center.leftAttached, center.rightAttached, !center.windowMode),
             }}
           >
-            {/* 中央与两侧同款液态玻璃、同样透明度；接缝一侧外扩 SEAM_BLEED 由纸面裁掉，接缝不露高光线 */}
-            {/* main 带遮罩（seam-mask）且 isolate，玻璃取不到背后画面，模糊/折射看不见却会随时间线每次变化整块重算：关掉 */}
-            <GlassPanel
-              aria-hidden
-              backdrop={false}
-              radius={OUTER_RADIUS}
-              className="-z-10 pointer-events-none absolute inset-y-0 shadow-none"
-              style={{
-                position: "absolute",
-                left: center.leftAttached ? -SEAM_BLEED : 0,
-                right: center.rightAttached ? -SEAM_BLEED : 0,
-              }}
-            />
-            {/* 时间线的实色“纸面”：盖在玻璃之上，让用户气泡与助手回复在接近白色的底上清楚区分（两侧栏仍是玻璃） */}
+            {/* 接缝凹口遮罩只套在背景层：避免 mask-image + translateZ(0) 把正文和控件拖进离屏合成层，
+                保住原生字体与高分屏非整数缩放下的边缘锐度 */}
             <div
               aria-hidden
-              className="-z-10 pointer-events-none absolute inset-0 bg-[var(--paper)]"
-            />
+              className="seam-mask -z-10 pointer-events-none absolute inset-0 overflow-hidden"
+              style={seamStyle(center.leftAttached, center.rightAttached, !center.windowMode)}
+            >
+              {/* 中央与两侧同款液态玻璃、同样透明度；接缝一侧外扩 SEAM_BLEED 由纸面裁掉，接缝不露高光线 */}
+              {/* 处于 seam-mask 且被纸面覆盖，模糊/折射看不见却会随内容变化重算：关掉 */}
+              <GlassPanel
+                backdrop={false}
+                radius={OUTER_RADIUS}
+                className="absolute inset-y-0 shadow-none"
+                style={{
+                  position: "absolute",
+                  left: center.leftAttached ? -SEAM_BLEED : 0,
+                  right: center.rightAttached ? -SEAM_BLEED : 0,
+                }}
+              />
+              {/* 时间线的实色“纸面”：盖在玻璃之上，让用户气泡与助手回复在接近白色的底上清楚区分（两侧栏仍是玻璃） */}
+              <div className="absolute inset-0 bg-[var(--paper)]" />
+            </div>
             {/* 左右栏开关：对称贴在纸面左上角、右上角（圆角与纸面同心） */}
             <PanelToggle
               side="left"
@@ -218,6 +222,7 @@ const snapDuration = () =>
     ? 1
     : SNAP_MS;
 const SNAP_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
+const SHELL_TRANSITION = `border-radius ${SNAP_MS}ms ${SNAP_EASE}`;
 const SEAM_TRANSITION = `border-radius ${SNAP_MS}ms ${SNAP_EASE}, --nl ${SNAP_MS}ms ${SNAP_EASE}, --nr ${SNAP_MS}ms ${SNAP_EASE}`;
 
 /** cubic-bezier(0.22, 1, 0.36, 1) 的 JS 版本，供窗口宽度动画与 CSS 过渡同步 */
@@ -252,6 +257,13 @@ function ChatTabs() {
       <ChatPanel tab={tab} />
     </div>
   ));
+}
+
+function shellStyle(leftOpen: boolean, rightOpen: boolean, animate: boolean): CSSProperties {
+  return {
+    ...centerShellStyle(leftOpen, rightOpen),
+    transition: animate ? SHELL_TRANSITION : undefined,
+  };
 }
 
 function seamStyle(leftOpen: boolean, rightOpen: boolean, animate: boolean): CSSProperties {

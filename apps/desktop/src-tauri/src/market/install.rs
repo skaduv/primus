@@ -44,6 +44,7 @@ pub(crate) struct Located {
     pub(crate) pkg: PackageRef,
     pub(crate) mcp: Option<McpLaunch>,
     pub(super) connector: Option<connector::Connector>,
+    pub(super) channel: Option<connector::ChannelDecl>,
 }
 
 #[derive(Deserialize)]
@@ -64,6 +65,7 @@ struct VersionLite {
     #[serde(default)]
     packages: std::collections::BTreeMap<String, serde_json::Value>,
     mcp: Option<Value>,
+    channel: Option<Value>,
 }
 #[derive(Deserialize)]
 struct McpLite {
@@ -107,10 +109,21 @@ pub(crate) fn find_package(
         package,
         mut packages,
         mcp,
+        channel,
         ..
     } = v;
     let connector = if kind == "plugin" {
         mcp.as_ref().map(connector::parse).transpose()?
+    } else {
+        None
+    };
+    let channel = if kind == "plugin" {
+        if connector.is_some() && channel.is_some() {
+            return Err(MarketError::Unsupported(
+                "插件不能同时声明 mcp 与 channel".into(),
+            ));
+        }
+        channel.as_ref().map(connector::parse_channel).transpose()?
     } else {
         None
     };
@@ -165,6 +178,7 @@ pub(crate) fn find_package(
         pkg,
         mcp,
         connector,
+        channel,
     })
 }
 
@@ -204,6 +218,9 @@ pub(crate) struct InstallRecord {
     /// 插件：已安装版本的公开远端声明与本机归属标识，供离线、下架后的断开和卸载使用。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) connector: Option<connector::Connector>,
+    /// 插件：已安装版本的消息渠道声明（runtime / entry / auth）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) channel: Option<connector::ChannelDecl>,
     /// MCP：运行时（`node` / `python`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) runtime: Option<String>,
@@ -324,6 +341,14 @@ pub(crate) fn install(
             m.runtime
         )));
     }
+    if let Some(ch) = &located.channel
+        && dirs.runtime_command(&ch.runtime).is_none()
+    {
+        return Err(invalid(format!(
+            "这个版本需要的内置运行时（{}）缺失，未安装（已安装的版本原样保留）；请修复或重新安装乾元后再试",
+            ch.runtime
+        )));
+    }
     verify(data, &located.pkg)?;
     let _ops = OPS.lock().unwrap_or_else(|p| p.into_inner());
     let stage = stage_dir(&dirs.tmp)?;
@@ -360,9 +385,14 @@ fn place(
         {
             return Err(invalid(format!("安装包里没有入口文件 {}", m.entry)));
         }
+        if let Some(ch) = &located.channel
+            && !join_relative(&root, &ch.entry).is_file()
+        {
+            return Err(invalid(format!("安装包里没有渠道入口文件 {}", ch.entry)));
+        }
         if kind == "plugin" && !super::plugin::valid_layout(&root) {
             return Err(invalid(
-                "插件包必须包含 Core 约定的资源，不支持自定义包清单或 MCP",
+                "插件包必须包含 Core 约定的资源或渠道入口，不支持自定义包清单或 MCP",
             ));
         }
     }
@@ -401,6 +431,7 @@ fn place(
         installed_at: now_secs(),
         source: "official".into(),
         connector,
+        channel: located.channel.clone(),
         runtime: located.mcp.as_ref().map(|m| m.runtime.clone()),
         entry: located.mcp.as_ref().map(|m| m.entry.clone()),
         server: located.mcp.as_ref().map(|_| name.to_owned()),
@@ -809,7 +840,12 @@ pub(super) fn entry_for(dirs: &MarketDirs, dir: PathBuf, record: InstallRecord) 
             .is_some_and(|e| safe_relative(e) && join_relative(&dir, e).is_file());
         (!entry_ok || command.is_none(), command)
     } else if record.kind == "plugin" {
-        (!super::plugin::valid_layout(&dir), None)
+        let channel_ok = record.channel.as_ref().is_none_or(|ch| {
+            safe_relative(&ch.entry)
+                && join_relative(&dir, &ch.entry).is_file()
+                && dirs.runtime_command(&ch.runtime).is_some()
+        });
+        (!super::plugin::valid_layout(&dir) || !channel_ok, None)
     } else {
         (!dir.join("SKILL.md").is_file(), None)
     };

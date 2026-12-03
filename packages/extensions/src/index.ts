@@ -10,6 +10,7 @@ import contextStats from "./context-stats/index.ts";
 import primusContinue from "./continue/index.ts";
 import guard from "./guard/index.ts";
 import imagegen from "./imagegen/index.ts";
+import knowledge from "./knowledge/index.ts";
 import memory from "./memory/index.ts";
 import narrate from "./narrate/index.ts";
 import { planGate } from "./plan/gate.ts";
@@ -43,6 +44,7 @@ export const modules: readonly PrimusExtension[] = [
   web,
   ssh,
   memory,
+  knowledge,
   schedule,
   narrate,
   contextStats,

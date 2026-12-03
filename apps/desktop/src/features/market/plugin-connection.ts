@@ -223,6 +223,7 @@ export function uninstallPlugin(p: P, shown: MarketInstalled) {
     const inst = await current(p, shown.name, shown);
     if (!inst) throw new Error(t.changed);
     await disconnectLocked(p, inst);
-    await p.marketUninstall("plugin", inst.name);
+    // 卸载成功但渠道数据没清掉时薄壳返回警告文本，交给界面提示
+    return (await p.marketUninstall("plugin", inst.name)) || null;
   });
 }

@@ -410,6 +410,33 @@ describe("设置·能力中心·独立插件（ADR 0024 M3）", () => {
     expect(await screen.findByText(/已卸载“sample-plugin”/)).toBeTruthy();
     expect(await platform.marketInstalledList()).toEqual([]);
   });
+
+  it("已安装但市场已下架的纯渠道插件仍可点击展开消息渠道面板", async () => {
+    const mock = createMockMarket({
+      index: { ...MOCK_MARKET_INDEX, entries: [] },
+      installed: [
+        {
+          kind: "plugin",
+          name: "weixin",
+          version: "1.0.0",
+          sha256: "a".repeat(64),
+          installedAt: 1796000000,
+          source: "official",
+          dir: "C:\\Primus\\data\\users\\S-1\\plugins\\weixin",
+          broken: false,
+          enabled: true,
+          installId: "inst-wx-unlisted",
+          channel: { runtime: "node", entry: "channel/index.js", auth: "qr" },
+        },
+      ],
+    });
+    setupMarket("plugin", mock);
+    const toggleBtn = await screen.findByRole("button", { name: t.plugin.channelTitle });
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(await screen.findByText(t.plugin.channelPlaintext)).toBeTruthy();
+  });
 });
 
 describe("设置·能力中心·市场·MCP（ADR 0024 M2）", () => {

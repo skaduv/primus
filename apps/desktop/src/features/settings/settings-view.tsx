@@ -6,8 +6,10 @@ import { Icon, type IconName } from "@/components/icons";
 import { GlassPanel } from "@/components/layout/glass-panel";
 import {
   centerSeamStyle,
+  centerShellStyle,
   OUTER_RADIUS,
   SEAM_BLEED,
+  sidePanelRadius,
   sidePanelSeamStyle,
   sideShellClass,
 } from "@/components/layout/seam";
@@ -15,6 +17,7 @@ import { WindowTitleBar } from "@/components/layout/window-controls";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/glass-tabs";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
+import { KnowledgeView } from "@/features/knowledge/knowledge-view";
 import { ScheduleSettings } from "@/features/schedules/schedule-settings";
 import { strings } from "@/lib/strings";
 import { cn } from "@/lib/utils";
@@ -28,7 +31,14 @@ import { AgentSettings } from "./agent-settings";
 import { ArchivedSettings } from "./archived-settings";
 import { CapabilitySettings } from "./capability-settings";
 import { GROUPS, type SettingsGroup, SettingsNavList } from "./settings-nav";
-import { Row, Section, SettingsAlert } from "./settings-section";
+import {
+  Row,
+  Section,
+  SettingsAlert,
+  settingsButtonClass,
+  settingsIconButtonClass,
+  settingsPrimaryButtonClass,
+} from "./settings-section";
 import { UsageSettings } from "./usage-settings";
 
 const t = strings.settings;
@@ -130,6 +140,9 @@ export function SettingsView() {
   const patchSettings = useSettingsStore((s) => s.patch);
   const [group, setGroup] = useState<SettingsGroup>("general");
   const [scrolled, setScrolled] = useState(false);
+  const [knowledgeSettingsOpen, setKnowledgeSettingsOpen] = useState(false);
+  const [knowledgeCreateOpen, setKnowledgeCreateOpen] = useState(false);
+  const [knowledgeRefreshSeq, setKnowledgeRefreshSeq] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   // 静态导出没有服务端：在客户端读查询参数选中分组（不用 useSearchParams，免去 Suspense 边界）
   useEffect(() => {
@@ -148,7 +161,11 @@ export function SettingsView() {
   }, []);
 
   const contentWidthClass =
-    group === "usage" || group === "capabilities" ? "max-w-[840px]" : "max-w-[740px]";
+    group === "knowledge"
+      ? "max-w-[960px]"
+      : group === "usage" || group === "capabilities"
+        ? "max-w-[840px]"
+        : "max-w-[740px]";
 
   return (
     <div className="flex h-screen w-screen flex-col gap-2 overflow-hidden px-2 pb-2 text-fg">
@@ -156,61 +173,69 @@ export function SettingsView() {
       <WindowTitleBar className="-mx-2 h-9" />
       <div className="flex min-h-0 flex-1 flex-col gap-2 sm:flex-row sm:gap-0">
         <div
-          className={cn(sideShellClass, "min-w-0 max-sm:[--nr:0px]! max-sm:rounded-2xl! sm:w-60")}
-          style={sidePanelSeamStyle("left")}
+          className={cn(sideShellClass, "min-w-0 max-sm:rounded-2xl! sm:w-60")}
+          style={{ borderRadius: sidePanelRadius("left") }}
         >
-          <GlassPanel
-            className="w-full shrink-0 shadow-none sm:w-[calc(15rem+var(--settings-seam-bleed))] sm:rounded-r-none! sm:pr-(--settings-seam-bleed)"
-            style={{ "--settings-seam-bleed": `${SEAM_BLEED}px` } as CSSProperties}
+          <div
+            aria-hidden
+            className="seam-mask pointer-events-none absolute inset-0 -z-10 overflow-hidden max-sm:[--nr:0px]! max-sm:rounded-2xl!"
+            style={sidePanelSeamStyle("left")}
           >
-            <nav
-              aria-label={t.title}
-              className="settings-sidebar-surface flex h-full min-h-0 flex-col gap-3 p-3 sm:gap-4 sm:p-3.5"
-            >
-              <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-stretch sm:gap-3.5 sm:border-b sm:border-black/[0.055] sm:pb-3.5 dark:sm:border-white/[0.06]">
-                <button
-                  type="button"
-                  aria-label={t.back}
-                  onClick={() => router.push("/")}
-                  className="group inline-flex h-7 w-fit cursor-pointer items-center gap-1 rounded-full bg-surface/85 pr-3 pl-2 text-xs font-medium text-control-fg shadow-[0_1px_2px_rgb(0_0_0/0.04)] ring-1 ring-inset ring-black/[0.07] transition-[background-color,color,box-shadow,transform] duration-150 hover:bg-surface hover:text-fg hover:shadow-[0_2px_6px_-2px_rgb(0_0_0/0.1)] active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-accent/50 motion-reduce:transition-none dark:bg-white/[0.07] dark:shadow-none dark:ring-white/[0.09] dark:hover:bg-white/[0.12]"
-                >
-                  <Icon
-                    name="chevron-left"
-                    size="xs"
-                    className="shrink-0 transition-transform duration-200 ease-out group-hover:-translate-x-0.5 motion-reduce:transition-none"
-                  />
-                  <span>{t.back}</span>
-                </button>
-                <h1 className="px-1.5 text-xl font-semibold tracking-tight text-fg">{t.title}</h1>
-              </div>
-              <SettingsNavList group={group} onSelect={selectGroup} />
-            </nav>
-          </GlassPanel>
+            <GlassPanel
+              className="h-full w-full shrink-0 shadow-none sm:w-[calc(15rem+var(--settings-seam-bleed))] sm:rounded-r-none!"
+              style={{ "--settings-seam-bleed": `${SEAM_BLEED}px` } as CSSProperties}
+            />
+            <div className="settings-sidebar-surface absolute inset-0" />
+          </div>
+          <nav
+            aria-label={t.title}
+            className="flex h-full min-h-0 w-full flex-col gap-3 p-3 sm:gap-4 sm:p-3.5"
+          >
+            <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-stretch sm:gap-3.5 sm:border-b sm:border-black/[0.055] sm:pb-3.5 dark:sm:border-white/[0.06]">
+              <button
+                type="button"
+                aria-label={t.back}
+                onClick={() => router.push("/")}
+                className="group inline-flex h-7 w-fit cursor-pointer items-center gap-1 rounded-full bg-surface/85 pr-3 pl-2 text-xs font-medium text-control-fg shadow-[0_1px_2px_rgb(0_0_0/0.04)] ring-1 ring-inset ring-black/[0.07] transition-[background-color,color,box-shadow,transform] duration-150 hover:bg-surface hover:text-fg hover:shadow-[0_2px_6px_-2px_rgb(0_0_0/0.1)] active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-accent/50 motion-reduce:transition-none dark:bg-white/[0.07] dark:shadow-none dark:ring-white/[0.09] dark:hover:bg-white/[0.12]"
+              >
+                <Icon
+                  name="chevron-left"
+                  size="xs"
+                  className="shrink-0 transition-transform duration-200 ease-out group-hover:-translate-x-0.5 motion-reduce:transition-none"
+                />
+                <span>{t.back}</span>
+              </button>
+              <h1 className="px-1.5 text-xl font-semibold tracking-tight text-fg">{t.title}</h1>
+            </div>
+            <SettingsNavList group={group} onSelect={selectGroup} />
+          </nav>
         </div>
         <main
           aria-label={t.groups[group]}
-          className="seam-mask relative isolate flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden max-sm:[--nl:0px]! max-sm:rounded-2xl!"
-          style={centerSeamStyle(true, false)}
+          className="relative isolate flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden max-sm:rounded-2xl!"
+          style={centerShellStyle(true, false)}
         >
-          {/* 与主界面一致：底层接缝由纸面裁掉，前景采用实色 ClearType 纸面保证阅读锐利清晰 */}
-          <GlassPanel
-            aria-hidden
-            backdrop={false}
-            radius={OUTER_RADIUS}
-            className="-z-10 pointer-events-none absolute inset-y-0 shadow-none"
-            style={{ position: "absolute", left: -SEAM_BLEED, right: 0 }}
-          />
+          {/* 与主界面一致：接缝遮罩只套在背景层，前景滚动画布上下避开 6px 凹口并保持实色 ClearType 纸面 */}
           <div
             aria-hidden
-            className="-z-10 pointer-events-none absolute inset-0 bg-[var(--settings-canvas)]"
-          />
+            className="seam-mask -z-10 pointer-events-none absolute inset-0 overflow-hidden max-sm:[--nl:0px]! max-sm:rounded-2xl!"
+            style={centerSeamStyle(true, false)}
+          >
+            <GlassPanel
+              backdrop={false}
+              radius={OUTER_RADIUS}
+              className="absolute inset-y-0 shadow-none"
+              style={{ position: "absolute", left: -SEAM_BLEED, right: 0 }}
+            />
+            <div className="absolute inset-0 bg-[var(--settings-canvas)]" />
+          </div>
           <div
             ref={scrollRef}
             onScroll={(e) => {
               const next = e.currentTarget.scrollTop > 8;
               if (next !== scrolled) setScrolled(next);
             }}
-            className="scroll-thin min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]"
+            className="scroll-thin my-[6px] min-h-0 flex-1 overflow-y-auto bg-[var(--settings-canvas)] [scrollbar-gutter:stable]"
           >
             <header
               className={cn(
@@ -222,7 +247,7 @@ export function SettingsView() {
             >
               <div
                 className={cn(
-                  "mx-auto flex w-full min-w-0 items-center justify-between gap-4 px-5 pt-6 pb-4 sm:px-8",
+                  "mx-auto flex w-full min-w-0 items-center justify-between gap-4 px-5 pt-[18px] pb-4 sm:px-8",
                   contentWidthClass,
                 )}
               >
@@ -243,6 +268,38 @@ export function SettingsView() {
                     />
                   </div>
                 )}
+                {group === "knowledge" && (
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      aria-label={strings.knowledge.refresh}
+                      onClick={() => setKnowledgeRefreshSeq((n) => n + 1)}
+                      className={cn(
+                        settingsIconButtonClass,
+                        "bg-surface shadow-[0_1px_2px_rgb(0_0_0/0.05)] ring-1 ring-inset ring-black/[0.08] dark:bg-white/[0.07] dark:shadow-none dark:ring-white/[0.1]",
+                      )}
+                    >
+                      <Icon name="refresh" size="sm" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setKnowledgeCreateOpen(true)}
+                      className={settingsPrimaryButtonClass}
+                    >
+                      <Icon name="plus" size="sm" />
+                      <span>{strings.knowledge.createAction}</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={strings.knowledge.settingsAriaLabel}
+                      onClick={() => setKnowledgeSettingsOpen(true)}
+                      className={settingsButtonClass}
+                    >
+                      <Icon name="settings" size="sm" />
+                      <span>{strings.knowledge.settingsAction}</span>
+                    </button>
+                  </div>
+                )}
               </div>
             </header>
             <div
@@ -260,6 +317,14 @@ export function SettingsView() {
                 <UsageSettings />
               ) : group === "agent" ? (
                 <AgentSettings />
+              ) : group === "knowledge" ? (
+                <KnowledgeView
+                  settingsOpen={knowledgeSettingsOpen}
+                  onSettingsOpenChange={setKnowledgeSettingsOpen}
+                  createOpen={knowledgeCreateOpen}
+                  onCreateOpenChange={setKnowledgeCreateOpen}
+                  refreshTrigger={knowledgeRefreshSeq}
+                />
               ) : group === "archived" ? (
                 <ArchivedSettings />
               ) : group === "capabilities" ? (

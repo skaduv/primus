@@ -2,8 +2,10 @@
 
 import { useEffect } from "react";
 import { Icon } from "@/components/icons";
+import { useGlassDark } from "@/components/ui/glass";
 import { GlassSurface } from "@/components/ui/glass-surface";
 import { strings } from "@/lib/strings";
+import { fillTemplate } from "@/lib/template";
 import { useRestartUpdate } from "./restart-update";
 import { useUpdateStore } from "./update-store";
 
@@ -15,6 +17,7 @@ const t = strings.update;
  * 挂在根布局中，同时负责启动更新状态订阅。
  */
 export function UpdatePrompt() {
+  const dark = useGlassDark();
   const start = useUpdateStore((s) => s.start);
   const pending = useUpdateStore((s) => s.status?.pending ?? null);
   const dismissedVersion = useUpdateStore((s) => s.dismissedVersion);
@@ -26,7 +29,7 @@ export function UpdatePrompt() {
   }, [start]);
 
   if (!pending || pending.version === dismissedVersion) return null;
-  const text = t.ready.replace("{version}", pending.version);
+  const text = fillTemplate(t.ready, { version: pending.version });
 
   return (
     <>
@@ -34,7 +37,13 @@ export function UpdatePrompt() {
         aria-label={text}
         className="fixed right-4 bottom-4 z-40 w-[min(calc(100vw-2rem),360px)]"
       >
-        <GlassSurface blur={24} radius={22} tint={0.8}>
+        <GlassSurface
+          blur={24}
+          radius={22}
+          tint={0.85}
+          tintColor={dark ? "32,32,36" : undefined}
+          veil={dark ? 0.88 : 0.92}
+        >
           <div className="flex gap-3 p-4 text-fg">
             <Icon name="download" size="lg" className="text-muted" />
             <div className="min-w-0 flex-1">

@@ -5,6 +5,7 @@
 import { Select as SelectPrimitive } from "radix-ui";
 import type { ComponentProps } from "react";
 import { Icon } from "@/components/icons";
+import { useGlassDark } from "@/components/ui/glass";
 import { GlassSurface } from "@/components/ui/glass-surface";
 import { cn } from "@/lib/utils";
 
@@ -61,13 +62,14 @@ function GlassSelectContent({
   align = "start",
   sideOffset = 8,
   collisionPadding = 12,
-  tint = 0.8,
+  tint = 0.85,
   tintColor,
   minWidth,
   className,
   children,
   ...props
 }: GlassSelectContentProps) {
+  const dark = useGlassDark();
   return (
     <SelectPrimitive.Portal>
       <SelectPrimitive.Content
@@ -81,7 +83,13 @@ function GlassSelectContent({
         )}
         {...props}
       >
-        <GlassSurface blur={30} radius={22} tint={tint} tintColor={tintColor}>
+        <GlassSurface
+          blur={30}
+          radius={22}
+          tint={tint}
+          tintColor={tintColor ?? (dark ? "32,32,36" : undefined)}
+          veil={dark ? 0.88 : 0.92}
+        >
           <SelectPrimitive.Viewport
             className="scroll-none max-h-[min(20rem,var(--radix-select-content-available-height,20rem))] min-w-[max(var(--radix-select-trigger-width),140px)] overflow-y-auto py-1.5"
             style={

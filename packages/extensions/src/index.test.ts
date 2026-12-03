@@ -7,6 +7,7 @@ import primusContinue from "./continue/index.ts";
 import guard from "./guard/index.ts";
 import imagegen from "./imagegen/index.ts";
 import primus, { childModules, modules, scheduledModules } from "./index.ts";
+import knowledge from "./knowledge/index.ts";
 import memory from "./memory/index.ts";
 import narrate from "./narrate/index.ts";
 import plan from "./plan/index.ts";
@@ -21,9 +22,9 @@ describe("primus-bundle 扩展入口", () => {
     expect(typeof primus).toBe("function");
   });
 
-  it("注册全部 15 个第一方扩展且不重复", () => {
-    expect(modules).toHaveLength(15);
-    expect(new Set(modules).size).toBe(15);
+  it("注册全部 16 个第一方扩展且不重复", () => {
+    expect(modules).toHaveLength(16);
+    expect(new Set(modules).size).toBe(16);
     for (const ext of modules) expect(typeof ext).toBe("function");
     expect(modules).toEqual(
       expect.arrayContaining([
@@ -40,6 +41,7 @@ describe("primus-bundle 扩展入口", () => {
         web,
         ssh,
         memory,
+        knowledge,
         schedule,
         primusContinue,
       ]),
@@ -50,7 +52,7 @@ describe("primus-bundle 扩展入口", () => {
     const list = scheduledModules();
     expect(list).not.toContain(plan);
     expect(list).not.toContain(schedule);
-    expect(list).toHaveLength(13);
+    expect(list).toHaveLength(14);
     expect(list[0]).toBe(guard);
   });
 

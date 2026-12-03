@@ -1,0 +1,15 @@
+title:
+  zh: 微信（ClawBot）
+description:
+  zh: 扫码连接微信官方 ClawBot，在手机微信中收发文字与图片，随时与乾元对话
+category: office
+labels:
+  - featured
+version: 1.0.0
+engines:
+  primus: ">=0.2.3"
+icon: icon.svg
+channel:
+  runtime: node
+  entry: channel/index.js
+  auth: qr

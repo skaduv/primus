@@ -1,6 +1,7 @@
 import type { CoreBatch } from "@primus/protocol";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import {
+  type ChannelStatus,
   COMMANDS,
   type ModelsInfo,
   type Platform,
@@ -119,6 +120,18 @@ export function createTauriPlatform(): Platform {
     sshClearSecret: (serverId) => call("sshClearSecret", { serverId }),
     usageStats: (query) => call("usageStats", { query }),
     usageHeatmap: (query) => call("usageHeatmap", { query }),
+    knowledgeRequest: (method, path, body) =>
+      call("knowledgeRequest", { method, path, body: body ?? null }),
+    knowledgeAuthStatus: () => call("knowledgeAuthStatus"),
+    knowledgeAuthLogin: (input) =>
+      call("knowledgeAuthLogin", {
+        input: defined({
+          email: input.email,
+          password: input.password,
+          baseUrl: input.baseUrl,
+        }),
+      }),
+    knowledgeAuthLogout: () => call("knowledgeAuthLogout"),
 
     authStatus: () => call("authStatus"),
     authLogin: () => call("authLogin"),
@@ -219,6 +232,23 @@ export function createTauriPlatform(): Platform {
     marketUninstall: (kind, name) => call("marketUninstall", { kind, name }),
     marketInstalledList: () => call("marketInstalledList"),
     marketPluginSetEnabled: (name, enabled) => call("marketPluginSetEnabled", { name, enabled }),
+    channelStatus: (name) => call("channelStatus", { name }),
+    channelConnect: (name) => call("channelConnect", { name }),
+    channelAuthInput: (name, code) => call("channelAuthInput", { name, code }),
+    channelDisconnect: (name) => call("channelDisconnect", { name }),
+    channelWatch: async (onChange) => {
+      const channel = new Channel<ChannelStatus>();
+      channel.onmessage = onChange;
+      const id = await call<number>("channelWatch", { onEvent: channel });
+      let subscribed = true;
+      return () => {
+        if (!subscribed) return;
+        subscribed = false;
+        channel.onmessage = () => {};
+        // 退订不是 Platform 方法（只随 channelWatch 返回），直接调用薄壳命令；失败时薄壳端订阅会随窗口销毁
+        void invoke("channel_unwatch", { id }).catch(() => {});
+      };
+    },
     marketEnvGet: (name) => call("marketEnvGet", { name }),
     marketEnvSet: (name, values) => call("marketEnvSet", { name, values }),
     marketEnvCheck: (name, values) => call("marketEnvCheck", { name, values }),

@@ -35,6 +35,7 @@ fn located(data: &[u8]) -> Located {
         pkg: pkg_of(data),
         mcp: None,
         connector: None,
+        channel: None,
     }
 }
 
@@ -49,6 +50,7 @@ fn install_skill(
         pkg: pkg.clone(),
         mcp: None,
         connector: None,
+        channel: None,
     };
     install(d, "skill", name, version, &loc, data)
 }
@@ -714,6 +716,7 @@ fn mcp_zip(extra: &[(&str, &[u8])]) -> Vec<u8> {
 fn mcp_located(data: &[u8]) -> Located {
     Located {
         connector: None,
+        channel: None,
         pkg: PackageRef {
             file: "mcp-demo-1.0.0-x64.zip".into(),
             size: data.len() as u64,
@@ -943,6 +946,7 @@ fn write_record(dir: &Path, kind: &str, name: &str) {
         installed_at: 0,
         source: "official".into(),
         connector: None,
+        channel: None,
         runtime: None,
         entry: None,
         server: None,
@@ -1629,5 +1633,189 @@ fn lists_mcp_json_servers_whose_install_dir_is_gone() {
         "kind": "skill", "name": "a", "version": "1.0.0", "sha256": "", "installedAt": 1, "source": "official"
     }))
     .unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn installs_channel_plugin_and_detects_missing_entry() {
+    let (root, d) = dirs("channel-plugin");
+    let zip = ZipBuilder::new()
+        .entry("channel/index.js", b"console.log('ok');", false, 0, None)
+        .finish();
+    let sha = crate::updater::sha256_hex(&zip);
+    let idx = serde_json::json!({
+        "entries": [{
+            "name": "weixin",
+            "kind": "plugin",
+            "versions": [{
+                "version": "1.0.0",
+                "package": {
+                    "file": "plugin-weixin-1.0.0.zip",
+                    "size": zip.len(),
+                    "sha256": sha,
+                },
+                "channel": {
+                    "runtime": "node",
+                    "entry": "channel/index.js",
+                    "auth": "qr",
+                }
+            }]
+        }]
+    });
+    let loc = find_package(
+        idx.to_string().as_bytes(),
+        "plugin",
+        "weixin",
+        "1.0.0",
+        "x64",
+    )
+    .unwrap();
+    assert!(loc.channel.is_some());
+
+    let cfg = crate::core_config::ModelConfigState::new(
+        d.core.clone(),
+        root.join("vault"),
+        &root.join("app"),
+    );
+    let entry = install_plugin(&d, &cfg, "weixin", "1.0.0", &loc, &zip).unwrap();
+    assert!(!entry.broken);
+    assert_eq!(entry.enabled, Some(true));
+    assert_eq!(
+        entry.record.channel.as_ref().map(|c| c.entry.as_str()),
+        Some("channel/index.js")
+    );
+
+    // 删掉入口文件后应标记为 broken
+    fs::remove_file(d.plugins.join("weixin/channel/index.js")).unwrap();
+    let list = installed(&d);
+    let wx = list.iter().find(|e| e.record.name == "weixin").unwrap();
+    assert!(wx.broken);
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn channel_index(versions: &[&str], zip: &[u8]) -> Vec<u8> {
+    let sha = crate::updater::sha256_hex(zip);
+    let versions: Vec<_> = versions
+        .iter()
+        .map(|v| {
+            serde_json::json!({
+                "version": v,
+                "package": { "file": format!("plugin-weixin-{v}.zip"), "size": zip.len(), "sha256": sha },
+                "channel": { "runtime": "node", "entry": "channel/index.js", "auth": "qr" }
+            })
+        })
+        .collect();
+    serde_json::to_vec(&serde_json::json!({
+        "entries": [{ "name": "weixin", "kind": "plugin", "versions": versions }]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn parse_channel_rejects_unsupported_declarations() {
+    let ok = serde_json::json!({ "runtime": "node", "entry": "channel/index.js", "auth": "qr" });
+    assert!(super::connector::parse_channel(&ok).is_ok());
+    let nested =
+        serde_json::json!({ "runtime": "node", "entry": "channel/dist/main.js", "auth": "qr" });
+    assert!(super::connector::parse_channel(&nested).is_ok());
+    for (runtime, entry, auth) in [
+        ("python", "channel/index.js", "qr"),
+        ("node", "../channel/index.js", "qr"),
+        ("node", "channel/../../x.js", "qr"),
+        ("node", "/abs/channel/index.js", "qr"),
+        ("node", "channel/.hidden.js", "qr"),
+        ("node", "channel/.dir/index.js", "qr"),
+        ("node", "server/index.js", "qr"),
+        ("node", "channel/index.mjs", "qr"),
+        ("node", "channel/a/b/index.js", "qr"),
+        ("node", "channel/index.js", "password"),
+    ] {
+        let raw = serde_json::json!({ "runtime": runtime, "entry": entry, "auth": auth });
+        let err = super::connector::parse_channel(&raw).unwrap_err();
+        assert_eq!(err.code(), Some("unsupported"), "{runtime} {entry} {auth}");
+    }
+
+    // mcp 与 channel 同时声明：拒绝
+    let zip = ZipBuilder::new()
+        .entry("channel/index.js", b"1", false, 0, None)
+        .finish();
+    let both = serde_json::json!({
+        "entries": [{ "name": "weixin", "kind": "plugin", "versions": [{
+            "version": "1.0.0",
+            "package": { "file": "plugin-weixin-1.0.0.zip", "size": zip.len(), "sha256": crate::updater::sha256_hex(&zip) },
+            "mcp": {
+                "transport": "http",
+                "url": "https://mcp.example.com/mcp",
+                "auth": "apiKey",
+                "headers": { "Authorization": { "required": true, "secret": true } }
+            },
+            "channel": { "runtime": "node", "entry": "channel/index.js", "auth": "qr" }
+        }] }]
+    });
+    let err = find_package(
+        &serde_json::to_vec(&both).unwrap(),
+        "plugin",
+        "weixin",
+        "1.0.0",
+        "x64",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, MarketError::Unsupported(m) if m.contains("同时声明")),
+        "{err}"
+    );
+}
+
+/// 升级渠道插件：钩子在替换目录前断开连接；替换失败时旧版本恢复且仍可用，应恢复连接；
+/// 没断开过时失败不需要恢复；成功后按新版本启用状态恢复。
+#[test]
+fn channel_install_hook_disconnects_and_resume_decision() {
+    let (root, d) = dirs("channel-hook");
+    let zip = ZipBuilder::new()
+        .entry("channel/index.js", b"console.log('ok');", false, 0, None)
+        .finish();
+    let idx = channel_index(&["1.0.0", "1.1.0"], &zip);
+    let cfg = crate::core_config::ModelConfigState::new(
+        d.core.clone(),
+        root.join("vault"),
+        &root.join("app"),
+    );
+    let v1 = find_package(&idx, "plugin", "weixin", "1.0.0", "x64").unwrap();
+    let first = install_plugin(&d, &cfg, "weixin", "1.0.0", &v1, &zip);
+    assert!(plugin::channel_should_resume(&d, "weixin", &first, false));
+
+    // 替换新目录失败：钩子已调用，旧版本恢复，仍应恢复连接
+    let v2 = find_package(&idx, "plugin", "weixin", "1.1.0", "x64").unwrap();
+    let mut hooked = 0;
+    let failed = faulted(&["replace.new"], None, || {
+        plugin::install_plugin_with_hook(&d, &cfg, "weixin", "1.1.0", &v2, &zip, || hooked += 1)
+    })
+    .unwrap();
+    assert!(failed.is_err());
+    assert_eq!(hooked, 1);
+    let still = installed(&d);
+    let wx = still.iter().find(|e| e.record.name == "weixin").unwrap();
+    assert_eq!(wx.record.version, "1.0.0");
+    assert!(plugin::channel_should_resume(&d, "weixin", &failed, true));
+    assert!(!plugin::channel_should_resume(&d, "weixin", &failed, false));
+
+    // 升级成功：按新版本状态恢复；停用后不恢复
+    let ok = plugin::install_plugin_with_hook(&d, &cfg, "weixin", "1.1.0", &v2, &zip, || {});
+    assert!(plugin::channel_should_resume(&d, "weixin", &ok, true));
+    let disabled = plugin::set_enabled(&d, &cfg, "weixin", false).unwrap();
+    assert!(!plugin::channel_should_resume(
+        &d,
+        "weixin",
+        &Ok(disabled),
+        true
+    ));
+    let failed_disabled: Result<InstalledEntry, MarketError> =
+        Err(MarketError::Unsupported("x".into()));
+    assert!(!plugin::channel_should_resume(
+        &d,
+        "weixin",
+        &failed_disabled,
+        true
+    ));
     fs::remove_dir_all(root).unwrap();
 }

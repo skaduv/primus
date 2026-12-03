@@ -63,7 +63,7 @@ const PYTHON_EXE: &str = "python";
 const NODE_EXE: &str = "node";
 
 /// 传递给 `node.exe` 前必须清除的危险注入/调试/证书劫持环境变量（ADR 0028）。
-const SANITIZED_NODE_ENV_VARS: &[&str] = &[
+pub(crate) const SANITIZED_NODE_ENV_VARS: &[&str] = &[
     "NODE_OPTIONS",
     "NODE_TLS_REJECT_UNAUTHORIZED",
     "NODE_EXTRA_CA_CERTS",
@@ -628,6 +628,22 @@ fn apply_core_env(
         .env(
             "PRIMUS_SCHEDULES_DIR",
             crate::schedules::schedules_dir(paths),
+        )
+        // 知识库配置文件路径与鉴权头开关：primus-knowledge 每次请求只从配置文件读取登录时落盘的地址，
+        // 不再下发启动时的地址快照（切换地址后会把新令牌发往旧服务），也不把联调用的上游覆盖变量传给 Core
+        .env_remove("PRIMUS_KNOWLEDGE_BASE_URL")
+        .env_remove(crate::knowledge::BASE_URL_ENV)
+        .env(
+            "PRIMUS_KNOWLEDGE_SETTINGS",
+            crate::knowledge::config_file_path(&paths.app_dir()),
+        )
+        .env(
+            "PRIMUS_KNOWLEDGE_AUTH",
+            if crate::knowledge::auth_enabled() {
+                "1"
+            } else {
+                "0"
+            },
         );
     // 内置模型/图片/搜索统一经薄壳本地回环代理中转（ADR 0028），真实密钥不离开 Primus.exe
     if let Some(ep) = proxy {
@@ -2133,6 +2149,17 @@ Module.registerHooks({
                     .into_owned()
             ))
         );
+        // 知识库地址只从配置文件读取：不下发启动快照，也不透传联调用的上游覆盖变量
+        assert_eq!(env_of(&cmd, "PRIMUS_KNOWLEDGE_BASE_URL"), Some(None));
+        assert_eq!(env_of(&cmd, "PRIMUS_KNOWLEDGE_UPSTREAM"), Some(None));
+        assert_eq!(
+            env_of(&cmd, "PRIMUS_KNOWLEDGE_SETTINGS"),
+            Some(Some(
+                crate::knowledge::config_file_path(&paths.app_dir())
+                    .to_string_lossy()
+                    .into_owned()
+            ))
+        );
         assert_eq!(
             env_of(&cmd, "PRIMUS_EXE"),
             Some(Some(
@@ -2195,6 +2222,9 @@ Module.registerHooks({
             "PRIMUS_MEMORY_SETTINGS",
             "PRIMUS_SUBAGENT_SETTINGS",
             "PRIMUS_APP_SETTINGS",
+            "PRIMUS_KNOWLEDGE_BASE_URL",
+            "PRIMUS_KNOWLEDGE_SETTINGS",
+            "PRIMUS_KNOWLEDGE_AUTH",
             "PRIMUS_EXE",
             "NODE_OPTIONS",
             "NODE_TLS_REJECT_UNAUTHORIZED",

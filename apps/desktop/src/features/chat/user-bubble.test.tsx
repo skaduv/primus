@@ -153,3 +153,114 @@ describe("随消息使用的能力", () => {
     expect(screen.getByText("一只橘猫")).toBeTruthy();
   });
 });
+
+describe("长篇用户消息自动折叠", () => {
+  const scrollHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+  const clientWidthDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  const origResizeObserver = globalThis.ResizeObserver;
+
+  afterEach(() => {
+    if (scrollHeightDesc)
+      Object.defineProperty(HTMLElement.prototype, "scrollHeight", scrollHeightDesc);
+    else Reflect.deleteProperty(HTMLElement.prototype, "scrollHeight");
+    if (clientWidthDesc)
+      Object.defineProperty(HTMLElement.prototype, "clientWidth", clientWidthDesc);
+    else Reflect.deleteProperty(HTMLElement.prototype, "clientWidth");
+    globalThis.ResizeObserver = origResizeObserver;
+  });
+
+  function mockTextMetrics(getHeight: () => number, getWidth: () => number = () => 400) {
+    Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.tagName === "P" ? getHeight() : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.tagName === "P" ? getWidth() : 0;
+      },
+    });
+  }
+
+  it("短消息不折叠、不显示展开按钮", () => {
+    mockTextMetrics(() => 90);
+    render(<UserBubble index={0} text={"第一行\n第二行\n第三行"} />);
+    expect(screen.queryByRole("button", { name: t.expandMessage })).toBeNull();
+    expect(screen.queryByRole("button", { name: t.collapseMessage })).toBeNull();
+    const p = screen.getByText(/第一行/);
+    expect(p.className).not.toContain("user-bubble-collapsed");
+  });
+
+  it("长篇消息默认折叠，可展开与收起，折叠时复制仍复制全文", async () => {
+    mockTextMetrics(() => 320);
+    const longText = Array.from({ length: 15 }, (_, i) => `第 ${i + 1} 行长篇正文内容`).join("\n");
+    render(<UserBubble index={0} text={longText} />);
+
+    const p = screen.getByText(/第 1 行长篇正文内容/);
+    expect(p.className).toContain("user-bubble-collapsed");
+    expect(p.className).toContain("overflow-hidden");
+    // 折叠高度 = 计算行高（jsdom 下回落 22.4px）× 6，与溢出判断同一口径；渐隐用盖层而非 mask-image
+    expect(Number.parseFloat(p.style.maxHeight)).toBeCloseTo(22.4 * 6, 3);
+    expect(p.parentElement?.querySelector(".user-bubble-fade")).toBeTruthy();
+
+    const expandBtn = screen.getByRole("button", { name: t.expandMessage });
+    expect(expandBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(expandBtn.getAttribute("aria-controls")).toBe(p.id);
+
+    // 折叠状态下点击复制，依然复制完整正文
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: t.copy }));
+    });
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(longText);
+
+    // 点击展开全文
+    fireEvent.click(expandBtn);
+    expect(p.className).not.toContain("user-bubble-collapsed");
+    expect(p.style.maxHeight).toBe("");
+    expect(p.parentElement?.querySelector(".user-bubble-fade")).toBeNull();
+    const collapseBtn = screen.getByRole("button", { name: t.collapseMessage });
+    expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
+
+    // 再次点击收起
+    fireEvent.click(collapseBtn);
+    expect(p.className).toContain("user-bubble-collapsed");
+    expect(
+      screen.getByRole("button", { name: t.expandMessage }).getAttribute("aria-expanded"),
+    ).toBe("false");
+  });
+
+  it("隐藏态（尺寸为 0）不误清折叠状态；窗口变宽后不足 6 行则隐藏展开按钮", () => {
+    let height = 300;
+    let width = 320;
+    mockTextMetrics(
+      () => height,
+      () => width,
+    );
+    let onResize: (() => void) | undefined;
+    globalThis.ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) {
+        onResize = () => cb([], this as unknown as ResizeObserver);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+
+    render(<UserBubble index={0} text={"一段较长的连续正文".repeat(30)} />);
+    expect(screen.getByRole("button", { name: t.expandMessage })).toBeTruthy();
+
+    // 切标签 / 进设置导致隐藏（display: none）时尺寸归零，保持折叠态
+    height = 0;
+    width = 0;
+    act(() => onResize?.());
+    expect(screen.getByRole("button", { name: t.expandMessage })).toBeTruthy();
+
+    // 窗口拉宽后正文只占 4 行，不再显示展开按钮
+    height = 90;
+    width = 900;
+    act(() => onResize?.());
+    expect(screen.queryByRole("button", { name: t.expandMessage })).toBeNull();
+  });
+});

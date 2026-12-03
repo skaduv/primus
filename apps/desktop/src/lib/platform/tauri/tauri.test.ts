@@ -52,6 +52,27 @@ describe("Tauri 平台实现", () => {
     expect(onBatch).toHaveBeenCalledWith(batch);
   });
 
+  it("channel_watch 返回订阅 ID，退订函数调用 channel_unwatch 且只退订一次", async () => {
+    invoke.mockResolvedValueOnce(7);
+    const onChange = vi.fn();
+    const p = createTauriPlatform();
+    const off = await p.channelWatch(onChange);
+    const [name, args] = invoke.mock.calls.at(-1) as [
+      string,
+      { onEvent: InstanceType<typeof FakeChannel<unknown>> },
+    ];
+    expect(name).toBe("channel_watch");
+    args.onEvent.onmessage({ plugin: "weixin", state: "qr" });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    off();
+    off();
+    expect(invoke).toHaveBeenLastCalledWith("channel_unwatch", { id: 7 });
+    expect(invoke.mock.calls.filter(([n]) => n === "channel_unwatch")).toHaveLength(1);
+    // 退订后迟到的推送不再回调
+    args.onEvent.onmessage({ plugin: "weixin", state: "connected" });
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
   it("结构化拒绝值转成带 code 的 PlatformError", async () => {
     invoke.mockRejectedValueOnce({ code: CORE_NOT_RUNNING, message: "会话的内核未运行" });
     const p = createTauriPlatform();

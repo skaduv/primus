@@ -10,6 +10,7 @@ import { Tooltip } from "@/components/ui/tooltip";
 import { showPreview } from "@/features/files/preview-store";
 import { imageDataUrl, useImageObjectUrl } from "@/lib/image-object-url";
 import { strings } from "@/lib/strings";
+import { fillTemplate } from "@/lib/template";
 import { fileIconForName, resolveFileRefPath } from "../file-ref";
 import { FileRefBase } from "../file-ref-actions";
 import { ImageLightbox } from "./image-lightbox";
@@ -49,7 +50,7 @@ function SentFileButton({ name, path }: { name: string; path: string | null }) {
   const button = (
     <button
       type="button"
-      aria-label={t.open.replace("{name}", name)}
+      aria-label={fillTemplate(t.open, { name })}
       disabled={!path}
       onClick={() => path && showPreview(path)}
       className="flex h-7 min-w-0 cursor-pointer items-center gap-1.5 rounded-[9px] bg-tile px-2 text-xs outline-none ring-1 ring-tile-ring transition-colors enabled:hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-default"
@@ -94,7 +95,7 @@ function SentImage({ image, onOpen }: { image: ImageContent; onOpen: () => void 
   return (
     <button
       type="button"
-      aria-label={t.open.replace("{name}", t.sentImage)}
+      aria-label={fillTemplate(t.open, { name: t.sentImage })}
       onClick={onOpen}
       className="block cursor-zoom-in outline-none focus-visible:ring-2 focus-visible:ring-accent"
     >

@@ -39,8 +39,10 @@ export function GlassPanel({
       // 大面板比窗口底色明显更亮（深色下更浅），三栏和背景拉开层次；仍跟随外观里的着色滑块
       tint={Math.min(1, glass.tint + 0.35)}
       tintColor={dark ? PANEL_DARK_TINT : undefined}
-      veil={dark ? 0.75 : 0.85}
+      veil={dark ? 0.82 : 0.9}
       sheen={false}
+      // 大面板面积大，高分屏下折射贴图允许升到 512；弹窗/菜单/按钮等小面板保持 256
+      hiResMap
       className={cn("shadow-[0_14px_24px_-18px_rgb(0_0_0/0.35)]", className)}
       {...props}
     />

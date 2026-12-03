@@ -6,7 +6,7 @@ vi.mock("@/lib/platform", () => ({
   getPlatform: async () => ({ settingsGet, settingsSet }),
 }));
 
-import { useAppStore } from "./app-store";
+import { initialAppState, useAppStore } from "./app-store";
 import { resetSettingsStoreForTesting, useSettingsStore } from "./settings-store";
 
 function deferred() {
@@ -21,7 +21,9 @@ function deferred() {
 
 describe("设置保存", () => {
   beforeEach(() => {
+    settingsGet.mockReset();
     settingsSet.mockReset();
+    useAppStore.setState(initialAppState);
     resetSettingsStoreForTesting();
   });
 
@@ -42,16 +44,14 @@ describe("设置保存", () => {
   });
 
   it("同一字段被较晚请求改写后，较早请求失败不恢复旧值", async () => {
-    const initialPerm = useAppStore.getState().permissionMode;
-    const next = initialPerm === "full" ? "ask" : "full";
     const a = deferred();
     settingsSet.mockImplementationOnce(() => a.promise).mockResolvedValueOnce(undefined);
     const store = useSettingsStore.getState();
-    const first = store.patch({ permissionMode: "edit" });
-    await store.patch({ permissionMode: next });
+    const first = store.patch({ autoCompaction: false });
+    await store.patch({ autoCompaction: true });
     a.reject(new Error("x"));
     await first;
-    expect(useAppStore.getState().permissionMode).toBe(next);
+    expect(useAppStore.getState().autoCompaction).toBe(true);
   });
 
   it("单个请求失败时回滚本次修改", async () => {
@@ -59,6 +59,17 @@ describe("设置保存", () => {
     expect(await useSettingsStore.getState().patch({ minimizeToTray: true })).toBe(true);
     settingsSet.mockRejectedValueOnce(new Error("x"));
     expect(await useSettingsStore.getState().patch({ minimizeToTray: false })).toBe(false);
+    expect(useSettingsStore.getState().minimizeToTray).toBe(true);
+  });
+
+  it("读取设置时忽略历史残留的 permissionMode，不覆盖当前选择的权限模式", async () => {
+    useAppStore.getState().setPermissionMode("full");
+    settingsGet.mockResolvedValueOnce({
+      permissionMode: "ask",
+      minimizeToTray: true,
+    });
+    await useSettingsStore.getState().load();
+    expect(useAppStore.getState().permissionMode).toBe("full");
     expect(useSettingsStore.getState().minimizeToTray).toBe(true);
   });
 

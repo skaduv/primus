@@ -23,16 +23,19 @@ pub(crate) const JOB_NAME_ENV: &str = "PRIMUS_CORE_JOB";
 /// 作业名前缀；`--secret` 只接受这个前缀的作业名。
 pub(crate) const JOB_NAME_PREFIX: &str = "Local\\Primus-Core-";
 
+/// 渠道插件作业名前缀：绝不以 [`JOB_NAME_PREFIX`] 开头，避免渠道子进程获得 `--secret` 访问权限。
+const CHANNEL_JOB_PREFIX: &str = "Local\\Primus-Channel-";
+
 static NEXT_JOB: AtomicU64 = AtomicU64::new(0);
 
 /// 本进程内唯一的作业名：pid + 序号 + 纳秒时间，避免与残留或他人预先创建的同名对象重合。
-fn unique_job_name() -> String {
+fn unique_job_name(prefix: &str) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
     format!(
-        "{JOB_NAME_PREFIX}{}-{}-{nanos}",
+        "{prefix}{}-{}-{nanos}",
         std::process::id(),
         NEXT_JOB.fetch_add(1, Ordering::Relaxed)
     )
@@ -63,6 +66,15 @@ unsafe impl Sync for Job {}
 impl Job {
     /// 创建命名作业并设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`；同名对象已存在时失败，不复用他人的作业。
     pub(crate) fn new() -> io::Result<Self> {
+        Self::new_with_prefix(JOB_NAME_PREFIX)
+    }
+
+    /// 创建渠道插件作业（同样 `KILL_ON_JOB_CLOSE`，但前缀不同，不授予 `--secret` 访问权限）。
+    pub(crate) fn new_channel() -> io::Result<Self> {
+        Self::new_with_prefix(CHANNEL_JOB_PREFIX)
+    }
+
+    fn new_with_prefix(prefix: &str) -> io::Result<Self> {
         use std::ptr::null;
         use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
         use windows_sys::Win32::System::JobObjects::{
@@ -71,7 +83,7 @@ impl Job {
             SetInformationJobObject,
         };
 
-        let name = unique_job_name();
+        let name = unique_job_name(prefix);
         let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
         // SAFETY: 默认安全属性；名字是以 NUL 结尾的 UTF-16 字符串
         let handle = unsafe { CreateJobObjectW(null(), wide.as_ptr()) };
@@ -301,7 +313,13 @@ impl Drop for Job {
 impl Job {
     pub(crate) fn new() -> io::Result<Self> {
         Ok(Self {
-            name: unique_job_name(),
+            name: unique_job_name(JOB_NAME_PREFIX),
+        })
+    }
+
+    pub(crate) fn new_channel() -> io::Result<Self> {
+        Ok(Self {
+            name: unique_job_name(CHANNEL_JOB_PREFIX),
         })
     }
 

@@ -23,6 +23,7 @@ import { GlassSurface } from "@/components/ui/glass-surface";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip } from "@/components/ui/tooltip";
 import { strings } from "@/lib/strings";
+import { fillTemplate } from "@/lib/template";
 import { cn } from "@/lib/utils";
 import { composerGhostClass } from "./composer-ghost";
 import { cacheHitPercent, summarizeContext } from "./context-summary";
@@ -164,7 +165,7 @@ function ContextCard({
   let index = 0;
 
   return (
-    <GlassSurface blur={30} radius={18} {...glass}>
+    <GlassSurface blur={30} radius={18} veil={0.9} {...glass}>
       <div
         role="dialog"
         aria-label={c.title}
@@ -332,7 +333,7 @@ function ContextRow({
 function ContextGroup({ group, index }: { group: ContextStatsGroup; index: number }) {
   const [open, setOpen] = useState(false);
   const label = c.categories[group.key];
-  const count = c.itemCount.replace("{n}", String(group.items.length));
+  const count = fillTemplate(c.itemCount, { n: String(group.items.length) });
   const empty = group.items.length === 0;
   return (
     <li className="ctx-row" style={{ "--i": index } as CSSProperties}>
@@ -378,7 +379,7 @@ function ContextGroup({ group, index }: { group: ContextStatsGroup; index: numbe
 function UsedToolsGroup({ tools, index }: { tools: ContextStatsUsedTool[]; index: number }) {
   const [open, setOpen] = useState(false);
   const total = tools.reduce((n, tool) => n + tool.count, 0);
-  const count = c.itemCount.replace("{n}", String(tools.length));
+  const count = fillTemplate(c.itemCount, { n: String(tools.length) });
   return (
     <li className="ctx-row" style={{ "--i": index } as CSSProperties}>
       <button
@@ -392,7 +393,7 @@ function UsedToolsGroup({ tools, index }: { tools: ContextStatsUsedTool[]; index
         <span>{c.usedTools}</span>
         <span className="flex-1" />
         <span className="tabular-nums text-muted">
-          {count} · {c.callCount.replace("{n}", String(total))}
+          {count} · {fillTemplate(c.callCount, { n: String(total) })}
         </span>
         <Icon
           name="chevron-down"
@@ -414,7 +415,7 @@ function UsedToolsGroup({ tools, index }: { tools: ContextStatsUsedTool[]; index
               </Tooltip>
               <span className="flex-1" />
               <span className="shrink-0 tabular-nums text-muted">
-                {c.callCount.replace("{n}", String(tool.count))}
+                {fillTemplate(c.callCount, { n: String(tool.count) })}
               </span>
             </li>
           ))}

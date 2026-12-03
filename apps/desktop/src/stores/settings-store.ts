@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { getPlatform } from "@/lib/platform";
-import { type PermissionMode, useAppStore } from "./app-store";
+import { useAppStore } from "./app-store";
 
 export type AgentModelMode = "automatic" | "manual";
 export type AgentReplyStyle = "简洁" | "标准" | "详细";
@@ -42,7 +42,6 @@ interface SettingsStoreState extends PersistedSettings {
   load: () => Promise<void>;
   patch: (
     partial: Partial<PersistedSettings> & {
-      permissionMode?: PermissionMode;
       autoCompaction?: boolean;
     },
   ) => Promise<boolean>;
@@ -52,7 +51,6 @@ const VALID_MODEL_MODES = new Set<string>(["automatic", "manual"]);
 const VALID_STYLES = new Set<string>(["简洁", "标准", "详细"]);
 const VALID_LANGS = new Set<string>(["跟随提问语言", "简体中文", "English"]);
 const VALID_PLANS = new Set<string>(["自动", "开启", "关闭"]);
-const VALID_PERMS = new Set<string>(["ask", "edit", "full"]);
 
 function parseSshServers(raw: unknown): SshServerConfig[] {
   if (!Array.isArray(raw)) return [];
@@ -128,9 +126,7 @@ export const useSettingsStore = create<SettingsStoreState>()((set, get) => ({
       if (rev !== settingsRev) return;
       const parsed = parseRaw(raw ?? {});
       set({ ...parsed, loaded: true, error: null });
-      if (typeof raw?.permissionMode === "string" && VALID_PERMS.has(raw.permissionMode)) {
-        useAppStore.getState().setPermissionMode(raw.permissionMode as PermissionMode);
-      }
+      // 权限模式只在对话框中切换，忽略 settings.json 中历史残留的 permissionMode，避免进入设置页时覆盖当前选择
       if (typeof raw?.autoCompaction === "boolean") {
         useAppStore.getState().setAutoCompaction(raw.autoCompaction);
       }
@@ -140,9 +136,8 @@ export const useSettingsStore = create<SettingsStoreState>()((set, get) => ({
   },
   patch: async (partial) => {
     settingsRev++;
-    const { permissionMode, autoCompaction, ...persistedPatch } = partial;
+    const { autoCompaction, ...persistedPatch } = partial;
     const prev = get();
-    const prevPerm = useAppStore.getState().permissionMode;
     const prevCompact = useAppStore.getState().autoCompaction;
     // 每个字段记录最近一次写入它的操作；失败时只回滚仍归本次操作所有的字段，
     // 避免较早请求失败覆盖较晚请求已成功保存的值
@@ -162,7 +157,6 @@ export const useSettingsStore = create<SettingsStoreState>()((set, get) => ({
     } else {
       set({ saving: true, error: null });
     }
-    if (permissionMode !== undefined) useAppStore.getState().setPermissionMode(permissionMode);
     if (autoCompaction !== undefined) useAppStore.getState().setAutoCompaction(autoCompaction);
 
     try {
@@ -184,7 +178,6 @@ export const useSettingsStore = create<SettingsStoreState>()((set, get) => ({
         saving: pendingSaves > 0,
         error: e instanceof Error && e.message ? e.message : "保存设置失败",
       });
-      if (stillOwns("permissionMode")) useAppStore.getState().setPermissionMode(prevPerm);
       if (stillOwns("autoCompaction")) useAppStore.getState().setAutoCompaction(prevCompact);
       return false;
     }
