@@ -417,8 +417,9 @@ impl ChannelHost {
         fs::remove_dir_all(&dir).map_err(|e| format!("清除渠道凭据目录失败，请关闭占用后重试：{e}"))
     }
 
-    /// 清掉没有对应已安装插件的 `channels/<名>` 数据目录（卸载时清理失败的残留）。
-    fn remove_orphan_data(&self, installed_plugins: &HashSet<String>) {
+    /// 清掉没有对应已安装插件的 `channels/<名>` 数据目录（卸载时清理失败的残留）；
+    /// `is_installed` 对仍可能属于已安装插件的名字返回真（宁可留下，也不误删凭据）。
+    fn remove_orphan_data(&self, is_installed: impl Fn(&str) -> bool) {
         let Ok(entries) = fs::read_dir(&self.root) else {
             return;
         };
@@ -426,7 +427,7 @@ impl ChannelHost {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if installed_plugins.contains(&name) || check_kind("plugin", &name).is_err() {
+            if check_kind("plugin", &name).is_err() || is_installed(&name) {
                 continue;
             }
             if let Err(e) = self.clear_data(&name) {
@@ -915,7 +916,8 @@ pub(crate) fn start(app: &AppHandle) {
         .filter(|e| e.record.kind == "plugin")
         .map(|e| e.record.name.clone())
         .collect();
-    host.remove_orphan_data(&plugin_names);
+    // 安装列表读取不完整时也不误删：插件目录仍在的名字一律保留
+    host.remove_orphan_data(|name| plugin_names.contains(name) || dirs.plugins.join(name).exists());
     for item in installed {
         if item.record.kind == "plugin"
             && item.record.channel.is_some()
@@ -2269,7 +2271,7 @@ mod tests {
         fs::create_dir_all(host.data_dir("gone")).unwrap();
         fs::write(host.data_dir("gone").join(CREDENTIALS_FILE), b"{}").unwrap();
         let installed: HashSet<String> = ["weixin".to_owned()].into_iter().collect();
-        host.remove_orphan_data(&installed);
+        host.remove_orphan_data(|n| installed.contains(n));
         assert!(host.data_dir("weixin").is_dir());
         assert!(!host.data_dir("gone").exists());
         let _ = fs::remove_dir_all(tmp);
