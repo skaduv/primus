@@ -145,14 +145,20 @@ fn map_generic_file(mask: u32) -> u32 {
 /// 上级的可继承 ACE `p` 按继承规则能否落到这一类子项上，成为子项的继承 ACE `c`（不看 SID 与掩码）：
 /// - 子文件：只有带 OI 的上级 ACE 会继承到文件（只带 CI 的不会）；
 /// - 子目录：带 CI 的上级 ACE 继承为子目录的 ACE；只带 OI（且没有 NO_PROPAGATE）的只在子目录上留下仅继承副本，
-///   不作用于子目录本身，所以子目录上的有效 ACE 不能由它解释。
+///   不作用于子目录本身，所以子目录上的有效 ACE 不能由它解释。子目录 ACE 继续向下的传播范围不能超出上级：
+///   OI / CI 只能是上级有的，上级带 NO_PROPAGATE 时继承下来的 ACE 不再带 OI / CI
+///   （否则递归时子目录多出的 OI / CI 会去解释上级本不给的下级权限）。
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn inherits_to(p: &AceEntry, c: &AceEntry, child_is_dir: bool) -> bool {
     if child_is_dir {
-        p.flags & ACE_FLAG_CONTAINER_INHERIT != 0
-            || (p.flags & ACE_FLAG_OBJECT_INHERIT != 0
-                && p.flags & ACE_FLAG_NO_PROPAGATE == 0
-                && c.flags & ACE_FLAG_INHERIT_ONLY != 0)
+        let propagate = c.flags & ACE_FLAGS_INHERITABLE;
+        let within =
+            propagate & !p.flags == 0 && (p.flags & ACE_FLAG_NO_PROPAGATE == 0 || propagate == 0);
+        within
+            && (p.flags & ACE_FLAG_CONTAINER_INHERIT != 0
+                || (p.flags & ACE_FLAG_OBJECT_INHERIT != 0
+                    && p.flags & ACE_FLAG_NO_PROPAGATE == 0
+                    && c.flags & ACE_FLAG_INHERIT_ONLY != 0))
     } else {
         p.flags & ACE_FLAG_OBJECT_INHERIT != 0
     }
@@ -2237,6 +2243,26 @@ mod tests {
             )]
         ));
         assert!(!dir_ok(&oi_only, &[entry(0, ACE_FLAG_INHERITED, &users)]));
+        // 上级只给 CI：移入的子目录多带 OI，会继续把权限传给文件，不能解释
+        assert!(!dir_ok(
+            &ci_only,
+            &[entry(0, ACE_FLAGS_INHERITABLE | ACE_FLAG_INHERITED, &users)]
+        ));
+        // 上级带 NO_PROPAGATE：子目录上的继承 ACE 不再带 OI / CI
+        let ci_np = [entry(
+            0,
+            ACE_FLAG_CONTAINER_INHERIT | ACE_FLAG_NO_PROPAGATE,
+            &users,
+        )];
+        assert!(dir_ok(&ci_np, &[entry(0, ACE_FLAG_INHERITED, &users)]));
+        assert!(!dir_ok(
+            &ci_np,
+            &[entry(
+                0,
+                ACE_FLAG_CONTAINER_INHERIT | ACE_FLAG_INHERITED,
+                &users
+            )]
+        ));
         // OI + NO_PROPAGATE 不到子目录
         let oi_np = [entry(
             0,
