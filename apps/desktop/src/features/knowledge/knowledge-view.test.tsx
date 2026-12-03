@@ -158,9 +158,11 @@ describe("知识库视图", () => {
     fireEvent.click(screen.getByRole("button", { name: td.submitLogin }));
 
     await waitFor(() => {
+      // 服务地址留空时显式带上默认地址，后端据此重置为默认
       expect(knowledgeAuthLogin).toHaveBeenCalledWith({
         email: "alice@example.com",
         password: "pass-123",
+        baseUrl: "http://172.16.16.154:45002",
       });
       expect(onOpenChange).toHaveBeenCalledWith(false);
     });
