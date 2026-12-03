@@ -337,6 +337,26 @@ describe("设置页", () => {
     await waitFor(() => expect(settingsSet).toHaveBeenCalledWith({ autoCompaction: false }));
   });
 
+  it("进入设置页再退出后，保持当前选择的权限模式不被历史 settings.json 覆盖", async () => {
+    useAppStore.getState().setPermissionMode("full");
+    setPlatformForTesting({
+      settingsGet: async () => ({ permissionMode: "ask", minimizeToTray: true }),
+      notificationSettingsGet: async () => ({
+        turnComplete: "background",
+        needsInput: true,
+        sound: true,
+      }),
+    } as unknown as Platform);
+
+    render(<SettingsView />);
+    await waitFor(() => expect(useSettingsStore.getState().loaded).toBe(true));
+    expect(useSettingsStore.getState().minimizeToTray).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: t.back }));
+    expect(useRouter().push).toHaveBeenCalledWith("/");
+    expect(useAppStore.getState().permissionMode).toBe("full");
+  });
+
   it("归档页仅展示归档命中，恢复直接保存，删除需要确认", async () => {
     const session: SessionSummary = {
       id: "archived",
