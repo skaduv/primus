@@ -200,8 +200,19 @@ export function createMockKnowledgeClient() {
       const pinMatch = /^\/api\/v1\/knowledge-bases\/([^/]+)\/pin$/.exec(route);
       if (method === "PUT" && pinMatch?.[1]) {
         const kbId = decodeURIComponent(pinMatch[1]);
-        kbs = kbs.map((kb) => (kb.id === kbId ? { ...kb, is_pinned: !kb.is_pinned } : kb));
-        return { success: true };
+        let nextPinned = false;
+        kbs = kbs.map((kb) => {
+          if (kb.id !== kbId) return kb;
+          nextPinned = !kb.is_pinned;
+          return { ...kb, is_pinned: nextPinned };
+        });
+        return {
+          success: true,
+          data: {
+            is_pinned: nextPinned,
+            pinned_at: nextPinned ? new Date().toISOString() : null,
+          },
+        };
       }
 
       const delMatch = /^\/api\/v1\/knowledge-bases\/([^/]+)$/.exec(route);

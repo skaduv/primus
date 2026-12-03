@@ -53,6 +53,7 @@ interface KnowledgeBaseItem {
   docCount: number;
   chunkCount?: number;
   pinned: boolean;
+  pinnedAt?: number;
   vlmEnabled: boolean;
   graphEnabled: boolean;
   embeddingModelId?: string;
@@ -251,7 +252,9 @@ export function KnowledgeView({
         const docCount =
           num(item.knowledge_count) ?? num(item.document_count) ?? num(item.doc_count) ?? 0;
         const chunkCount = num(item.chunk_count);
-        const pinned = bool(item.is_pinned);
+        const pinnedAtRaw = str(item.pinned_at);
+        const pinnedAt = pinnedAtRaw ? Date.parse(pinnedAtRaw) : undefined;
+        const pinned = bool(item.is_pinned) || Boolean(pinnedAtRaw);
         const vlm = asRecord(item.vlm_config);
         const storage = asRecord(item.storage_provider_config);
         const vlmEnabled =
@@ -270,6 +273,7 @@ export function KnowledgeView({
             docCount,
             ...(chunkCount !== undefined ? { chunkCount } : {}),
             pinned,
+            ...(pinnedAt !== undefined && Number.isFinite(pinnedAt) ? { pinnedAt } : {}),
             vlmEnabled,
             graphEnabled,
             ...(embeddingModel ? { embeddingModelId: embeddingModel } : {}),
@@ -277,8 +281,12 @@ export function KnowledgeView({
           },
         ];
       });
-      // 置顶项排在前面
-      list.sort((a, b) => Number(b.pinned) - Number(a.pinned));
+      // 置顶项排在前面，多个置顶项按 pinnedAt 倒序
+      list.sort((a, b) => {
+        if (a.pinned !== b.pinned) return Number(b.pinned) - Number(a.pinned);
+        if (a.pinned && b.pinned) return (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0);
+        return 0;
+      });
       setBases(list);
     } catch (e) {
       if (seq === basesReqSeq.current) {
@@ -505,7 +513,40 @@ export function KnowledgeView({
     setBasesError(null);
     try {
       const p = await getPlatform();
-      await p.knowledgeRequest("PUT", `/api/v1/knowledge-bases/${encodeURIComponent(kb.id)}/pin`);
+      const res = await p.knowledgeRequest(
+        "PUT",
+        `/api/v1/knowledge-bases/${encodeURIComponent(kb.id)}/pin`,
+        {},
+      );
+      const data = asRecord(asRecord(res)?.data) ?? asRecord(res);
+      if (data && typeof data.is_pinned === "boolean") {
+        const nextPinned = data.is_pinned;
+        const nextPinnedAtRaw = str(data.pinned_at);
+        const nextPinnedAt = nextPinnedAtRaw
+          ? Date.parse(nextPinnedAtRaw)
+          : nextPinned
+            ? Date.now()
+            : undefined;
+        setBases((prev) => {
+          const updated = prev.map((item) =>
+            item.id === kb.id
+              ? {
+                  ...item,
+                  pinned: nextPinned,
+                  ...(nextPinned && nextPinnedAt !== undefined && Number.isFinite(nextPinnedAt)
+                    ? { pinnedAt: nextPinnedAt }
+                    : { pinnedAt: undefined }),
+                }
+              : item,
+          );
+          updated.sort((a, b) => {
+            if (a.pinned !== b.pinned) return Number(b.pinned) - Number(a.pinned);
+            if (a.pinned && b.pinned) return (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0);
+            return 0;
+          });
+          return updated;
+        });
+      }
       await loadBases();
     } catch (e) {
       setBasesError(errorMessage(e, tc.pinFailed));
@@ -697,7 +738,7 @@ export function KnowledgeView({
           <p className="text-xs leading-relaxed text-muted">{t.emptyBasesHint}</p>
         </div>
       ) : (
-        <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="grid min-w-0 grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
           {bases.map((kb) => {
             const titleCount =
               kb.type === "faq" ? (kb.chunkCount ?? kb.docCount) : (kb.chunkCount ?? kb.docCount);
@@ -705,22 +746,22 @@ export function KnowledgeView({
             return (
               <article
                 key={kb.id}
-                className="settings-card group relative flex min-h-[162px] flex-col rounded-2xl transition-[box-shadow,transform] duration-150 hover:shadow-[0_6px_18px_-6px_rgb(0_0_0/0.1)] motion-reduce:transition-none"
+                className="settings-card group relative flex flex-col rounded-2xl transition-[box-shadow,transform] duration-150 hover:shadow-[0_6px_18px_-6px_rgb(0_0_0/0.1)] motion-reduce:transition-none"
               >
                 <button
                   type="button"
                   onClick={() => setActiveKbId(kb.id)}
-                  className="flex flex-1 cursor-pointer flex-col rounded-2xl p-4 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/45"
+                  className="flex flex-1 cursor-pointer flex-col rounded-2xl px-3.5 py-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/45"
                 >
-                  <div className="flex items-center gap-3 pr-14">
+                  <div className="flex items-center gap-2.5 pr-14">
                     <span
                       aria-hidden="true"
-                      className="grid size-9 shrink-0 place-items-center rounded-xl bg-accent/10 text-accent dark:bg-accent/15"
+                      className="grid size-8 shrink-0 place-items-center rounded-lg bg-accent/10 text-accent dark:bg-accent/15"
                     >
-                      <Icon name="folder" size="md" />
+                      <Icon name="folder" size="sm" />
                     </span>
-                    <div className="flex min-w-0 flex-1 items-baseline gap-1.5">
-                      <span className="truncate text-md font-semibold tracking-tight text-fg">
+                    <div className="flex min-w-0 flex-1 items-baseline gap-1">
+                      <span className="truncate text-sm font-semibold tracking-tight text-fg">
                         {kb.name}
                       </span>
                       <span className="shrink-0 text-sm font-medium text-fg tabular-nums">
@@ -729,22 +770,22 @@ export function KnowledgeView({
                     </div>
                   </div>
 
-                  <p className="mt-3 line-clamp-2 min-h-[38px] flex-1 text-xs leading-relaxed text-muted">
+                  <p className="mt-2 line-clamp-1 text-xs text-muted">
                     {kb.description || t.emptyDescription}
                   </p>
 
-                  <div className="mt-3 flex items-center gap-2 border-t border-black/[0.055] pt-3 dark:border-white/[0.06]">
-                    <span className="inline-flex items-center gap-1 rounded-md bg-black/[0.04] px-2 py-1 text-xs font-medium text-muted tabular-nums dark:bg-white/[0.07]">
+                  <div className="mt-2.5 flex items-center gap-1.5 border-t border-black/[0.055] pt-2.5 dark:border-white/[0.06]">
+                    <span className="inline-flex items-center gap-1 rounded-md bg-black/[0.04] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.07]">
                       <Icon name="file-text" size="xs" />
                       <span>{kb.docCount}</span>
                     </span>
                     {kb.vlmEnabled && (
-                      <span className="inline-flex items-center justify-center rounded-md bg-warning/10 px-1.5 py-1 text-warning dark:bg-warning/15">
+                      <span className="inline-flex items-center justify-center rounded-md bg-warning/10 px-1.5 py-0.5 text-warning dark:bg-warning/15">
                         <Icon name="image" size="xs" label={tc.multimodalEnabled} />
                       </span>
                     )}
                     {kb.graphEnabled && (
-                      <span className="inline-flex items-center justify-center rounded-md bg-accent/10 px-1.5 py-1 text-accent dark:bg-accent/15">
+                      <span className="inline-flex items-center justify-center rounded-md bg-accent/10 px-1.5 py-0.5 text-accent dark:bg-accent/15">
                         <Icon name="git-branch" size="xs" label={tc.graphEnabled} />
                       </span>
                     )}
@@ -752,16 +793,22 @@ export function KnowledgeView({
                 </button>
 
                 {/* 卡片右上角：置顶与更多操作 */}
-                <div className="absolute top-3.5 right-3 z-10 flex items-center gap-0.5">
+                <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-0.5">
                   <Tooltip content={kb.pinned ? tc.unpin : tc.pin}>
                     <button
                       type="button"
                       aria-label={kb.pinned ? tc.unpin : tc.pin}
+                      aria-pressed={kb.pinned}
                       disabled={isPinning}
-                      onClick={() => void handleTogglePin(kb)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleTogglePin(kb);
+                      }}
                       className={cn(
-                        "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/45",
-                        kb.pinned ? "text-accent" : "text-muted hover:text-fg",
+                        "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/45",
+                        kb.pinned
+                          ? "bg-warning/15 text-warning hover:bg-warning/20 dark:bg-warning/20"
+                          : "text-muted hover:bg-hover hover:text-fg",
                       )}
                     >
                       <Icon

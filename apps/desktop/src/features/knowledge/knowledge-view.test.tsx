@@ -39,6 +39,20 @@ describe("知识库视图", () => {
     ).toBeTruthy();
   });
 
+  it("支持点击卡片右上角置顶按钮切换置顶状态", async () => {
+    setPlatformForTesting(createMockPlatform());
+    render(<KnowledgeView />);
+
+    // 初始 RAG 已置顶，研发工程手册未置顶
+    const pinBtn = await screen.findByRole("button", { name: t.cardMenu.pin });
+    expect(pinBtn.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(pinBtn);
+
+    await waitFor(() => {
+      expect(screen.getAllByRole("button", { name: t.cardMenu.unpin })).toHaveLength(2);
+    });
+  });
+
   it("支持通过新建知识库弹窗创建知识库并刷新列表", async () => {
     setPlatformForTesting(createMockPlatform());
     const onCreateOpenChange = vi.fn();
