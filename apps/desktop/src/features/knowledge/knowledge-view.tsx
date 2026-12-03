@@ -4,14 +4,23 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { FileIcon, Icon } from "@/components/icons";
 import {
   GlassDialog,
+  GlassDialogClose,
   GlassDialogContent,
   GlassDialogDescription,
   GlassDialogTitle,
 } from "@/components/ui/glass-dialog";
+import {
+  GlassPopover,
+  GlassPopoverContent,
+  GlassPopoverItem,
+  GlassPopoverSeparator,
+  GlassPopoverTrigger,
+} from "@/components/ui/glass-popover";
 import { Tooltip } from "@/components/ui/tooltip";
 import { fileIconForName } from "@/features/chat/file-ref";
 import {
   SettingsAlert,
+  SettingsSelect,
   StatusPill,
   settingsButtonClass,
   settingsDangerButtonClass,
@@ -24,18 +33,30 @@ import { strings } from "@/lib/strings";
 import { cn } from "@/lib/utils";
 
 const t = strings.knowledge;
+const tc = t.cardMenu;
+const tCreate = t.createDialog;
 const td = t.authDialog;
 
 export interface KnowledgeViewProps {
   settingsOpen?: boolean;
   onSettingsOpenChange?: (open: boolean) => void;
+  createOpen?: boolean;
+  onCreateOpenChange?: (open: boolean) => void;
+  refreshTrigger?: number;
 }
 
 interface KnowledgeBaseItem {
   id: string;
   name: string;
   description: string;
-  docCount?: number;
+  type: "document" | "faq";
+  docCount: number;
+  chunkCount?: number;
+  pinned: boolean;
+  vlmEnabled: boolean;
+  graphEnabled: boolean;
+  embeddingModelId?: string;
+  summaryModelId?: string;
 }
 
 interface KnowledgeDocItem {
@@ -51,6 +72,14 @@ interface KnowledgeChunkItem {
   content: string;
 }
 
+interface RemoteModelItem {
+  id: string;
+  name: string;
+  type: string;
+}
+
+const DEFAULT_SEPARATORS = ["\n\n", "\n", "。", "！", "？", ";", "；"] as const;
+
 const asRecord = (v: unknown): Record<string, unknown> | undefined =>
   typeof v === "object" && v !== null && !Array.isArray(v)
     ? (v as Record<string, unknown>)
@@ -61,6 +90,8 @@ const str = (v: unknown): string | undefined =>
 
 const num = (v: unknown): number | undefined =>
   typeof v === "number" && Number.isFinite(v) ? v : undefined;
+
+const bool = (v: unknown): boolean => v === true;
 
 const toRecords = (items: unknown[]): Record<string, unknown>[] =>
   items.flatMap((x) => {
@@ -123,7 +154,13 @@ function statusMeta(raw: string | undefined): {
   return { label: raw, tone: "neutral" };
 }
 
-export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeViewProps = {}) {
+export function KnowledgeView({
+  settingsOpen,
+  onSettingsOpenChange,
+  createOpen,
+  onCreateOpenChange,
+  refreshTrigger = 0,
+}: KnowledgeViewProps = {}) {
   const formId = useId();
   const [internalSettingsOpen, setInternalSettingsOpen] = useState(false);
   const dialogOpen = settingsOpen ?? internalSettingsOpen;
@@ -133,6 +170,16 @@ export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeV
       else setInternalSettingsOpen(next);
     },
     [onSettingsOpenChange],
+  );
+
+  const [internalCreateOpen, setInternalCreateOpen] = useState(false);
+  const createDialogOpen = createOpen ?? internalCreateOpen;
+  const setCreateDialogOpen = useCallback(
+    (next: boolean) => {
+      if (onCreateOpenChange) onCreateOpenChange(next);
+      else setInternalCreateOpen(next);
+    },
+    [onCreateOpenChange],
   );
 
   const [authStatus, setAuthStatus] = useState<KnowledgeAuthStatus | null>(null);
@@ -147,13 +194,29 @@ export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeV
   const [submittingLogin, setSubmittingLogin] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
 
-  // 知识库与文档数据状态
+  // 新建知识库弹窗状态
+  const [newName, setNewName] = useState("");
+  const [newDesc, setNewDesc] = useState("");
+  const [remoteModels, setRemoteModels] = useState<RemoteModelItem[]>([]);
+  const [embeddingModelId, setEmbeddingModelId] = useState("");
+  const [summaryModelId, setSummaryModelId] = useState("");
+  const [showModelConfig, setShowModelConfig] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [creatingKb, setCreatingKb] = useState(false);
+
+  // 删除知识库确认状态
+  const [deletingTarget, setDeletingTarget] = useState<KnowledgeBaseItem | null>(null);
+  const [deletingKb, setDeletingKb] = useState(false);
+
+  // 知识库列表状态（主页默认只显示卡片，不展开文件列表）
   const [bases, setBases] = useState<KnowledgeBaseItem[]>([]);
   const [loadingBases, setLoadingBases] = useState(false);
   const [basesError, setBasesError] = useState<string | null>(null);
-  const [selectedKbId, setSelectedKbId] = useState<string | null>(null);
-  const [refreshTick, setRefreshTick] = useState(0);
+  const [pinningId, setPinningId] = useState<string | null>(null);
 
+  // 文件列表弹窗状态（点击卡片后弹出）
+  const [activeKbId, setActiveKbId] = useState<string | null>(null);
+  const [docsRefreshTick, setDocsRefreshTick] = useState(0);
   const [docs, setDocs] = useState<KnowledgeDocItem[]>([]);
   const [loadingDocs, setLoadingDocs] = useState(false);
   const [docsError, setDocsError] = useState<string | null>(null);
@@ -169,10 +232,7 @@ export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeV
   const docsReqSeq = useRef(0);
   const chunksReqSeq = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const applyAuthStatus = useCallback((status: KnowledgeAuthStatus) => {
-    setAuthStatus(status);
-  }, []);
+  const lastRefreshTrigger = useRef(refreshTrigger);
 
   const loadBases = useCallback(async () => {
     const seq = ++basesReqSeq.current;
@@ -187,14 +247,39 @@ export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeV
         if (!id) return [];
         const name = str(item.name) ?? id;
         const description = str(item.description) ?? "";
+        const kbType = str(item.type) === "faq" ? ("faq" as const) : ("document" as const);
         const docCount =
-          num(item.knowledge_count) ?? num(item.document_count) ?? num(item.doc_count);
-        return [{ id, name, description, ...(docCount !== undefined ? { docCount } : {}) }];
+          num(item.knowledge_count) ?? num(item.document_count) ?? num(item.doc_count) ?? 0;
+        const chunkCount = num(item.chunk_count);
+        const pinned = bool(item.is_pinned);
+        const vlm = asRecord(item.vlm_config);
+        const storage = asRecord(item.storage_provider_config);
+        const vlmEnabled =
+          bool(vlm?.enabled) ||
+          Boolean(str(storage?.provider) && str(storage?.provider) !== "local");
+        const extract = asRecord(item.extract_config);
+        const graphEnabled = bool(extract?.enabled);
+        const embeddingModel = str(item.embedding_model_id);
+        const summaryModel = str(item.summary_model_id);
+        return [
+          {
+            id,
+            name,
+            description,
+            type: kbType,
+            docCount,
+            ...(chunkCount !== undefined ? { chunkCount } : {}),
+            pinned,
+            vlmEnabled,
+            graphEnabled,
+            ...(embeddingModel ? { embeddingModelId: embeddingModel } : {}),
+            ...(summaryModel ? { summaryModelId: summaryModel } : {}),
+          },
+        ];
       });
+      // 置顶项排在前面
+      list.sort((a, b) => Number(b.pinned) - Number(a.pinned));
       setBases(list);
-      setSelectedKbId((prev) =>
-        prev && list.some((kb) => kb.id === prev) ? prev : (list[0]?.id ?? null),
-      );
     } catch (e) {
       if (seq === basesReqSeq.current) {
         setBasesError(errorMessage(e, t.loadBasesFailed));
@@ -213,7 +298,6 @@ export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeV
     getPlatform()
       .then(async (p) => {
         if (!p.knowledgeAuthStatus) {
-          // 兼容未提供鉴权状态接口的测试桩：直接加载列表
           if (!cancelled) {
             setCheckingAuth(false);
             void loadBases();
@@ -222,7 +306,7 @@ export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeV
         }
         const status = await p.knowledgeAuthStatus();
         if (cancelled) return;
-        applyAuthStatus(status);
+        setAuthStatus(status);
         setCheckingAuth(false);
         if (status.loggedIn) {
           void loadBases();
@@ -241,9 +325,20 @@ export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeV
       chunksReqSeq.current++;
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
-  }, [applyAuthStatus, loadBases]);
+  }, [loadBases]);
 
-  // 每次打开设置弹窗时用最新状态初始化表单
+  // 响应页头右上角刷新按钮触发
+  useEffect(() => {
+    if (refreshTrigger === lastRefreshTrigger.current) return;
+    lastRefreshTrigger.current = refreshTrigger;
+    if (authStatus && !authStatus.loggedIn) {
+      setDialogOpen(true);
+      return;
+    }
+    void loadBases();
+  }, [refreshTrigger, authStatus, loadBases, setDialogOpen]);
+
+  // 每次打开账号设置弹窗时初始化表单
   useEffect(() => {
     if (!dialogOpen) return;
     setAuthError(null);
@@ -255,12 +350,56 @@ export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeV
     setShowAdvancedUrl(Boolean(custom));
   }, [dialogOpen, authStatus]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshTick 用于手动点击刷新时重新加载当前知识库文档
+  // 每次打开新建知识库弹窗时初始化表单并加载默认模型列表
+  useEffect(() => {
+    if (!createDialogOpen) return;
+    setCreateError(null);
+    setNewName("");
+    setNewDesc("");
+    setShowModelConfig(false);
+
+    const fallbackEmbedding = bases.find((b) => b.embeddingModelId)?.embeddingModelId ?? "";
+    const fallbackSummary = bases.find((b) => b.summaryModelId)?.summaryModelId ?? "";
+    setEmbeddingModelId(fallbackEmbedding);
+    setSummaryModelId(fallbackSummary);
+
+    if (authStatus && !authStatus.loggedIn) return;
+    let cancelled = false;
+    getPlatform()
+      .then((p) => p.knowledgeRequest("GET", "/api/v1/models"))
+      .then((json) => {
+        if (cancelled) return;
+        const models = unwrapList(json).flatMap((m) => {
+          const id = str(m.id);
+          if (!id) return [];
+          const name = str(m.name) ?? str(m.display_name) ?? id;
+          const type = str(m.type) ?? "";
+          return [{ id, name, type }];
+        });
+        setRemoteModels(models);
+        const firstEmbedding =
+          models.find((m) => m.type.toLowerCase() === "embedding")?.id ?? fallbackEmbedding;
+        const firstSummary =
+          models.find((m) => {
+            const lower = m.type.toLowerCase();
+            return lower === "knowledgeqa" || lower === "llm" || lower === "chat";
+          })?.id ?? fallbackSummary;
+        if (firstEmbedding) setEmbeddingModelId((prev) => prev || firstEmbedding);
+        if (firstSummary) setSummaryModelId((prev) => prev || firstSummary);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [createDialogOpen, authStatus, bases]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: docsRefreshTick 用于手动刷新当前弹窗内文档
   useEffect(() => {
     setExpandedDocId(null);
     setChunks([]);
     setChunksError(null);
-    if (!selectedKbId) {
+    setFilterText("");
+    if (!activeKbId) {
       setDocs([]);
       setDocsError(null);
       return;
@@ -272,7 +411,7 @@ export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeV
       .then((p) =>
         p.knowledgeRequest(
           "GET",
-          `/api/v1/knowledge-bases/${encodeURIComponent(selectedKbId)}/knowledge?page=1&page_size=50`,
+          `/api/v1/knowledge-bases/${encodeURIComponent(activeKbId)}/knowledge?page=1&page_size=50`,
         ),
       )
       .then((json) => {
@@ -304,10 +443,10 @@ export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeV
           setLoadingDocs(false);
         }
       });
-  }, [selectedKbId, refreshTick]);
+  }, [activeKbId, docsRefreshTick]);
 
   const toggleDocChunks = (docId: string) => {
-    if (!selectedKbId) return;
+    if (!activeKbId) return;
     if (expandedDocId === docId) {
       chunksReqSeq.current++;
       setExpandedDocId(null);
@@ -360,6 +499,73 @@ export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeV
       .catch(() => {});
   };
 
+  const handleTogglePin = async (kb: KnowledgeBaseItem) => {
+    if (pinningId) return;
+    setPinningId(kb.id);
+    setBasesError(null);
+    try {
+      const p = await getPlatform();
+      await p.knowledgeRequest("PUT", `/api/v1/knowledge-bases/${encodeURIComponent(kb.id)}/pin`);
+      await loadBases();
+    } catch (e) {
+      setBasesError(errorMessage(e, tc.pinFailed));
+    } finally {
+      setPinningId(null);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deletingTarget || deletingKb) return;
+    setDeletingKb(true);
+    setBasesError(null);
+    try {
+      const p = await getPlatform();
+      await p.knowledgeRequest(
+        "DELETE",
+        `/api/v1/knowledge-bases/${encodeURIComponent(deletingTarget.id)}`,
+      );
+      if (activeKbId === deletingTarget.id) setActiveKbId(null);
+      setDeletingTarget(null);
+      await loadBases();
+    } catch (e) {
+      setBasesError(errorMessage(e, tc.deleteFailed));
+      setDeletingTarget(null);
+    } finally {
+      setDeletingKb(false);
+    }
+  };
+
+  const handleCreateSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (creatingKb) return;
+    const trimmedName = newName.trim();
+    if (!trimmedName) return;
+    setCreateError(null);
+    setCreatingKb(true);
+    try {
+      const p = await getPlatform();
+      const body: Record<string, unknown> = {
+        name: trimmedName,
+        description: newDesc.trim(),
+        type: "document",
+        chunking_config: {
+          chunk_size: 512,
+          chunk_overlap: 80,
+          separators: [...DEFAULT_SEPARATORS],
+        },
+      };
+      if (embeddingModelId.trim()) body.embedding_model_id = embeddingModelId.trim();
+      if (summaryModelId.trim()) body.summary_model_id = summaryModelId.trim();
+      await p.knowledgeRequest("POST", "/api/v1/knowledge-bases", body);
+      setCreateDialogOpen(false);
+      await loadBases();
+    } catch (e) {
+      setCreateError(errorMessage(e, tCreate.createFailed));
+    } finally {
+      setCreatingKb(false);
+    }
+  };
+
   const handleLoginSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (submittingLogin || loggingOut) return;
@@ -373,10 +579,9 @@ export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeV
         password,
         ...(trimmedUrl ? { baseUrl: trimmedUrl } : {}),
       });
-      applyAuthStatus(status);
+      setAuthStatus(status);
       setPassword("");
       setDialogOpen(false);
-      setRefreshTick((n) => n + 1);
       void loadBases();
     } catch (e) {
       setAuthError(errorMessage(e, td.loginFailed));
@@ -392,12 +597,12 @@ export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeV
     try {
       const p = await getPlatform();
       const status = await p.knowledgeAuthLogout();
-      applyAuthStatus(status);
+      setAuthStatus(status);
       basesReqSeq.current++;
       docsReqSeq.current++;
       chunksReqSeq.current++;
       setBases([]);
-      setSelectedKbId(null);
+      setActiveKbId(null);
       setDocs([]);
       setExpandedDocId(null);
       setChunks([]);
@@ -413,9 +618,9 @@ export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeV
     }
   };
 
-  const selectedKb = useMemo(
-    () => bases.find((kb) => kb.id === selectedKbId) ?? null,
-    [bases, selectedKbId],
+  const activeKb = useMemo(
+    () => bases.find((kb) => kb.id === activeKbId) ?? null,
+    [bases, activeKbId],
   );
 
   const filteredDocs = useMemo(() => {
@@ -423,16 +628,27 @@ export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeV
     return q ? docs.filter((d) => d.title.toLowerCase().includes(q)) : docs;
   }, [docs, filterText]);
 
-  const busyAuth = submittingLogin || loggingOut;
+  const embeddingOptions = useMemo(
+    () =>
+      remoteModels
+        .filter((m) => m.type.toLowerCase() === "embedding")
+        .map((m) => ({ value: m.id, label: m.name })),
+    [remoteModels],
+  );
 
-  const handleRefresh = useCallback(() => {
-    if (authStatus && !authStatus.loggedIn) {
-      setDialogOpen(true);
-      return;
-    }
-    setRefreshTick((n) => n + 1);
-    void loadBases();
-  }, [authStatus, loadBases, setDialogOpen]);
+  const summaryOptions = useMemo(
+    () =>
+      remoteModels
+        .filter((m) => {
+          const lower = m.type.toLowerCase();
+          return lower === "knowledgeqa" || lower === "llm" || lower === "chat";
+        })
+        .map((m) => ({ value: m.id, label: m.name })),
+    [remoteModels],
+  );
+
+  const busyAuth = submittingLogin || loggingOut;
+  const needsLoginForCreate = authStatus !== null && !authStatus.loggedIn;
 
   return (
     <div className="flex flex-col gap-5">
@@ -444,7 +660,7 @@ export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeV
               <span className="flex shrink-0 items-center gap-2">
                 <button
                   type="button"
-                  onClick={handleRefresh}
+                  onClick={() => void loadBases()}
                   className={cn(settingsButtonClass, "h-7 px-2.5 text-xs")}
                 >
                   <Icon name="refresh" size="xs" />
@@ -464,293 +680,559 @@ export function KnowledgeView({ settingsOpen, onSettingsOpenChange }: KnowledgeV
         />
       )}
 
-      <div className="settings-card grid min-w-0 grid-cols-1 overflow-hidden rounded-2xl md:grid-cols-[272px_minmax(0,1fr)] md:divide-x md:divide-black/[0.055] dark:md:divide-white/[0.06]">
-        {/* 左栏：知识库导航列表 */}
-        <div className="flex min-w-0 flex-col border-b border-black/[0.055] md:border-b-0 dark:border-white/[0.06]">
-          <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-black/[0.055] bg-black/[0.015] px-4 dark:border-white/[0.06] dark:bg-white/[0.02]">
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="text-xs font-semibold tracking-wide text-fg">{t.basesTitle}</span>
-              {!checkingAuth && !loadingBases && (
-                <span className="rounded-md bg-black/[0.045] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.07]">
-                  {bases.length} {t.baseCountUnit}
-                </span>
-              )}
-            </div>
-            <Tooltip content={t.refresh}>
-              <button
-                type="button"
-                aria-label={t.refresh}
-                disabled={checkingAuth || loadingBases}
-                onClick={handleRefresh}
-                className={settingsIconButtonClass}
-              >
-                <Icon
-                  name={checkingAuth || loadingBases ? "loader" : "refresh"}
-                  size="sm"
-                  className={cn((checkingAuth || loadingBases) && "session-spinner")}
-                />
-              </button>
-            </Tooltip>
-          </div>
-
-          <div className="scroll-thin flex min-h-[240px] flex-1 flex-col gap-1 overflow-y-auto p-2 md:max-h-[560px] md:min-h-[420px]">
-            {(checkingAuth || loadingBases) && bases.length === 0 ? (
-              <div className="flex flex-1 flex-col items-center justify-center gap-2.5 px-4 py-10 text-sm text-muted">
-                <Icon name="loader" size="sm" className="session-spinner text-muted" />
-                <span>{t.loadingBases}</span>
-              </div>
-            ) : bases.length === 0 ? (
-              <div className="flex flex-1 flex-col items-center justify-center gap-1.5 px-4 py-10 text-center">
-                <span
-                  aria-hidden="true"
-                  className="grid size-10 place-items-center rounded-xl bg-black/[0.04] text-muted ring-1 ring-inset ring-black/[0.05] dark:bg-white/[0.06] dark:ring-white/[0.08]"
-                >
-                  <Icon name="layers" size="md" />
-                </span>
-                <p className="mt-1 text-sm font-medium text-fg">{t.emptyBases}</p>
-                <p className="text-xs leading-relaxed text-muted">{t.emptyBasesHint}</p>
-              </div>
-            ) : (
-              bases.map((kb) => {
-                const active = kb.id === selectedKbId;
-                return (
-                  <button
-                    key={kb.id}
-                    type="button"
-                    aria-current={active ? "true" : undefined}
-                    onClick={() => setSelectedKbId(kb.id)}
-                    className={cn(
-                      "group flex w-full cursor-pointer items-start gap-2.5 rounded-xl px-3 py-2.5 text-left transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/45",
-                      active
-                        ? "bg-black/[0.055] ring-1 ring-inset ring-black/[0.06] dark:bg-white/[0.09] dark:ring-white/[0.09]"
-                        : "hover:bg-black/[0.025] dark:hover:bg-white/[0.04]",
-                    )}
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={cn(
-                        "mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg ring-1 ring-inset transition-colors duration-150",
-                        active
-                          ? "bg-surface text-fg ring-black/[0.07] dark:bg-white/[0.1] dark:ring-white/[0.12]"
-                          : "bg-black/[0.035] text-muted ring-black/[0.04] dark:bg-white/[0.05] dark:ring-white/[0.06]",
-                      )}
-                    >
-                      <Icon name={active ? "folder-open" : "folder"} size="xs" />
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="flex items-center justify-between gap-2">
-                        <span className="truncate text-sm font-medium text-fg">{kb.name}</span>
-                        {kb.docCount !== undefined && (
-                          <span className="shrink-0 rounded-md bg-black/[0.045] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.07]">
-                            {kb.docCount}
-                          </span>
-                        )}
-                      </span>
-                      {kb.description && (
-                        <span className="mt-0.5 line-clamp-2 block text-xs leading-relaxed text-muted">
-                          {kb.description}
-                        </span>
-                      )}
-                    </span>
-                  </button>
-                );
-              })
-            )}
-          </div>
+      {(checkingAuth || loadingBases) && bases.length === 0 ? (
+        <div className="settings-card flex min-h-[260px] flex-col items-center justify-center gap-2.5 rounded-2xl px-6 py-12 text-sm text-muted">
+          <Icon name="loader" size="md" className="session-spinner text-muted" />
+          <span>{t.loadingBases}</span>
         </div>
+      ) : bases.length === 0 ? (
+        <div className="settings-card flex min-h-[260px] flex-col items-center justify-center gap-1.5 rounded-2xl px-6 py-12 text-center">
+          <span
+            aria-hidden="true"
+            className="grid size-11 place-items-center rounded-xl bg-black/[0.04] text-muted ring-1 ring-inset ring-black/[0.05] dark:bg-white/[0.06] dark:ring-white/[0.08]"
+          >
+            <Icon name="folder" size="md" />
+          </span>
+          <p className="mt-2 text-sm font-medium text-fg">{t.emptyBases}</p>
+          <p className="text-xs leading-relaxed text-muted">{t.emptyBasesHint}</p>
+        </div>
+      ) : (
+        <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {bases.map((kb) => {
+            const titleCount =
+              kb.type === "faq" ? (kb.chunkCount ?? kb.docCount) : (kb.chunkCount ?? kb.docCount);
+            const isPinning = pinningId === kb.id;
+            return (
+              <article
+                key={kb.id}
+                className="settings-card group relative flex min-h-[162px] flex-col rounded-2xl transition-[box-shadow,transform] duration-150 hover:shadow-[0_6px_18px_-6px_rgb(0_0_0/0.1)] motion-reduce:transition-none"
+              >
+                <button
+                  type="button"
+                  onClick={() => setActiveKbId(kb.id)}
+                  className="flex flex-1 cursor-pointer flex-col rounded-2xl p-4 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/45"
+                >
+                  <div className="flex items-center gap-3 pr-14">
+                    <span
+                      aria-hidden="true"
+                      className="grid size-9 shrink-0 place-items-center rounded-xl bg-accent/10 text-accent dark:bg-accent/15"
+                    >
+                      <Icon name="folder" size="md" />
+                    </span>
+                    <div className="flex min-w-0 flex-1 items-baseline gap-1.5">
+                      <span className="truncate text-md font-semibold tracking-tight text-fg">
+                        {kb.name}
+                      </span>
+                      <span className="shrink-0 text-sm font-medium text-fg tabular-nums">
+                        ({titleCount})
+                      </span>
+                    </div>
+                  </div>
 
-        {/* 右栏：文档列表与切片内容 */}
-        <div className="flex min-w-0 flex-col">
-          <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-black/[0.055] bg-black/[0.015] px-4 dark:border-white/[0.06] dark:bg-white/[0.02]">
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="truncate text-xs font-semibold tracking-wide text-fg">
-                {selectedKb ? selectedKb.name : t.docsTitle}
+                  <p className="mt-3 line-clamp-2 min-h-[38px] flex-1 text-xs leading-relaxed text-muted">
+                    {kb.description || t.emptyDescription}
+                  </p>
+
+                  <div className="mt-3 flex items-center gap-2 border-t border-black/[0.055] pt-3 dark:border-white/[0.06]">
+                    <span className="inline-flex items-center gap-1 rounded-md bg-black/[0.04] px-2 py-1 text-xs font-medium text-muted tabular-nums dark:bg-white/[0.07]">
+                      <Icon name="file-text" size="xs" />
+                      <span>{kb.docCount}</span>
+                    </span>
+                    {kb.vlmEnabled && (
+                      <span className="inline-flex items-center justify-center rounded-md bg-warning/10 px-1.5 py-1 text-warning dark:bg-warning/15">
+                        <Icon name="image" size="xs" label={tc.multimodalEnabled} />
+                      </span>
+                    )}
+                    {kb.graphEnabled && (
+                      <span className="inline-flex items-center justify-center rounded-md bg-accent/10 px-1.5 py-1 text-accent dark:bg-accent/15">
+                        <Icon name="git-branch" size="xs" label={tc.graphEnabled} />
+                      </span>
+                    )}
+                  </div>
+                </button>
+
+                {/* 卡片右上角：置顶与更多操作 */}
+                <div className="absolute top-3.5 right-3 z-10 flex items-center gap-0.5">
+                  <Tooltip content={kb.pinned ? tc.unpin : tc.pin}>
+                    <button
+                      type="button"
+                      aria-label={kb.pinned ? tc.unpin : tc.pin}
+                      disabled={isPinning}
+                      onClick={() => void handleTogglePin(kb)}
+                      className={cn(
+                        "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/45",
+                        kb.pinned ? "text-accent" : "text-muted hover:text-fg",
+                      )}
+                    >
+                      <Icon
+                        name={isPinning ? "loader" : "pin"}
+                        size="sm"
+                        className={cn(isPinning && "session-spinner")}
+                      />
+                    </button>
+                  </Tooltip>
+
+                  <GlassPopover>
+                    <GlassPopoverTrigger asChild>
+                      <button
+                        type="button"
+                        aria-label={tc.moreAriaLabel}
+                        className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/45"
+                      >
+                        <Icon name="more" size="sm" />
+                      </button>
+                    </GlassPopoverTrigger>
+                    <GlassPopoverContent align="end" minWidth={168}>
+                      <GlassPopoverItem
+                        icon={<Icon name="folder-open" size="sm" />}
+                        label={tc.openFiles}
+                        onSelect={() => setActiveKbId(kb.id)}
+                      />
+                      <GlassPopoverItem
+                        icon={<Icon name="pin" size="sm" />}
+                        label={kb.pinned ? tc.unpin : tc.pin}
+                        onSelect={() => void handleTogglePin(kb)}
+                      />
+                      <GlassPopoverSeparator />
+                      <GlassPopoverItem
+                        destructive
+                        icon={<Icon name="trash" size="sm" />}
+                        label={tc.delete}
+                        onSelect={() => setDeletingTarget(kb)}
+                      />
+                    </GlassPopoverContent>
+                  </GlassPopover>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {/* 点击知识库卡片后弹出的「所有文件」宽弹窗 */}
+      <GlassDialog
+        open={activeKb !== null}
+        onOpenChange={(next) => {
+          if (!next) setActiveKbId(null);
+        }}
+      >
+        <GlassDialogContent bodyClassName="w-[min(calc(100vw-3rem),760px)] overflow-hidden p-0">
+          <div className="flex items-start justify-between gap-4 border-b border-black/[0.06] px-6 py-4 dark:border-white/[0.07]">
+            <div className="flex min-w-0 items-center gap-3">
+              <span
+                aria-hidden="true"
+                className="grid size-9 shrink-0 place-items-center rounded-xl bg-accent/10 text-accent dark:bg-accent/15"
+              >
+                <Icon name="folder-open" size="md" />
               </span>
-              {selectedKb && !loadingDocs && (
-                <span className="shrink-0 rounded-md bg-black/[0.045] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.07]">
-                  {docs.length} {t.docCountUnit}
-                </span>
-              )}
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <GlassDialogTitle className="truncate">{activeKb?.name}</GlassDialogTitle>
+                  {!loadingDocs && (
+                    <span className="shrink-0 rounded-md bg-black/[0.05] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.08]">
+                      {docs.length} {t.docCountUnit}
+                    </span>
+                  )}
+                </div>
+                <GlassDialogDescription className="mt-0.5 truncate text-xs">
+                  {activeKb?.description || t.emptyDescription}
+                </GlassDialogDescription>
+              </div>
             </div>
 
-            {selectedKb && (
-              <div className="relative flex w-40 shrink-0 items-center sm:w-52">
-                <span className="pointer-events-none absolute left-2.5 flex text-muted">
-                  <Icon name="search" size="xs" />
-                </span>
-                <input
-                  type="text"
-                  value={filterText}
-                  onChange={(e) => setFilterText(e.target.value)}
-                  placeholder={t.searchDocsPlaceholder}
-                  aria-label={t.searchDocsPlaceholder}
-                  className={cn(settingsInputClass, "h-7 py-1 pr-7 pl-7 text-xs")}
-                />
-                {filterText && (
-                  <button
-                    type="button"
-                    aria-label={t.clearSearch}
-                    onClick={() => setFilterText("")}
-                    className="absolute right-1.5 grid size-5 cursor-pointer place-items-center rounded text-muted hover:bg-hover hover:text-fg"
-                  >
-                    <Icon name="x" size="2xs" />
-                  </button>
-                )}
-              </div>
-            )}
+            <div className="flex shrink-0 items-center gap-1">
+              <Tooltip content={t.refreshDocs}>
+                <button
+                  type="button"
+                  aria-label={t.refreshDocs}
+                  disabled={loadingDocs}
+                  onClick={() => setDocsRefreshTick((n) => n + 1)}
+                  className={settingsIconButtonClass}
+                >
+                  <Icon
+                    name={loadingDocs ? "loader" : "refresh"}
+                    size="sm"
+                    className={cn(loadingDocs && "session-spinner")}
+                  />
+                </button>
+              </Tooltip>
+              <GlassDialogClose asChild>
+                <button
+                  type="button"
+                  aria-label={t.closeDialog}
+                  className={settingsIconButtonClass}
+                >
+                  <Icon name="x" size="sm" />
+                </button>
+              </GlassDialogClose>
+            </div>
           </div>
 
-          {selectedKb?.description && (
-            <p className="border-b border-black/[0.045] px-4 py-2.5 text-xs leading-relaxed text-muted dark:border-white/[0.05]">
-              {selectedKb.description}
-            </p>
-          )}
+          <div className="border-b border-black/[0.05] px-6 py-3 dark:border-white/[0.06]">
+            <div className="relative flex items-center">
+              <span className="pointer-events-none absolute left-3 flex text-muted">
+                <Icon name="search" size="sm" />
+              </span>
+              <input
+                type="text"
+                value={filterText}
+                onChange={(e) => setFilterText(e.target.value)}
+                placeholder={t.searchDocsPlaceholder}
+                aria-label={t.searchDocsPlaceholder}
+                className={cn(settingsInputClass, "pr-8 pl-9")}
+              />
+              {filterText && (
+                <button
+                  type="button"
+                  aria-label={t.clearSearch}
+                  onClick={() => setFilterText("")}
+                  className="absolute right-2 grid size-6 cursor-pointer place-items-center rounded-md text-muted hover:bg-hover hover:text-fg"
+                >
+                  <Icon name="x" size="xs" />
+                </button>
+              )}
+            </div>
+          </div>
 
-          <div className="scroll-thin flex min-h-[300px] flex-1 flex-col overflow-y-auto md:max-h-[560px] md:min-h-[420px]">
-            {!selectedKb ? (
-              <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 py-12 text-center">
+          <div className="scroll-thin max-h-[60vh] min-h-[280px] overflow-y-auto">
+            {docsError && (
+              <div className="px-6 pt-4">
+                <SettingsAlert message={docsError} />
+              </div>
+            )}
+
+            {loadingDocs ? (
+              <div className="flex min-h-[240px] items-center justify-center gap-2 px-6 py-10 text-sm text-muted">
+                <Icon name="loader" size="sm" className="session-spinner text-muted" />
+                <span>{t.loadingDocs}</span>
+              </div>
+            ) : filteredDocs.length === 0 ? (
+              <div className="flex min-h-[240px] flex-col items-center justify-center gap-1.5 px-6 py-10 text-center">
                 <span
                   aria-hidden="true"
                   className="grid size-10 place-items-center rounded-xl bg-black/[0.04] text-muted ring-1 ring-inset ring-black/[0.05] dark:bg-white/[0.06] dark:ring-white/[0.08]"
                 >
-                  <Icon name="file-text" size="md" />
+                  <Icon name={docs.length === 0 ? "file-text" : "search"} size="md" />
                 </span>
-                <p className="text-sm text-muted">{t.selectBaseHint}</p>
+                <p className="mt-1 text-sm font-medium text-fg">
+                  {docs.length === 0 ? t.emptyDocs : t.emptyFilteredDocs}
+                </p>
+                {docs.length === 0 && (
+                  <p className="text-xs leading-relaxed text-muted">{t.emptyDocsHint}</p>
+                )}
               </div>
             ) : (
-              <>
-                {docsError && (
-                  <div className="p-4">
-                    <SettingsAlert message={docsError} />
-                  </div>
-                )}
+              <div className="divide-y divide-black/[0.055] dark:divide-white/[0.06]">
+                {filteredDocs.map((doc) => {
+                  const open = expandedDocId === doc.id;
+                  const meta = statusMeta(doc.status);
+                  const sizeLabel = formatBytes(doc.fileSize);
+                  return (
+                    <div key={doc.id} className="flex flex-col">
+                      <button
+                        type="button"
+                        aria-expanded={open}
+                        onClick={() => toggleDocChunks(doc.id)}
+                        className={cn(
+                          "flex w-full cursor-pointer items-center justify-between gap-3 px-6 py-3.5 text-left transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/45",
+                          open
+                            ? "bg-black/[0.03] dark:bg-white/[0.05]"
+                            : "hover:bg-black/[0.02] dark:hover:bg-white/[0.03]",
+                        )}
+                      >
+                        <span className="flex min-w-0 flex-1 items-center gap-2.5">
+                          <FileIcon name={fileIconForName(doc.title)} size="sm" />
+                          <span className="min-w-0 flex-1 truncate text-sm font-medium text-fg">
+                            {doc.title}
+                          </span>
+                        </span>
+                        <span className="flex shrink-0 items-center gap-2.5">
+                          {sizeLabel && (
+                            <span className="text-xs text-muted tabular-nums">{sizeLabel}</span>
+                          )}
+                          {meta && <StatusPill tone={meta.tone}>{meta.label}</StatusPill>}
+                          <Icon
+                            name={open ? "chevron-down" : "chevron-right"}
+                            size="sm"
+                            className="text-muted"
+                          />
+                        </span>
+                      </button>
 
-                {loadingDocs ? (
-                  <div className="flex flex-1 items-center justify-center gap-2 px-4 py-12 text-sm text-muted">
-                    <Icon name="loader" size="sm" className="session-spinner text-muted" />
-                    <span>{t.loadingDocs}</span>
-                  </div>
-                ) : filteredDocs.length === 0 ? (
-                  <div className="flex flex-1 flex-col items-center justify-center gap-1.5 px-6 py-12 text-center">
-                    <span
-                      aria-hidden="true"
-                      className="grid size-10 place-items-center rounded-xl bg-black/[0.04] text-muted ring-1 ring-inset ring-black/[0.05] dark:bg-white/[0.06] dark:ring-white/[0.08]"
-                    >
-                      <Icon name={docs.length === 0 ? "file-text" : "search"} size="md" />
-                    </span>
-                    <p className="mt-1 text-sm font-medium text-fg">
-                      {docs.length === 0 ? t.emptyDocs : t.emptyFilteredDocs}
-                    </p>
-                    {docs.length === 0 && (
-                      <p className="text-xs leading-relaxed text-muted">{t.emptyDocsHint}</p>
-                    )}
-                  </div>
-                ) : (
-                  <div className="divide-y divide-black/[0.05] dark:divide-white/[0.06]">
-                    {filteredDocs.map((doc) => {
-                      const open = expandedDocId === doc.id;
-                      const meta = statusMeta(doc.status);
-                      const sizeLabel = formatBytes(doc.fileSize);
-                      return (
-                        <div key={doc.id} className="flex flex-col">
-                          <button
-                            type="button"
-                            aria-expanded={open}
-                            onClick={() => toggleDocChunks(doc.id)}
-                            className={cn(
-                              "flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/45",
-                              open
-                                ? "bg-black/[0.025] dark:bg-white/[0.04]"
-                                : "hover:bg-black/[0.02] dark:hover:bg-white/[0.03]",
-                            )}
-                          >
-                            <span className="flex min-w-0 flex-1 items-center gap-2.5">
-                              <FileIcon name={fileIconForName(doc.title)} size="sm" />
-                              <span className="min-w-0 flex-1 truncate text-sm font-medium text-fg">
-                                {doc.title}
-                              </span>
-                            </span>
-                            <span className="flex shrink-0 items-center gap-2.5">
-                              {sizeLabel && (
-                                <span className="text-xs text-muted tabular-nums">{sizeLabel}</span>
-                              )}
-                              {meta && <StatusPill tone={meta.tone}>{meta.label}</StatusPill>}
+                      {open && (
+                        <div className="border-t border-black/[0.045] bg-black/[0.02] px-6 py-3.5 dark:border-white/[0.05] dark:bg-white/[0.025]">
+                          {loadingChunks ? (
+                            <div className="flex items-center gap-2 py-2 text-xs text-muted">
                               <Icon
-                                name={open ? "chevron-down" : "chevron-right"}
-                                size="sm"
-                                className="text-muted"
+                                name="loader"
+                                size="xs"
+                                className="session-spinner text-muted"
                               />
-                            </span>
-                          </button>
-
-                          {open && (
-                            <div className="border-t border-black/[0.045] bg-black/[0.018] px-4 py-3.5 dark:border-white/[0.05] dark:bg-white/[0.025]">
-                              {loadingChunks ? (
-                                <div className="flex items-center gap-2 py-3 text-xs text-muted">
-                                  <Icon
-                                    name="loader"
-                                    size="xs"
-                                    className="session-spinner text-muted"
-                                  />
-                                  <span>{t.loadingChunks}</span>
-                                </div>
-                              ) : chunksError ? (
-                                <SettingsAlert message={chunksError} />
-                              ) : chunks.length === 0 ? (
-                                <p className="py-2 text-xs text-muted">{t.emptyChunks}</p>
-                              ) : (
-                                <div className="scroll-thin flex max-h-80 flex-col gap-2.5 overflow-y-auto pr-1">
-                                  {chunks.map((c) => {
-                                    const copied = copiedChunkId === c.id;
-                                    return (
-                                      <div
-                                        key={c.id}
-                                        className="rounded-xl bg-surface p-3.5 ring-1 ring-inset ring-black/[0.06] dark:bg-white/[0.045] dark:ring-white/[0.08]"
-                                      >
-                                        <div className="mb-1.5 flex items-center justify-between gap-2">
-                                          <span className="rounded-md bg-black/[0.04] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.07]">
-                                            {t.chunkLabel} #{c.index}
-                                          </span>
-                                          <Tooltip content={copied ? t.copiedChunk : t.copyChunk}>
-                                            <button
-                                              type="button"
-                                              aria-label={t.copyChunk}
-                                              onClick={() => handleCopyChunk(c)}
-                                              className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 text-2xs text-muted transition-colors hover:bg-hover hover:text-fg"
-                                            >
-                                              <Icon
-                                                name={copied ? "check" : "copy"}
-                                                size="xs"
-                                                className={copied ? "text-success" : "text-muted"}
-                                              />
-                                              {copied && (
-                                                <span className="text-success">
-                                                  {t.copiedChunk}
-                                                </span>
-                                              )}
-                                            </button>
-                                          </Tooltip>
-                                        </div>
-                                        <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-fg">
-                                          {c.content}
-                                        </p>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              )}
+                              <span>{t.loadingChunks}</span>
+                            </div>
+                          ) : chunksError ? (
+                            <SettingsAlert message={chunksError} />
+                          ) : chunks.length === 0 ? (
+                            <p className="py-2 text-xs text-muted">{t.emptyChunks}</p>
+                          ) : (
+                            <div className="scroll-thin flex max-h-72 flex-col gap-2.5 overflow-y-auto pr-1">
+                              {chunks.map((c) => {
+                                const copied = copiedChunkId === c.id;
+                                return (
+                                  <div
+                                    key={c.id}
+                                    className="rounded-xl bg-surface p-3.5 ring-1 ring-inset ring-black/[0.06] dark:bg-white/[0.05] dark:ring-white/[0.08]"
+                                  >
+                                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                                      <span className="rounded-md bg-black/[0.04] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.07]">
+                                        {t.chunkLabel} #{c.index}
+                                      </span>
+                                      <Tooltip content={copied ? t.copiedChunk : t.copyChunk}>
+                                        <button
+                                          type="button"
+                                          aria-label={t.copyChunk}
+                                          onClick={() => handleCopyChunk(c)}
+                                          className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 text-2xs text-muted transition-colors hover:bg-hover hover:text-fg"
+                                        >
+                                          <Icon
+                                            name={copied ? "check" : "copy"}
+                                            size="xs"
+                                            className={copied ? "text-success" : "text-muted"}
+                                          />
+                                          {copied && (
+                                            <span className="text-success">{t.copiedChunk}</span>
+                                          )}
+                                        </button>
+                                      </Tooltip>
+                                    </div>
+                                    <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-fg">
+                                      {c.content}
+                                    </p>
+                                  </div>
+                                );
+                              })}
                             </div>
                           )}
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
-        </div>
-      </div>
+        </GlassDialogContent>
+      </GlassDialog>
+
+      {/* 右上角「新建知识库」弹窗 */}
+      <GlassDialog
+        open={createDialogOpen}
+        onOpenChange={(next) => {
+          if (!next && !creatingKb) setCreateDialogOpen(false);
+        }}
+      >
+        <GlassDialogContent>
+          <GlassDialogTitle>{tCreate.title}</GlassDialogTitle>
+          <GlassDialogDescription>{tCreate.description}</GlassDialogDescription>
+
+          {needsLoginForCreate ? (
+            <div className="mt-4 flex flex-col gap-4">
+              <SettingsAlert tone="neutral" message={tCreate.loginRequired} />
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCreateDialogOpen(false)}
+                  className={settingsButtonClass}
+                >
+                  {tCreate.cancel}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreateDialogOpen(false);
+                    setDialogOpen(true);
+                  }}
+                  className={settingsPrimaryButtonClass}
+                >
+                  <Icon name="settings" size="sm" />
+                  <span>{t.settingsAction}</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              {createError && <SettingsAlert message={createError} className="mt-4" />}
+
+              <form className="mt-4 space-y-3.5" onSubmit={(e) => void handleCreateSubmit(e)}>
+                <div>
+                  <label
+                    htmlFor={`${formId}-kb-name`}
+                    className="mb-1.5 block text-xs font-medium text-muted"
+                  >
+                    {tCreate.nameLabel}
+                  </label>
+                  <input
+                    id={`${formId}-kb-name`}
+                    type="text"
+                    required
+                    autoComplete="off"
+                    disabled={creatingKb}
+                    value={newName}
+                    onChange={(e) => {
+                      setCreateError(null);
+                      setNewName(e.target.value);
+                    }}
+                    placeholder={tCreate.namePlaceholder}
+                    className={settingsInputClass}
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor={`${formId}-kb-desc`}
+                    className="mb-1.5 block text-xs font-medium text-muted"
+                  >
+                    {tCreate.descriptionLabel}
+                  </label>
+                  <textarea
+                    id={`${formId}-kb-desc`}
+                    rows={3}
+                    disabled={creatingKb}
+                    value={newDesc}
+                    onChange={(e) => {
+                      setCreateError(null);
+                      setNewDesc(e.target.value);
+                    }}
+                    placeholder={tCreate.descriptionPlaceholder}
+                    className={cn(settingsInputClass, "resize-none")}
+                  />
+                </div>
+
+                {(embeddingOptions.length > 0 || summaryOptions.length > 0) && (
+                  <div className="pt-0.5">
+                    <button
+                      type="button"
+                      disabled={creatingKb}
+                      onClick={() => setShowModelConfig((v) => !v)}
+                      className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-muted transition-colors hover:text-fg"
+                    >
+                      <Icon name={showModelConfig ? "chevron-down" : "chevron-right"} size="xs" />
+                      <span>{tCreate.advancedToggle}</span>
+                    </button>
+
+                    {showModelConfig && (
+                      <div className="mt-2.5 space-y-3">
+                        {embeddingOptions.length > 0 && (
+                          <div>
+                            <label
+                              htmlFor={`${formId}-emb-model`}
+                              className="mb-1.5 block text-xs font-medium text-muted"
+                            >
+                              {tCreate.embeddingModelLabel}
+                            </label>
+                            <SettingsSelect
+                              id={`${formId}-emb-model`}
+                              aria-label={tCreate.embeddingModelLabel}
+                              value={embeddingModelId || embeddingOptions[0]?.value || ""}
+                              onValueChange={setEmbeddingModelId}
+                              options={embeddingOptions}
+                              disabled={creatingKb}
+                              wrapperClassName="w-full"
+                              className="w-full"
+                            />
+                          </div>
+                        )}
+                        {summaryOptions.length > 0 && (
+                          <div>
+                            <label
+                              htmlFor={`${formId}-sum-model`}
+                              className="mb-1.5 block text-xs font-medium text-muted"
+                            >
+                              {tCreate.summaryModelLabel}
+                            </label>
+                            <SettingsSelect
+                              id={`${formId}-sum-model`}
+                              aria-label={tCreate.summaryModelLabel}
+                              value={summaryModelId || summaryOptions[0]?.value || ""}
+                              onValueChange={setSummaryModelId}
+                              options={summaryOptions}
+                              disabled={creatingKb}
+                              wrapperClassName="w-full"
+                              className="w-full"
+                            />
+                          </div>
+                        )}
+                        <p className="text-2xs text-muted">{tCreate.modelAutoHint}</p>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={creatingKb}
+                    onClick={() => setCreateDialogOpen(false)}
+                    className={settingsButtonClass}
+                  >
+                    {tCreate.cancel}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={creatingKb || !newName.trim()}
+                    className={settingsPrimaryButtonClass}
+                  >
+                    <Icon
+                      name={creatingKb ? "loader" : "plus"}
+                      size="sm"
+                      className={cn(creatingKb && "session-spinner")}
+                    />
+                    <span>{creatingKb ? tCreate.submitting : tCreate.submit}</span>
+                  </button>
+                </div>
+              </form>
+            </>
+          )}
+        </GlassDialogContent>
+      </GlassDialog>
+
+      {/* 删除知识库二次确认弹窗 */}
+      <GlassDialog
+        open={deletingTarget !== null}
+        onOpenChange={(next) => {
+          if (!next && !deletingKb) setDeletingTarget(null);
+        }}
+      >
+        <GlassDialogContent>
+          <GlassDialogTitle>{tc.delete}</GlassDialogTitle>
+          <GlassDialogDescription>
+            {deletingTarget ? tc.deleteConfirmBody.replace("{name}", deletingTarget.name) : ""}
+          </GlassDialogDescription>
+          <div className="mt-5 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={deletingKb}
+              onClick={() => setDeletingTarget(null)}
+              className={settingsButtonClass}
+            >
+              {tCreate.cancel}
+            </button>
+            <button
+              type="button"
+              disabled={deletingKb}
+              onClick={() => void handleConfirmDelete()}
+              className={settingsDangerButtonClass}
+            >
+              <Icon
+                name={deletingKb ? "loader" : "trash"}
+                size="sm"
+                className={cn(deletingKb && "session-spinner")}
+              />
+              <span>{tc.confirmDelete}</span>
+            </button>
+          </div>
+        </GlassDialogContent>
+      </GlassDialog>
 
       {/* 右上角「设置」按钮打开的知识库账号配置弹窗 */}
       <GlassDialog

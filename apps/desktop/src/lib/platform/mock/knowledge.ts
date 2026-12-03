@@ -4,19 +4,50 @@ import type { KnowledgeAuthStatus, KnowledgeLoginInput } from "../types";
 
 const MOCK_DEFAULT_BASE_URL = "http://172.16.16.154:45002";
 
-const MOCK_KBS = [
+interface MockKb {
+  id: string;
+  name: string;
+  description: string;
+  type: "document" | "faq";
+  knowledge_count: number;
+  chunk_count: number;
+  is_pinned: boolean;
+  embedding_model_id: string;
+  summary_model_id: string;
+  vlm_config: { enabled: boolean };
+  extract_config?: { enabled: boolean };
+}
+
+const INITIAL_MOCK_KBS: readonly MockKb[] = [
   {
     id: "kb-arch",
-    name: "系统架构与接口规范",
-    description: "核心服务拓扑、鉴权约定与跨端协议说明",
-    knowledge_count: 2,
+    name: "RAG",
+    description: "",
+    type: "document",
+    knowledge_count: 8,
+    chunk_count: 12,
+    is_pinned: true,
+    embedding_model_id: "emb-default",
+    summary_model_id: "llm-default",
+    vlm_config: { enabled: true },
   },
   {
     id: "kb-handbook",
     name: "研发工程手册",
     description: "发布流程、代码审查与版本发布检查清单",
+    type: "document",
     knowledge_count: 1,
+    chunk_count: 3,
+    is_pinned: false,
+    embedding_model_id: "emb-default",
+    summary_model_id: "llm-default",
+    vlm_config: { enabled: false },
   },
+];
+
+const MOCK_MODELS = [
+  { id: "emb-default", name: "bge-m3", type: "Embedding" },
+  { id: "llm-default", name: "deepseek-chat", type: "KnowledgeQA" },
 ];
 
 const MOCK_DOCS: Record<
@@ -95,6 +126,8 @@ export function createMockKnowledgeClient() {
     username: "演示账号",
     tenantName: "默认工作区",
   };
+  let kbs: MockKb[] = structuredClone([...INITIAL_MOCK_KBS]);
+  let nextSeq = 1;
 
   return {
     async authStatus(): Promise<KnowledgeAuthStatus> {
@@ -134,6 +167,54 @@ export function createMockKnowledgeClient() {
       if (!state.loggedIn) {
         throw new Error("尚未登录知识库账号，请点击右上角设置进行配置");
       }
+      if (!path.startsWith("/api/v1")) {
+        throw new Error("知识库请求路径必须以 /api/v1/ 开头");
+      }
+      const [route = ""] = path.split("?");
+
+      if (method === "GET" && route === "/api/v1/knowledge-bases") {
+        return { success: true, data: structuredClone(kbs) };
+      }
+
+      if (method === "POST" && route === "/api/v1/knowledge-bases") {
+        const name = typeof body?.name === "string" ? body.name.trim() : "";
+        if (!name) throw new Error("知识库名称不能为空");
+        const created: MockKb = {
+          id: `kb-new-${nextSeq++}`,
+          name,
+          description: typeof body?.description === "string" ? body.description.trim() : "",
+          type: "document",
+          knowledge_count: 0,
+          chunk_count: 0,
+          is_pinned: false,
+          embedding_model_id:
+            typeof body?.embedding_model_id === "string" ? body.embedding_model_id : "emb-default",
+          summary_model_id:
+            typeof body?.summary_model_id === "string" ? body.summary_model_id : "llm-default",
+          vlm_config: { enabled: false },
+        };
+        kbs = [created, ...kbs];
+        return { success: true, data: structuredClone(created) };
+      }
+
+      const pinMatch = /^\/api\/v1\/knowledge-bases\/([^/]+)\/pin$/.exec(route);
+      if (method === "PUT" && pinMatch?.[1]) {
+        const kbId = decodeURIComponent(pinMatch[1]);
+        kbs = kbs.map((kb) => (kb.id === kbId ? { ...kb, is_pinned: !kb.is_pinned } : kb));
+        return { success: true };
+      }
+
+      const delMatch = /^\/api\/v1\/knowledge-bases\/([^/]+)$/.exec(route);
+      if (method === "DELETE" && delMatch?.[1]) {
+        const kbId = decodeURIComponent(delMatch[1]);
+        kbs = kbs.filter((kb) => kb.id !== kbId);
+        return { success: true };
+      }
+
+      if (method === "GET" && route === "/api/v1/models") {
+        return { success: true, data: structuredClone(MOCK_MODELS) };
+      }
+
       return mockKnowledgeRequest(method, path, body);
     },
   };
@@ -151,7 +232,11 @@ export async function mockKnowledgeRequest(
   const params = new URLSearchParams(rawQuery);
 
   if (method === "GET" && route === "/api/v1/knowledge-bases") {
-    return { success: true, data: structuredClone(MOCK_KBS) };
+    return { success: true, data: structuredClone([...INITIAL_MOCK_KBS]) };
+  }
+
+  if (method === "GET" && route === "/api/v1/models") {
+    return { success: true, data: structuredClone(MOCK_MODELS) };
   }
 
   const docsMatch = /^\/api\/v1\/knowledge-bases\/([^/]+)\/knowledge$/.exec(route);

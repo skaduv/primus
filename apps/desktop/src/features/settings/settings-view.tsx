@@ -31,7 +31,14 @@ import { AgentSettings } from "./agent-settings";
 import { ArchivedSettings } from "./archived-settings";
 import { CapabilitySettings } from "./capability-settings";
 import { GROUPS, type SettingsGroup, SettingsNavList } from "./settings-nav";
-import { Row, Section, SettingsAlert, settingsButtonClass } from "./settings-section";
+import {
+  Row,
+  Section,
+  SettingsAlert,
+  settingsButtonClass,
+  settingsIconButtonClass,
+  settingsPrimaryButtonClass,
+} from "./settings-section";
 import { UsageSettings } from "./usage-settings";
 
 const t = strings.settings;
@@ -134,6 +141,8 @@ export function SettingsView() {
   const [group, setGroup] = useState<SettingsGroup>("general");
   const [scrolled, setScrolled] = useState(false);
   const [knowledgeSettingsOpen, setKnowledgeSettingsOpen] = useState(false);
+  const [knowledgeCreateOpen, setKnowledgeCreateOpen] = useState(false);
+  const [knowledgeRefreshSeq, setKnowledgeRefreshSeq] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   // 静态导出没有服务端：在客户端读查询参数选中分组（不用 useSearchParams，免去 Suspense 边界）
   useEffect(() => {
@@ -260,7 +269,26 @@ export function SettingsView() {
                   </div>
                 )}
                 {group === "knowledge" && (
-                  <div className="flex shrink-0 items-center">
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      aria-label={strings.knowledge.refresh}
+                      onClick={() => setKnowledgeRefreshSeq((n) => n + 1)}
+                      className={cn(
+                        settingsIconButtonClass,
+                        "bg-surface shadow-[0_1px_2px_rgb(0_0_0/0.05)] ring-1 ring-inset ring-black/[0.08] dark:bg-white/[0.07] dark:shadow-none dark:ring-white/[0.1]",
+                      )}
+                    >
+                      <Icon name="refresh" size="sm" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setKnowledgeCreateOpen(true)}
+                      className={settingsPrimaryButtonClass}
+                    >
+                      <Icon name="plus" size="sm" />
+                      <span>{strings.knowledge.createAction}</span>
+                    </button>
                     <button
                       type="button"
                       aria-label={strings.knowledge.settingsAriaLabel}
@@ -293,6 +321,9 @@ export function SettingsView() {
                 <KnowledgeView
                   settingsOpen={knowledgeSettingsOpen}
                   onSettingsOpenChange={setKnowledgeSettingsOpen}
+                  createOpen={knowledgeCreateOpen}
+                  onCreateOpenChange={setKnowledgeCreateOpen}
+                  refreshTrigger={knowledgeRefreshSeq}
                 />
               ) : group === "archived" ? (
                 <ArchivedSettings />
