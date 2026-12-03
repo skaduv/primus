@@ -270,6 +270,8 @@ export const strings = {
     removeAttachment: "移除附件",
     expandInput: "展开编辑",
     collapseInput: "收起",
+    expandMessage: "展开全部",
+    collapseMessage: "收起",
     you: "你",
     assistant: "乾元",
     thinking: "思考过程",

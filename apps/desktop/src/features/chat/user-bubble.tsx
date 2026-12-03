@@ -1,9 +1,10 @@
 "use client";
 
 // 时间线里的一条用户消息：附件标签 + 正文气泡，下方右对齐的操作行（复制正文）。
+// 长篇正文超过 6 行时默认折叠并底部渐隐，提供「展开全部 / 收起」按钮。
 // 操作行悬停或键盘焦点进入时显示，触屏常显；与助手回复的操作行同一套按钮与显隐规则。
 import { type ImageContent, splitFileTags } from "@primus/protocol";
-import { memo, useMemo } from "react";
+import { memo, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "@/components/icons";
 import { strings } from "@/lib/strings";
 import { cn } from "@/lib/utils";
@@ -13,6 +14,20 @@ import { CopyButton, revealOnUserHover } from "./copy-button";
 
 const t = strings.chat;
 const NO_IMAGES: readonly ImageContent[] = [];
+
+/** 用户消息超过该行数时默认折叠，点击按钮展开全文 */
+export const USER_BUBBLE_COLLAPSED_LINES = 6;
+/** text-base（14px × 1.6）的兜底行高，用于样式未计算或测试环境 */
+const FALLBACK_LINE_PX = 22.4;
+/** 避免恰好 6 行时因亚像素四舍五入误判为溢出 */
+const OVERFLOW_TOLERANCE_PX = 4;
+
+function collapsedHeightPx(el: HTMLElement): number {
+  const raw = getComputedStyle(el).lineHeight;
+  const px = raw.endsWith("px") ? Number.parseFloat(raw) : Number.NaN;
+  const line = Number.isFinite(px) && px > 0 ? px : FALLBACK_LINE_PX;
+  return line * USER_BUBBLE_COLLAPSED_LINES;
+}
 
 export const UserBubble = memo(function UserBubble({
   text,
@@ -33,6 +48,33 @@ export const UserBubble = memo(function UserBubble({
   // 开头的能力说明（图片生成、技能、MCP）不显示原文，改成气泡上方的标签
   const caps = useMemo(() => parseCapabilities(raw), [raw]);
   const message = caps.body;
+
+  const bodyId = useId();
+  const textRef = useRef<HTMLParagraphElement>(null);
+  const [overflowing, setOverflowing] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 正文变化时重新测量是否需要折叠
+  useLayoutEffect(() => {
+    const el = textRef.current;
+    if (!el) {
+      setOverflowing(false);
+      return;
+    }
+    const measure = () => {
+      // 隐藏态（切标签 / 进设置）尺寸为 0，不覆盖已有折叠判断
+      if (el.clientWidth === 0 && el.scrollHeight === 0) return;
+      setOverflowing(el.scrollHeight > collapsedHeightPx(el) + OVERFLOW_TOLERANCE_PX);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [message]);
+
+  const collapsed = overflowing && !expanded;
+
   return (
     <article
       aria-label={t.you}
@@ -43,12 +85,40 @@ export const UserBubble = memo(function UserBubble({
       <SentFiles files={files} />
       <SentCapabilities image={caps.image} skills={caps.skills} mcp={caps.mcp} />
       {message && (
-        <p
-          data-copy-pre=""
-          className="whitespace-pre-wrap rounded-[18px] rounded-br-md bg-bubble px-3.5 py-2 text-base text-fg"
-        >
-          {message}
-        </p>
+        <div className="max-w-full rounded-[18px] rounded-br-md bg-bubble px-3.5 py-2 text-base text-fg">
+          <p
+            id={bodyId}
+            ref={textRef}
+            data-copy-pre=""
+            className={cn(
+              "whitespace-pre-wrap break-words",
+              collapsed && "user-bubble-collapsed max-h-[9.6em] overflow-hidden",
+            )}
+          >
+            {message}
+          </p>
+          {overflowing && (
+            <div className="mt-1 flex justify-end">
+              <button
+                type="button"
+                aria-expanded={expanded}
+                aria-controls={bodyId}
+                onClick={() => setExpanded((v) => !v)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-muted outline-none transition-colors hover:bg-hover hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/40"
+              >
+                <span>{expanded ? t.collapseMessage : t.expandMessage}</span>
+                <Icon
+                  name="chevron-down"
+                  size="xs"
+                  className={cn(
+                    "transition-transform duration-200 motion-reduce:transition-none",
+                    expanded && "rotate-180",
+                  )}
+                />
+              </button>
+            </div>
+          )}
+        </div>
       )}
       {/* 操作行：只复制正文（不含附件的 `<file>` 引用），与助手回复的复制按钮一致 */}
       {message && (
