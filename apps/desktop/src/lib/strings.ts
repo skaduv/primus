@@ -1299,6 +1299,13 @@ export const strings = {
         channelPinSubmit: "提交验证码",
         channelConnected: "已连接",
         channelExpired: "登录已过期，请重新扫码连接",
+        // 插件 status 附带的 reason：qr = 二维码过期 / 验证码封禁（刷新二维码即可），session = 登录会话失效
+        channelQrExpired: "二维码已过期，请刷新二维码",
+        channelSessionExpired: "微信登录已失效，请重新扫码连接",
+        channelVerifyBlocked: "验证码错误次数过多，请刷新二维码后重试",
+        channelPinWrong: "验证码错误，请重新输入",
+        channelReconnecting: "正在连接微信…",
+        channelUnstable: "微信连接异常，正在自动重试",
         channelDisconnected: "未连接",
         channelDisabledHint: "先启用插件，再扫码连接。",
         channelActionFailed: "渠道操作失败，请重试。",
