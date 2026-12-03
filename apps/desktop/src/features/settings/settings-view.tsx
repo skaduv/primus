@@ -19,6 +19,7 @@ import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { KnowledgeView } from "@/features/knowledge/knowledge-view";
 import { ScheduleSettings } from "@/features/schedules/schedule-settings";
+import type { KnowledgeAuthStatus } from "@/lib/platform";
 import { strings } from "@/lib/strings";
 import { cn } from "@/lib/utils";
 import { type ThemeMode, useAppearanceStore } from "@/stores/appearance-store";
@@ -31,7 +32,7 @@ import { AgentSettings } from "./agent-settings";
 import { ArchivedSettings } from "./archived-settings";
 import { CapabilitySettings } from "./capability-settings";
 import { GROUPS, type SettingsGroup, SettingsNavList } from "./settings-nav";
-import { Row, Section, SettingsAlert } from "./settings-section";
+import { Row, Section, SettingsAlert, StatusPill, settingsButtonClass } from "./settings-section";
 import { UsageSettings } from "./usage-settings";
 
 const t = strings.settings;
@@ -133,6 +134,8 @@ export function SettingsView() {
   const patchSettings = useSettingsStore((s) => s.patch);
   const [group, setGroup] = useState<SettingsGroup>("general");
   const [scrolled, setScrolled] = useState(false);
+  const [knowledgeSettingsOpen, setKnowledgeSettingsOpen] = useState(false);
+  const [knowledgeAuth, setKnowledgeAuth] = useState<KnowledgeAuthStatus | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   // 静态导出没有服务端：在客户端读查询参数选中分组（不用 useSearchParams，免去 Suspense 边界）
   useEffect(() => {
@@ -151,9 +154,11 @@ export function SettingsView() {
   }, []);
 
   const contentWidthClass =
-    group === "usage" || group === "capabilities" || group === "knowledge"
-      ? "max-w-[840px]"
-      : "max-w-[740px]";
+    group === "knowledge"
+      ? "max-w-[960px]"
+      : group === "usage" || group === "capabilities"
+        ? "max-w-[840px]"
+        : "max-w-[740px]";
 
   return (
     <div className="flex h-screen w-screen flex-col gap-2 overflow-hidden px-2 pb-2 text-fg">
@@ -256,6 +261,33 @@ export function SettingsView() {
                     />
                   </div>
                 )}
+                {group === "knowledge" && (
+                  <div className="flex shrink-0 items-center gap-2.5">
+                    {knowledgeAuth && (
+                      <StatusPill
+                        tone={knowledgeAuth.loggedIn ? "success" : "neutral"}
+                        className="max-w-[200px]"
+                      >
+                        <span className="truncate">
+                          {knowledgeAuth.loggedIn
+                            ? (knowledgeAuth.username ??
+                              knowledgeAuth.email ??
+                              strings.knowledge.connected)
+                            : strings.knowledge.disconnected}
+                        </span>
+                      </StatusPill>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={strings.knowledge.settingsAriaLabel}
+                      onClick={() => setKnowledgeSettingsOpen(true)}
+                      className={settingsButtonClass}
+                    >
+                      <Icon name="settings" size="sm" />
+                      <span>{strings.knowledge.settingsAction}</span>
+                    </button>
+                  </div>
+                )}
               </div>
             </header>
             <div
@@ -274,7 +306,11 @@ export function SettingsView() {
               ) : group === "agent" ? (
                 <AgentSettings />
               ) : group === "knowledge" ? (
-                <KnowledgeView />
+                <KnowledgeView
+                  settingsOpen={knowledgeSettingsOpen}
+                  onSettingsOpenChange={setKnowledgeSettingsOpen}
+                  onAuthStatusChange={setKnowledgeAuth}
+                />
               ) : group === "archived" ? (
                 <ArchivedSettings />
               ) : group === "capabilities" ? (

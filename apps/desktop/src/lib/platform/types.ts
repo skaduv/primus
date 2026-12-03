@@ -333,6 +333,21 @@ export interface SubagentTranscript {
   truncated: boolean;
 }
 
+export interface KnowledgeAuthStatus {
+  loggedIn: boolean;
+  baseUrl: string;
+  defaultBaseUrl: string;
+  email?: string;
+  username?: string;
+  tenantName?: string;
+}
+
+export interface KnowledgeLoginInput {
+  email: string;
+  password: string;
+  baseUrl?: string;
+}
+
 export interface Platform {
   appInfo(): Promise<AppInfo>;
 
@@ -451,6 +466,12 @@ export interface Platform {
     path: string,
     body?: Record<string, unknown>,
   ): Promise<unknown>;
+  /** 读取知识库账号登录状态与服务地址（不含密码与令牌） */
+  knowledgeAuthStatus(): Promise<KnowledgeAuthStatus>;
+  /** 使用 Primind（WeKnora）账号密码登录，令牌加密写入保险库 */
+  knowledgeAuthLogin(input: KnowledgeLoginInput): Promise<KnowledgeAuthStatus>;
+  /** 退出知识库账号并清除保险库中的访问与刷新令牌 */
+  knowledgeAuthLogout(): Promise<KnowledgeAuthStatus>;
 
   /** 账号状态；账号服务接入前恒为未登录 */
   authStatus(): Promise<AuthStatus>;
@@ -902,6 +923,9 @@ export const COMMANDS = {
   usageStats: "usage_stats",
   usageHeatmap: "usage_heatmap",
   knowledgeRequest: "knowledge_request",
+  knowledgeAuthStatus: "knowledge_auth_status",
+  knowledgeAuthLogin: "knowledge_auth_login",
+  knowledgeAuthLogout: "knowledge_auth_logout",
   authStatus: "auth_status",
   authLogin: "auth_login",
   authLogout: "auth_logout",

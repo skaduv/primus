@@ -39,6 +39,9 @@ pub(crate) const SSH_SECRET_PREFIX: &str = "ssh:";
 /// 统一账号令牌在保险库中的键名（知识库等共享账号服务启用鉴权后读取）。
 pub(crate) const ACCOUNT_TOKEN_ID: &str = "account:token";
 
+/// 统一账号刷新令牌在保险库中的键名（仅薄壳内部自动续期用，不暴露给 `--secret`）。
+pub(crate) const ACCOUNT_REFRESH_TOKEN_ID: &str = "account:refresh-token";
+
 /// 远程 SSH 服务器 ID 校验：只允许小写字母、数字与 `-`，长度 1–48（覆盖 UUID 与自定义短 ID）。
 pub(crate) fn is_valid_ssh_id(id: &str) -> bool {
     (1..=48).contains(&id.len())

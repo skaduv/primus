@@ -396,7 +396,7 @@ pub(crate) fn memory_settings_set(
     Ok(settings)
 }
 
-/// 请求 Primind（WeKnora）知识库接口（`/api/v1/*`）；按开关自动附加请求头鉴权凭证。
+/// 请求 Primind（WeKnora）知识库接口（`/api/v1/*`）；按开关自动附加请求头鉴权凭证并在 401 时自动刷新。
 #[tauri::command(async)]
 pub(crate) async fn knowledge_request(
     paths: State<'_, DataPaths>,
@@ -404,7 +404,32 @@ pub(crate) async fn knowledge_request(
     path: String,
     body: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
-    crate::knowledge::request(&paths.vault_dir(), &method, &path, body).await
+    crate::knowledge::request(&paths, &method, &path, body).await
+}
+
+/// 读取知识库账号登录状态与当前服务地址（不返回密码与令牌）。
+#[tauri::command]
+pub(crate) fn knowledge_auth_status(
+    paths: State<'_, DataPaths>,
+) -> crate::knowledge::KnowledgeAuthStatus {
+    crate::knowledge::auth_status(&paths)
+}
+
+/// 使用 Primind（WeKnora）账号密码登录，令牌加密存入 DPAPI 保险库。
+#[tauri::command(async)]
+pub(crate) async fn knowledge_auth_login(
+    paths: State<'_, DataPaths>,
+    input: crate::knowledge::KnowledgeLoginInput,
+) -> Result<crate::knowledge::KnowledgeAuthStatus, String> {
+    crate::knowledge::auth_login(&paths, input).await
+}
+
+/// 退出知识库账号并清除保险库中的访问与刷新令牌。
+#[tauri::command(async)]
+pub(crate) async fn knowledge_auth_logout(
+    paths: State<'_, DataPaths>,
+) -> Result<crate::knowledge::KnowledgeAuthStatus, String> {
+    crate::knowledge::auth_logout(&paths).await
 }
 
 /// 通知与提示音设置（ADR 0023）。文件不存在或无效时为默认值，读取失败时报错。

@@ -630,7 +630,10 @@ fn apply_core_env(
             crate::schedules::schedules_dir(paths),
         )
         // 知识库服务地址与鉴权头开关：primus-knowledge 请求 Primind（WeKnora）接口
-        .env("PRIMUS_KNOWLEDGE_BASE_URL", crate::knowledge::base_url())
+        .env(
+            "PRIMUS_KNOWLEDGE_BASE_URL",
+            crate::knowledge::effective_base_url(&paths.app_dir()),
+        )
         .env(
             "PRIMUS_KNOWLEDGE_AUTH",
             if crate::knowledge::auth_enabled() {

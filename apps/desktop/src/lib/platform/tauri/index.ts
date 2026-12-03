@@ -122,6 +122,16 @@ export function createTauriPlatform(): Platform {
     usageHeatmap: (query) => call("usageHeatmap", { query }),
     knowledgeRequest: (method, path, body) =>
       call("knowledgeRequest", { method, path, body: body ?? null }),
+    knowledgeAuthStatus: () => call("knowledgeAuthStatus"),
+    knowledgeAuthLogin: (input) =>
+      call("knowledgeAuthLogin", {
+        input: defined({
+          email: input.email,
+          password: input.password,
+          baseUrl: input.baseUrl,
+        }),
+      }),
+    knowledgeAuthLogout: () => call("knowledgeAuthLogout"),
 
     authStatus: () => call("authStatus"),
     authLogin: () => call("authLogin"),

@@ -224,14 +224,14 @@ export function createKnowledge(deps: KnowledgeDeps = defaultDeps()) {
   const buildAuthHeaders = (): Record<string, string> => {
     if (!isAuthEnabled()) return {};
     const exe = deps.env.PRIMUS_EXE?.trim();
-    if (!exe) throw new Error("缺少知识库鉴权凭证");
+    if (!exe) throw new Error("尚未登录知识库账号，请在「设置 → 知识库」右上角配置账号后重试");
     let token = "";
     try {
       token = deps.readToken(exe, KNOWLEDGE_SECRET_ID).trim();
     } catch {
-      throw new Error("读取知识库鉴权凭证失败");
+      throw new Error("尚未登录知识库账号，请在「设置 → 知识库」右上角配置账号后重试");
     }
-    if (!token) throw new Error("缺少知识库鉴权凭证");
+    if (!token) throw new Error("尚未登录知识库账号，请在「设置 → 知识库」右上角配置账号后重试");
     return token.startsWith("sk-") ? { "X-API-Key": token } : { Authorization: `Bearer ${token}` };
   };
 
@@ -275,7 +275,10 @@ export function createKnowledge(deps: KnowledgeDeps = defaultDeps()) {
         const rec = asRecord(parsed);
         const errRec = asRecord(rec?.error);
         const msg =
-          str(errRec?.message) ?? str(rec?.message) ?? `知识库服务请求失败（HTTP ${res.status}）`;
+          str(errRec?.message) ??
+          str(rec?.error) ??
+          str(rec?.message) ??
+          `知识库服务请求失败（HTTP ${res.status}）`;
         throw new HttpStatusError(msg, res.status);
       }
       return parsed;

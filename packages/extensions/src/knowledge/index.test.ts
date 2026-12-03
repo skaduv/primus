@@ -131,13 +131,21 @@ describe("primus-knowledge 知识库工具", () => {
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer jwt-unified-token");
   });
 
-  it("开启鉴权但缺少令牌时返回错误提示", async () => {
+  it("开启鉴权但缺少令牌时返回清晰引导提示，且能解析字符串形式的 error 字段", async () => {
     const k = createKnowledge(
       makeDeps({ readToken: () => "" }, { [KNOWLEDGE_AUTH_ENV]: "1", PRIMUS_EXE: "Primus.exe" }),
     );
     const res = await k.run({ action: "list" });
     expect(res.isError).toBe(true);
-    expect(res.content[0]?.text).toContain("缺少知识库鉴权凭证");
+    expect(res.content[0]?.text).toContain("尚未登录知识库账号");
+
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({ error: "Unauthorized: missing authentication" }, 401),
+    );
+    const k2 = createKnowledge(makeDeps({ fetch: fetchMock as typeof fetch }));
+    const res2 = await k2.run({ action: "list" });
+    expect(res2.isError).toBe(true);
+    expect(res2.content[0]?.text).toContain("Unauthorized: missing authentication");
   });
 
   it("注册工具名与权限、外部来源标记正确联动", () => {

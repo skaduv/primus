@@ -1,4 +1,8 @@
+import type { KnowledgeAuthStatus, KnowledgeLoginInput } from "../types";
+
 // 浏览器预览与测试用的 Primind（WeKnora）模拟数据。
+
+const MOCK_DEFAULT_BASE_URL = "http://172.16.16.154:45002";
 
 const MOCK_KBS = [
   {
@@ -81,6 +85,59 @@ const MOCK_CHUNKS: Record<string, readonly { id: string; chunk_index: number; co
       },
     ],
   };
+
+export function createMockKnowledgeClient() {
+  let state: KnowledgeAuthStatus = {
+    loggedIn: true,
+    baseUrl: MOCK_DEFAULT_BASE_URL,
+    defaultBaseUrl: MOCK_DEFAULT_BASE_URL,
+    email: "demo@primind.local",
+    username: "演示账号",
+    tenantName: "默认工作区",
+  };
+
+  return {
+    async authStatus(): Promise<KnowledgeAuthStatus> {
+      return structuredClone(state);
+    },
+
+    async authLogin(input: KnowledgeLoginInput): Promise<KnowledgeAuthStatus> {
+      const email = input.email.trim();
+      if (!email) throw new Error("请输入账号邮箱");
+      if (!input.password) throw new Error("请输入密码");
+      const baseUrl = input.baseUrl?.trim().replace(/\/+$/, "") || state.baseUrl;
+      state = {
+        loggedIn: true,
+        baseUrl,
+        defaultBaseUrl: MOCK_DEFAULT_BASE_URL,
+        email,
+        username: email.split("@")[0] || email,
+        tenantName: "默认工作区",
+      };
+      return structuredClone(state);
+    },
+
+    async authLogout(): Promise<KnowledgeAuthStatus> {
+      state = {
+        loggedIn: false,
+        baseUrl: state.baseUrl,
+        defaultBaseUrl: MOCK_DEFAULT_BASE_URL,
+      };
+      return structuredClone(state);
+    },
+
+    async request(
+      method: "GET" | "POST" | "PUT" | "DELETE",
+      path: string,
+      body?: Record<string, unknown>,
+    ): Promise<unknown> {
+      if (!state.loggedIn) {
+        throw new Error("尚未登录知识库账号，请点击右上角设置进行配置");
+      }
+      return mockKnowledgeRequest(method, path, body);
+    },
+  };
+}
 
 export async function mockKnowledgeRequest(
   method: "GET" | "POST" | "PUT" | "DELETE",
