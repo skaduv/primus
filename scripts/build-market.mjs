@@ -500,7 +500,7 @@ function readSkill(root, name, errors) {
   return { entry, version, packages: [{ arch: null, files: packed }], icon, readme: common.readme };
 }
 
-/** Core 约定目录自动发现；渠道插件允许 channel/*.js；独立插件不使用自定义 package.json 入口或 MCP。 */
+/** Core 约定目录自动发现；渠道插件允许 channel/*.js 与一层子目录 channel/<子目录>/*.js；独立插件不使用自定义 package.json 入口或 MCP。 */
 function pluginResource(path) {
   const [top, ...rest] = path.split("/");
   if (!rest.length) return false;
@@ -559,7 +559,8 @@ function readPlugin(root, name, errors) {
         if (!["runtime", "entry", "auth"].includes(key))
           fail(`market.yaml channel 有未知的键 ${key}`);
       channel = pluginChannel(raw);
-      if (!channel) fail("插件 channel 须声明 runtime: node、entry: channel/*.js、auth: qr");
+      if (!channel)
+        fail("插件 channel 须声明 runtime: node、entry: channel/[子目录/]*.js、auth: qr");
     }
   }
   const fileErrors = [];

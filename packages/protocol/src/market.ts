@@ -85,11 +85,12 @@ export interface MarketPluginConnector {
 /** 市场插件的消息渠道声明：由薄壳用内置运行时托管，经 stdio JSONL 桥接微信等外部会话。 */
 export interface MarketPluginChannel {
   runtime: "node";
-  /** 插件目录内的相对路径（`/` 分隔，位于 `channel/` 下，如 `channel/index.js`） */
+  /** 插件目录内的相对路径（`/` 分隔，位于 `channel/` 下，最多一层子目录，如 `channel/index.js`、`channel/sub/worker.js`） */
   entry: string;
   auth: "qr";
 }
 
+// 与生成器 pluginResource、薄壳 market/plugin.rs 保持一致：channel/*.js 或 channel/<子目录>/*.js
 const CHANNEL_ENTRY_RE = /^channel\/(?:[A-Za-z0-9._-]+\/)?[A-Za-z0-9._-]+\.js$/;
 
 /** 可供当前客户端托管的插件渠道声明；不识别的组合绝不作为普通插件安装。 */
@@ -667,7 +668,7 @@ function version(
     else {
       const parsedChannel = pluginChannel(v.channel);
       if (!parsedChannel)
-        issues.add(`${path}.channel`, "渠道声明无效（需为 node + channel/*.js + qr）");
+        issues.add(`${path}.channel`, "渠道声明无效（需为 node + channel/[子目录/]*.js + qr）");
       else channel = parsedChannel;
     }
   }
