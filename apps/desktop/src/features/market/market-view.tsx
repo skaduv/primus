@@ -436,8 +436,9 @@ export function MarketView({
       } else {
         if (entry.kind === "plugin") {
           if (!inst) throw new Error(tp.changed);
-          await uninstallPlugin(platform, inst);
+          const warning = await uninstallPlugin(platform, inst);
           setDetail(null);
+          if (warning) setActionError({ title: tp.uninstallDataLeft, message: warning });
         } else {
           const actualName = inst?.name ?? entry.name;
           await platform.marketUninstall(entry.kind, actualName);
