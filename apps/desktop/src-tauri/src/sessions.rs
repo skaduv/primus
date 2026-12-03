@@ -1048,6 +1048,13 @@ process.stdin.on("data", (chunk) => {
         (supervisor, paths, Sessions::default())
     }
 
+    /// 会话文件须位于会话目录内（`open` 会校验）：测试用的会话文件都放这里
+    fn sessions_dir_of(paths: &DataPaths) -> PathBuf {
+        let dir = paths.sessions_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     fn starts(sink: &Collect) -> Vec<serde_json::Value> {
         sink.records()
             .into_iter()
@@ -1114,7 +1121,8 @@ process.stdin.on("data", (chunk) => {
     fn opening_a_session_file_already_in_use_is_rejected() {
         let tmp = TempDir::new();
         let (supervisor, paths, sessions) = setup(&tmp);
-        let file = tmp.0.join("a.jsonl");
+        let file = sessions_dir_of(&paths).join("a.jsonl");
+        std::fs::write(&file, "{\"type\":\"session\",\"id\":\"a\"}\n").unwrap();
         sessions
             .entries()
             .insert("s1".into(), idle_entry(file.to_str(), None));
@@ -1138,7 +1146,7 @@ process.stdin.on("data", (chunk) => {
         sessions
             .entries()
             .insert("s1".into(), idle_entry(None, Some("primus-new")));
-        let file = tmp.0.join("2026_primus-new.jsonl");
+        let file = sessions_dir_of(&paths).join("2026_primus-new.jsonl");
         std::fs::write(&file, "{\"type\":\"session\",\"id\":\"primus-new\"}\n").unwrap();
         let r = sessions.open(
             &supervisor,
@@ -1155,15 +1163,15 @@ process.stdin.on("data", (chunk) => {
     fn opening_the_same_file_by_another_spelling_is_rejected() {
         let tmp = TempDir::new();
         let (supervisor, paths, sessions) = setup(&tmp);
-        let sub = tmp.0.join("sub");
+        let root = sessions_dir_of(&paths);
+        let sub = root.join("sub");
         std::fs::create_dir(&sub).unwrap();
         let file = sub.join("a.jsonl");
         std::fs::write(&file, "{\"type\":\"session\",\"id\":\"a\"}\n").unwrap();
         sessions
             .entries()
             .insert("s1".into(), idle_entry(file.to_str(), None));
-        let dotted = tmp
-            .0
+        let dotted = root
             .join(".")
             .join("sub")
             .join("..")
@@ -1184,7 +1192,7 @@ process.stdin.on("data", (chunk) => {
     fn entry_registered_without_file_identity_still_blocks_open_and_delete() {
         let tmp = TempDir::new();
         let (supervisor, paths, sessions) = setup(&tmp);
-        let file = tmp.0.join("a.jsonl");
+        let file = sessions_dir_of(&paths).join("a.jsonl");
         std::fs::write(&file, "{\"type\":\"session\",\"id\":\"a\"}\n").unwrap();
         // 登记时身份查询失败（只有路径键）；之后同一文件能取得文件系统身份
         let mut entry = idle_entry(file.to_str(), None);
@@ -1272,7 +1280,7 @@ process.stdin.on("data", (chunk) => {
     fn file_being_deleted_cannot_be_opened() {
         let tmp = TempDir::new();
         let (supervisor, paths, sessions) = setup(&tmp);
-        let file = tmp.0.join("a.jsonl");
+        let file = sessions_dir_of(&paths).join("a.jsonl");
         std::fs::write(&file, "{\"type\":\"session\",\"id\":\"a\"}\n").unwrap();
         // 删除进行中（回调执行期间）打开同一文件：拒绝，不拉起进程
         let opened = sessions
