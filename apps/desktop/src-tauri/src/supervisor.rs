@@ -629,11 +629,10 @@ fn apply_core_env(
             "PRIMUS_SCHEDULES_DIR",
             crate::schedules::schedules_dir(paths),
         )
-        // 知识库服务地址、配置文件路径与鉴权头开关：primus-knowledge 每次请求从配置文件读取最新地址与令牌
-        .env(
-            "PRIMUS_KNOWLEDGE_BASE_URL",
-            crate::knowledge::effective_base_url(&paths.app_dir()),
-        )
+        // 知识库配置文件路径与鉴权头开关：primus-knowledge 每次请求只从配置文件读取登录时落盘的地址，
+        // 不再下发启动时的地址快照（切换地址后会把新令牌发往旧服务），也不把联调用的上游覆盖变量传给 Core
+        .env_remove("PRIMUS_KNOWLEDGE_BASE_URL")
+        .env_remove(crate::knowledge::BASE_URL_ENV)
         .env(
             "PRIMUS_KNOWLEDGE_SETTINGS",
             crate::knowledge::config_file_path(&paths.app_dir()),
@@ -2146,6 +2145,17 @@ Module.registerHooks({
             env_of(&cmd, "PRIMUS_SUBAGENT_SETTINGS"),
             Some(Some(
                 crate::subagent_settings::settings_file(&paths)
+                    .to_string_lossy()
+                    .into_owned()
+            ))
+        );
+        // 知识库地址只从配置文件读取：不下发启动快照，也不透传联调用的上游覆盖变量
+        assert_eq!(env_of(&cmd, "PRIMUS_KNOWLEDGE_BASE_URL"), Some(None));
+        assert_eq!(env_of(&cmd, "PRIMUS_KNOWLEDGE_UPSTREAM"), Some(None));
+        assert_eq!(
+            env_of(&cmd, "PRIMUS_KNOWLEDGE_SETTINGS"),
+            Some(Some(
+                crate::knowledge::config_file_path(&paths.app_dir())
                     .to_string_lossy()
                     .into_owned()
             ))
