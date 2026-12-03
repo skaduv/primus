@@ -9,6 +9,9 @@
 // 两处例外（ADR 0016）：Core 已加载技能目录内的读取任何模式都放行（目录取自 before_agent_start）；
 // 用户级 MCP 配置 <agentDir>/mcp.json 的读写按工作区外的文件处理（完全访问放行，其他模式询问）。
 // 联网搜索与读取网页（web_search / web_fetch，ADR 0020）任何模式都放行，由设置里的“联网”开关控制。
+// 知识库检索（knowledge）显式列为任何模式（含计划模式）都放行：只读、会联网（openWorldHint: true），由设置里的知识库账号控制。
+// 命令里直接调用乾元的取密钥 / 刷新令牌入口（Primus.exe --secret、--refresh-knowledge-token）任何模式（含完全访问）都拒绝：
+// 这些入口只供 Core 自己与扩展在进程内使用，模型拿到输出就等于拿到真实令牌（ADR 0028）。
 // 跨会话记忆（memory，ADR 0029）任何模式（含计划模式）都放行：只写 App 的记忆目录且路径不可控，由设置里的“记忆”开关控制。
 // 强制推送与下载后直接执行的命令在每次询问、自动编辑模式下必定询问，且不能“始终允许”。路径按 Core 的规则解析并跟随符号链接比较。
 // 没有界面（hasUI 为 false）时需要询问的调用一律拒绝；处理出错时 Core 按失败即拦截处理。
@@ -397,6 +400,27 @@ const defaultEnv = (): GuardEnv => ({
 
 export type Decision = "allow" | "ask" | "deny";
 
+/** 拒绝命令里调用乾元取密钥入口时给模型的原因 */
+export const SECRET_HELPER_DENY_REASON =
+  "不允许在命令中调用乾元的密钥读取或令牌刷新入口（--secret / --refresh-knowledge-token）：这些凭据只在乾元进程内使用";
+
+/**
+ * 命令是否在直接调用乾元的取密钥 / 刷新令牌入口：出现 `--refresh-knowledge-token`，
+ * 或同时出现 `--secret` 参数与乾元可执行文件（`Primus.exe`、`$PRIMUS_EXE` 等含 primus 字样）。
+ * 只是尽力而为的文字匹配（改名复制可绕过），真正的隔离见 ADR 0028 的本地代理方案。
+ */
+export function invokesSecretHelper(command: string): boolean {
+  if (/--refresh-knowledge-token\b/i.test(command)) return true;
+  return /(^|[\s"'`=])--secret(?=$|[\s"'`=])/i.test(command) && /primus/i.test(command);
+}
+
+const isShellTool = (name: string) => name === "bash" || name === "powershell";
+
+const callInvokesSecretHelper = (call: ToolCall): boolean =>
+  isShellTool(call.toolName) &&
+  typeof call.input?.command === "string" &&
+  invokesSecretHelper(call.input.command);
+
 /** 按模式判断一次工具调用：放行、询问或拒绝（完全访问一律放行；其他模式下受保护路径的写入拒绝） */
 export function decide(
   mode: PermissionMode,
@@ -405,7 +429,9 @@ export function decide(
   annotations?: { readOnlyHint?: boolean; openWorldHint?: boolean },
   ge: GuardEnv = defaultEnv(),
 ): Decision {
-  // 完全访问：所有操作直接放行，包括受保护路径的读写与始终询问的命令（计划模式另由 decidePlan 判断）
+  // 调用乾元取密钥入口的命令：任何模式（含完全访问）都拒绝
+  if (callInvokesSecretHelper(call)) return "deny";
+  // 完全访问：其余操作直接放行，包括受保护路径的读写与始终询问的命令（计划模式另由 decidePlan 判断）
   if (mode === "full") return "allow";
   if (call.toolName === IMAGEGEN_TOOL) return decideImageGen(mode, call, cwd, ge);
   if (call.toolName === SUBAGENT_TOOL) return decideSubagent(mode, call);
@@ -576,6 +602,7 @@ export function deniedUnattended(
   const command = call.input?.command;
   if ((call.toolName === "bash" || call.toolName === "powershell") && typeof command === "string")
     return (
+      invokesSecretHelper(command) ||
       isAlwaysAskCommand(command) ||
       commandTouchesProtected(command, cwd, ge, call.toolName === "powershell")
     );
@@ -594,6 +621,7 @@ export function decidePlan(
   ge: GuardEnv = defaultEnv(),
 ): Decision | undefined {
   if (EDIT_TOOLS.has(call.toolName)) return "deny";
+  if (callInvokesSecretHelper(call)) return "deny";
   if (READ_TOOLS.has(call.toolName)) return undefined;
   // 图片生成不改工作区：交给常规规则（参考图按读取判断）
   if (call.toolName === IMAGEGEN_TOOL) return undefined;
@@ -1010,6 +1038,7 @@ export function createGuard(
     pi.on("tool_call", async (event: never, ctx) => {
       const call = event as ToolCall;
       const annotations = pi.getAllTools?.().find((t) => t.name === call.toolName)?.annotations;
+      if (callInvokesSecretHelper(call)) return { block: true, reason: SECRET_HELPER_DENY_REASON };
       // 计划模式先判断：拒绝与放行直接生效，询问时不提供“始终允许”
       if (
         unattended &&

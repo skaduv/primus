@@ -1,8 +1,79 @@
 import type { KnowledgeAuthStatus, KnowledgeLoginInput } from "../types";
 
-// 浏览器预览与测试用的 Primind（WeKnora）模拟数据。
+// 浏览器预览与测试用的 Primind（WeKnora）模拟数据。路径、地址校验与薄壳 knowledge.rs 的契约保持一致。
 
+// TODO(安全)：与薄壳 DEFAULT_BASE_URL 同步，正式发布前切换为 HTTPS 域名
 const MOCK_DEFAULT_BASE_URL = "http://172.16.16.154:45002";
+
+function isLocalNetworkHost(rawHost: string): boolean {
+  const host = rawHost.replace(/^\[/, "").replace(/\]$/, "").toLowerCase();
+  if (host === "localhost" || host === "::1") return true;
+  const v4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host);
+  if (v4) {
+    const a = Number(v4[1]);
+    const b = Number(v4[2]);
+    return (
+      a === 127 ||
+      a === 10 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 169 && b === 254)
+    );
+  }
+  if (host.includes(":")) {
+    const first = Number.parseInt(host.split(":")[0] || "0", 16);
+    return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80;
+  }
+  return false;
+}
+
+/** 与薄壳 validate_base_url 一致：https 任意；http 只允许本机 / 私网 / 链路本地；不允许账号、查询与片段 */
+export function validateMockBaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) throw new Error("知识库服务地址不能为空");
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    throw new Error("知识库服务地址无效");
+  }
+  if (
+    (u.protocol !== "http:" && u.protocol !== "https:") ||
+    !u.hostname ||
+    u.username ||
+    u.password ||
+    trimmed.includes("?") ||
+    trimmed.includes("#")
+  ) {
+    throw new Error("知识库服务地址仅支持标准 http / https 根地址");
+  }
+  if (u.protocol === "http:" && !isLocalNetworkHost(u.hostname)) {
+    throw new Error("公网知识库服务地址必须使用 https（仅本机与内网地址允许 http）");
+  }
+  return trimmed;
+}
+
+/** 与薄壳 validate_api_path 一致：只允许 `/api/v1/` 命名空间，禁止路径穿越与编码绕过 */
+export function validateMockApiPath(path: string): string {
+  const trimmed = path.trim();
+  if (!trimmed.startsWith("/api/v1/")) {
+    throw new Error("知识库请求路径必须以 /api/v1/ 开头");
+  }
+  if (/[\\#\s]/.test(trimmed) || Array.from(trimmed).some((c) => c.charCodeAt(0) < 0x20)) {
+    throw new Error("知识库请求路径包含非法字符");
+  }
+  const [route = ""] = trimmed.split("?");
+  const lower = route.toLowerCase();
+  if (
+    ["%2e", "%2f", "%5c", "%00"].some((bad) => lower.includes(bad)) ||
+    route.split("/").some((seg) => seg === "." || seg === "..")
+  ) {
+    throw new Error("知识库请求路径不允许包含相对路径段");
+  }
+  return trimmed;
+}
+
+const isInsecure = (url: string) => url.startsWith("http:");
 
 interface MockKb {
   id: string;
@@ -122,6 +193,8 @@ export function createMockKnowledgeClient() {
     loggedIn: true,
     baseUrl: MOCK_DEFAULT_BASE_URL,
     defaultBaseUrl: MOCK_DEFAULT_BASE_URL,
+    insecure: isInsecure(MOCK_DEFAULT_BASE_URL),
+    needsRelogin: false,
     email: "demo@primind.local",
     username: "演示账号",
     tenantName: "默认工作区",
@@ -138,11 +211,14 @@ export function createMockKnowledgeClient() {
       const email = input.email.trim();
       if (!email) throw new Error("请输入账号邮箱");
       if (!input.password) throw new Error("请输入密码");
-      const baseUrl = input.baseUrl?.trim().replace(/\/+$/, "") || state.baseUrl;
+      // 显式传入即生效（传默认地址即恢复默认），不传沿用当前地址；校验规则与薄壳一致
+      const baseUrl = input.baseUrl?.trim() ? validateMockBaseUrl(input.baseUrl) : state.baseUrl;
       state = {
         loggedIn: true,
         baseUrl,
         defaultBaseUrl: MOCK_DEFAULT_BASE_URL,
+        insecure: isInsecure(baseUrl),
+        needsRelogin: false,
         email,
         username: email.split("@")[0] || email,
         tenantName: "默认工作区",
@@ -155,6 +231,8 @@ export function createMockKnowledgeClient() {
         loggedIn: false,
         baseUrl: state.baseUrl,
         defaultBaseUrl: MOCK_DEFAULT_BASE_URL,
+        insecure: isInsecure(state.baseUrl),
+        needsRelogin: false,
       };
       return structuredClone(state);
     },
@@ -167,10 +245,8 @@ export function createMockKnowledgeClient() {
       if (!state.loggedIn) {
         throw new Error("尚未登录知识库账号，请点击右上角设置进行配置");
       }
-      if (!path.startsWith("/api/v1")) {
-        throw new Error("知识库请求路径必须以 /api/v1/ 开头");
-      }
-      const [route = ""] = path.split("?");
+      validateMockApiPath(path);
+      const [route = ""] = path.trim().split("?");
 
       if (method === "GET" && route === "/api/v1/knowledge-bases") {
         return { success: true, data: structuredClone(kbs) };
@@ -236,10 +312,8 @@ export async function mockKnowledgeRequest(
   path: string,
   _body?: Record<string, unknown>,
 ): Promise<unknown> {
-  if (!path.startsWith("/api/v1")) {
-    throw new Error("知识库请求路径必须以 /api/v1/ 开头");
-  }
-  const [route = "", rawQuery = ""] = path.split("?");
+  validateMockApiPath(path);
+  const [route = "", rawQuery = ""] = path.trim().split("?");
   const params = new URLSearchParams(rawQuery);
 
   if (method === "GET" && route === "/api/v1/knowledge-bases") {

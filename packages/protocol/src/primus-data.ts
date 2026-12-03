@@ -792,9 +792,14 @@ export interface ScheduleInput {
 
 /** 知识库工具名（primus-knowledge 注册的自定义只读工具） */
 export const KNOWLEDGE_TOOL = "knowledge";
-/** 知识库服务根地址（薄壳传给 Core） */
+/**
+ * 旧版知识库服务根地址快照变量：薄壳已不再下发（并在拉起 Core 时清除），扩展也不再读取；
+ * 地址只来自 {@link KNOWLEDGE_SETTINGS_ENV} 指向的配置文件。保留常量仅为兼容引用。
+ */
 export const KNOWLEDGE_BASE_URL_ENV = "PRIMUS_KNOWLEDGE_BASE_URL";
-/** 知识库请求是否启用鉴权头（"1" / "0"，薄壳传给 Core） */
+/** 知识库配置文件 knowledge.json 的路径（薄壳传给 Core；含登录时生效的 baseUrl 与 tokenOrigin） */
+export const KNOWLEDGE_SETTINGS_ENV = "PRIMUS_KNOWLEDGE_SETTINGS";
+/** 知识库请求是否启用鉴权头（只认 "1" / "true" / "0" / "false"，与薄壳一致；薄壳传给 Core） */
 export const KNOWLEDGE_AUTH_ENV = "PRIMUS_KNOWLEDGE_AUTH";
 /** 鉴权令牌在保险库中的键名 */
 export const KNOWLEDGE_SECRET_ID = "account:token";
