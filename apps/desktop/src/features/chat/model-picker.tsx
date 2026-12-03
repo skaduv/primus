@@ -200,9 +200,9 @@ export function ModelPicker({
             aria-label={`${t.label}：${model?.name ?? name}${ariaLevel ? `，${t.thinkingDegree}${ariaLevel}` : ""}`}
             className={composerGhostClass({ className: "min-w-0 max-w-64 shrink!" })}
           >
-            <span className="truncate">{name}</span>
-            {level && <span className="shrink-0">· {level}</span>}
-            <Icon name="chevron-down" size="xs" />
+            <span className="truncate text-fg">{name}</span>
+            {level && <span className="shrink-0 font-normal text-muted">· {level}</span>}
+            <Icon name="chevron-down" size="xs" className="text-muted" />
           </button>
         </Tooltip>
       </GlassPopoverTrigger>

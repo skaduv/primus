@@ -1156,7 +1156,7 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
         </div>
 
         {/* 底部渐隐（.composer-fade）：纸面色盖层，时间线在输入框上沿之上淡出、输入框后面不显示文字；避开底部 6px 接缝凹口。
-            用盖层而不是给滚动容器加遮罩：遮罩会把整条时间线放进合成层，正文失去 ClearType 而发虚 */}
+            用盖层而不是给滚动容器加遮罩：遮罩会把整条时间线放进离屏合成层，非整数缩放下文字重采样发虚 */}
         <div
           aria-hidden
           className="composer-fade pointer-events-none absolute inset-x-0 bottom-[6px]"
@@ -1304,7 +1304,7 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
                     rows={1}
                     style={{ height: inputHeight }}
                     className={cn(
-                      "scroll-none block w-full resize-none bg-transparent px-1 text-base leading-input caret-accent outline-none placeholder:text-muted/55",
+                      "scroll-none block w-full resize-none bg-transparent px-1 text-base leading-input caret-accent outline-none placeholder:text-muted/75",
                       (overflowing || expanded) && "pr-8",
                       voice.recording && voiceText && "text-transparent",
                     )}
@@ -1523,7 +1523,7 @@ export function ChatPanel({ tab }: { tab?: ChatTab } = {}) {
                             (!draft.trim() && !attachments.hasContent && pickedCaps.length === 0) ||
                             (imageOn && !draft.trim())
                           }
-                          className="grid aspect-square size-8 shrink-0 place-items-center rounded-full bg-fg text-surface transition-[opacity,transform] active:scale-95 disabled:opacity-20 disabled:active:scale-100"
+                          className="grid aspect-square size-8 shrink-0 place-items-center rounded-full bg-fg text-surface transition-[opacity,transform] active:scale-95 disabled:opacity-35 disabled:active:scale-100"
                         >
                           <Icon name="arrow-up" />
                         </button>

@@ -120,7 +120,7 @@ export function AppShell() {
             }}
           >
             {/* 接缝凹口遮罩只套在背景层：避免 mask-image + translateZ(0) 把正文和控件拖进离屏合成层，
-                保住 Windows DirectWrite ClearType 与原生高分屏锐度 */}
+                保住原生字体与高分屏非整数缩放下的边缘锐度 */}
             <div
               aria-hidden
               className="seam-mask -z-10 pointer-events-none absolute inset-0 overflow-hidden"

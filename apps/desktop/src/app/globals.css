@@ -22,8 +22,8 @@
   --color-page-line: #e1e1e3;
   --color-page-header: #f3f3f5;
   --color-muted: #6e6e73;
-  /* 主界面常用控件：比弱化文字更深，但不抢正文的层级 */
-  --color-control-fg: #48484d;
+  /* 主界面常用控件：比弱化文字明显更深，保证 13px 按钮与标签清晰扎实，同时不抢阅读墨色的层级 */
+  --color-control-fg: #333338;
   --color-border: rgb(0 0 0 / 0.08);
   --color-hover: rgb(0 0 0 / 0.05);
   /* 强调色与用户消息气泡都用黑白灰：不用彩色。气泡是白色纸面上的浅灰块（与助手的无底色正文区分） */
@@ -65,18 +65,18 @@
   /* Windows 11 标题栏关闭按钮（系统红），浅深色一致 */
   --color-caption-close: #e81123;
   --color-caption-close-pressed: #f1707a;
-  /* 全部用 Windows 系统字体：西文 Segoe UI，中文微软雅黑，代码 Cascadia（Win11 自带）回落 Consolas。
+  /* 全部用 Windows 系统字体：西文 Segoe UI，中文标准微软雅黑优先（字面比菜单专用的 YaHei UI 更舒展、横画更稳），代码 Cascadia 回落 Consolas。
      标题与回复也用同一套无衬线字体，不再单独打包西文字体。
      中文优先：西文字体在前只负责字母与数字（Segoe UI 与微软雅黑是配套设计，数字与汉字视觉大小一致），
-     汉字落到 Microsoft YaHei UI（Windows）/ PingFang SC（macOS）；不要把宋体等衬线中文字体放进任何一个字体栈 */
+     汉字落到 Microsoft YaHei（Windows）/ PingFang SC（macOS）；不要把宋体等衬线中文字体放进任何一个字体栈 */
   --font-sans:
-    "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC",
+    "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei", "Microsoft YaHei UI", "PingFang SC",
     system-ui, sans-serif;
   --font-serif: var(--font-sans);
   /* 等宽：Cascadia Mono 不带连字（!== 不会被画成一个符号）；行内代码里的汉字回落到雅黑 / 苹方（常规字重的无衬线），
      不会落到加粗或衬线的中文字体上 */
   --font-mono:
-    "Cascadia Mono", "Cascadia Code", Consolas, "Microsoft YaHei UI", "Microsoft YaHei",
+    "Cascadia Mono", "Cascadia Code", Consolas, "Microsoft YaHei", "Microsoft YaHei UI",
     "PingFang SC", monospace;
 
   /*
@@ -182,7 +182,7 @@
   --wallpaper: #e6e6ee;
   /* Tauri 窗口内：半透明着色叠在系统亚克力磨砂效果上 */
   --window-tint: rgb(222 222 232 / 0.42);
-  /* 时间线所在的"纸面"：不透明。半透明底会让 Chromium 退回灰度抗锯齿，正文发虚发浅；不透明时用 ClearType */
+  /* 时间线所在的"纸面"：不透明，保证阅读正文对比度充足且稳定 */
   --paper: #ffffff;
   /* 设置中心画布：极浅柔雾灰，衬托纯白瓷感卡片形成清晰雕塑层次 */
   --settings-canvas: #f5f5f7;
@@ -194,7 +194,7 @@
   --color-fg: #f5f5f7;
   --color-ink: #f5f5f7;
   --color-muted: #98989d;
-  --color-control-fg: var(--color-muted);
+  --color-control-fg: #c7c7cc;
   --color-border: rgb(255 255 255 / 0.1);
   --color-hover: rgb(255 255 255 / 0.08);
   --color-accent: #8e8e93;
@@ -245,14 +245,8 @@ body {
 body {
   background: var(--wallpaper);
   color: var(--color-fg);
-  /* 保留系统原生亚像素渲染（Windows ClearType / 高分屏原生抗锯齿），不强行退回灰度抗锯齿 */
-  -webkit-font-smoothing: auto;
-}
-
-@media (min-resolution: 2dppx) {
-  .dark body {
-    -webkit-font-smoothing: antialiased;
-  }
+  /* 全局使用灰度对称抗锯齿：避免 Windows ClearType 将微软雅黑细横画压成 1px 导致横细发虚及红蓝彩边 */
+  -webkit-font-smoothing: antialiased;
 }
 
 /* 磨砂透明背景：tauri.conf.json 开启 transparent + windowEffects acrylic，页面本身只铺一层半透明着色 */
@@ -1214,7 +1208,7 @@ html.page-hidden *::after {
 }
 
 .step-in {
-  /* 只回填起始帧：结束后不保留动画效果，文字不会一直留在合成层里（合成层文字没有 ClearType） */
+  /* 只回填起始帧：结束后不保留动画效果，文字不会一直留在离屏合成层里被重采样发虚 */
   animation: step-in 0.32s cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 

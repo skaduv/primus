@@ -50,7 +50,7 @@ export function seamBleedStyle(side: "left" | "right", width: number): CSSProper
 export const sideShellClass =
   "relative isolate flex shrink-0 overflow-hidden shadow-[0_14px_24px_-18px_rgb(0_0_0/0.35)]";
 
-/** 中央面板外层外壳：圆角与底部投影（不带 `--nl`/`--nr` 遮罩变量，前景文字保留 ClearType） */
+/** 中央面板外层外壳：圆角与底部投影（不带 `--nl`/`--nr` 遮罩变量，前景文字不落入离屏合成层） */
 export function centerShellStyle(leftAttached: boolean, rightAttached: boolean): CSSProperties {
   const l = leftAttached ? 0 : OUTER_RADIUS;
   const r = rightAttached ? 0 : OUTER_RADIUS;

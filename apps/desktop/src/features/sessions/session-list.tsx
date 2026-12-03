@@ -313,7 +313,7 @@ export function SessionList() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
-      <label className="flex h-8 shrink-0 items-center gap-2 rounded-full bg-hover px-3 text-sm">
+      <label className="flex h-8 shrink-0 items-center gap-2 rounded-full bg-white/75 px-3 text-sm text-fg ring-1 ring-black/[0.07] transition-colors focus-within:bg-white/95 focus-within:ring-accent/35 dark:bg-white/[0.06] dark:ring-white/[0.09] dark:focus-within:bg-white/[0.1] dark:focus-within:ring-white/[0.2]">
         <Icon name="search" size="sm" className="text-muted" />
         <input
           type="search"
@@ -603,12 +603,14 @@ function SectionHeader({
           type="button"
           aria-expanded={open}
           onClick={onToggle}
-          className="flex items-center gap-1 rounded-md px-2 text-sm text-muted outline-none hover:text-fg focus-visible:text-fg"
+          className="flex items-center gap-1 rounded-md px-2 text-xs font-medium text-muted outline-none hover:text-fg focus-visible:text-fg"
         >
           {content}
         </button>
       ) : (
-        <span className="flex items-center gap-1 px-2 text-sm text-muted">{content}</span>
+        <span className="flex items-center gap-1 px-2 text-xs font-medium text-muted">
+          {content}
+        </span>
       )}
     </li>
   );
@@ -657,7 +659,7 @@ function ProjectRow({
           type="button"
           aria-expanded={expanded}
           onClick={onToggle}
-          className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-[10px] pr-16 pl-2 text-left text-sm outline-none group-hover:bg-hover focus-visible:bg-hover group-has-[[data-state=open]]:bg-hover"
+          className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-[10px] pr-16 pl-2 text-left text-sm font-medium text-fg outline-none group-hover:bg-hover focus-visible:bg-hover group-has-[[data-state=open]]:bg-hover"
         >
           <Icon name={expanded ? "folder-open" : "folder"} size="md" className="shrink-0" />
           <span className="truncate">{name}</span>
@@ -809,10 +811,12 @@ function SessionRow({
           aria-busy={deleting ? "true" : undefined}
           aria-current={active ? "true" : undefined}
           className={cn(
-            "flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-[10px] pr-2 text-left outline-none hover:bg-hover focus-visible:bg-hover group-hover:pr-9 group-has-[[data-state=open]]:bg-hover group-has-[[data-state=open]]:pr-9",
+            "flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-[10px] pr-2 text-left outline-none group-hover:pr-9 group-has-[[data-state=open]]:pr-9",
             // 项目下的会话与文件夹名对齐：pl-2 + 图标 16px + 间距 8px
             nested ? "pl-8" : "pl-2",
-            active && "bg-hover",
+            active
+              ? "bg-white/85 font-medium text-ink shadow-[0_1px_2px_rgb(0_0_0/0.05),inset_0_0_0_0.5px_rgb(0_0_0/0.07)] dark:bg-white/[0.12] dark:text-fg dark:shadow-[inset_0_0_0_0.5px_rgb(255_255_255/0.1)]"
+              : "text-fg hover:bg-hover focus-visible:bg-hover group-has-[[data-state=open]]:bg-hover",
             deleting && "pointer-events-none opacity-50",
           )}
         >
@@ -821,7 +825,9 @@ function SessionRow({
           )}
           <span className="min-w-0 flex-1 truncate text-sm">{title}</span>
           {session.archived && (
-            <span className="shrink-0 text-2xs text-muted group-hover:invisible">{t.archived}</span>
+            <span className="shrink-0 text-2xs font-normal text-muted group-hover:invisible">
+              {t.archived}
+            </span>
           )}
         </button>
       </Tooltip>

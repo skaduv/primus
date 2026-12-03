@@ -70,7 +70,7 @@ describe("主界面外壳", () => {
     expect(nav).toBeTruthy();
     expect(main).toBeTruthy();
     expect(aside).toBeTruthy();
-    // 接缝遮罩只套在背景层：前景内容不落入 .seam-mask（mask-image + translateZ(0)），保留 ClearType 与高分屏锐度
+    // 接缝遮罩只套在背景层：前景内容不落入 .seam-mask（mask-image + translateZ(0)），避免离屏层重采样发虚
     expect(nav.closest(".seam-mask")).toBeNull();
     expect(main.closest(".seam-mask")).toBeNull();
     expect(aside.closest(".seam-mask")).toBeNull();

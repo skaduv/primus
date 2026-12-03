@@ -3,7 +3,7 @@
 import { cn } from "@/lib/utils";
 
 const base =
-  "flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-full text-xs outline-hidden transition-colors disabled:opacity-40";
+  "flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-full text-sm font-medium outline-hidden transition-colors disabled:opacity-40";
 
 const tones = {
   /** 默认：控件文字色，悬停变正文色 */
@@ -20,7 +20,7 @@ export type ComposerGhostTone = keyof typeof tones;
 
 /**
  * 幽灵按钮的类名。`icon`：只有图标的方形按钮（32×32）；否则是带文字的胶囊（左右 10px 内边距）。
- * 图标统一用 `size="sm"`（14px），与 `text-xs` 文字搭配
+ * 图标统一用 `size="sm"`（14px），与 `text-sm` 文字搭配
  */
 export function composerGhostClass({
   icon = false,

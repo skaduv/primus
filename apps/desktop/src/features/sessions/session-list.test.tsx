@@ -63,11 +63,13 @@ describe("会话列表", () => {
     fireEvent.click(screen.getByRole("button", { name: /^第 2 个会话/ }));
     const { tabs, activeTabId } = useSessionsStore.getState();
     expect(tabs.find((x) => x.id === activeTabId)?.sessionPath).toBe("/data/sessions/2.jsonl");
-    await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: /^第 2 个会话/ }).getAttribute("aria-current"),
-      ).toBe("true"),
-    );
+    await waitFor(() => {
+      const activeRow = screen.getByRole("button", { name: /^第 2 个会话/ });
+      expect(activeRow.getAttribute("aria-current")).toBe("true");
+      expect(activeRow.className).toContain("font-medium");
+      expect(activeRow.className).toContain("text-ink");
+      expect(activeRow.className).toContain("bg-white/85");
+    });
   });
 
   it("有项目的会话归到可折叠的项目文件夹下，无项目的会话在“最近”", async () => {

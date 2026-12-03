@@ -1,5 +1,9 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { composerGhostClass } from "@/features/chat/composer-ghost";
+import { ModelPicker } from "@/features/chat/model-picker";
 import { GlassButton } from "./glass-button";
 import {
   GlassDialog,
@@ -10,6 +14,50 @@ import {
 import { Tabs, TabsList, TabsTrigger } from "./glass-tabs";
 
 describe("高分屏 / 4K 清晰度防退化检查", () => {
+  it("全局样式使用灰度抗锯齿并优先回落标准 Microsoft YaHei，避免细横画压扁断笔与彩边", () => {
+    const css = readFileSync(resolve(__dirname, "../../app/globals.css"), "utf8");
+    expect(css).toMatch(/body\s*\{[^}]*-webkit-font-smoothing:\s*antialiased;/);
+    expect(css).not.toMatch(/-webkit-font-smoothing:\s*auto;/);
+    const yaheiIdx = css.indexOf('"Microsoft YaHei"');
+    const yaheiUiIdx = css.indexOf('"Microsoft YaHei UI"');
+    expect(yaheiIdx).toBeGreaterThan(-1);
+    expect(yaheiUiIdx).toBeGreaterThan(yaheiIdx);
+  });
+
+  it("输入框底栏幽灵按钮采用 text-sm font-medium，模型按钮主名称与思考档位主次分明", () => {
+    expect(composerGhostClass()).toContain("text-sm");
+    expect(composerGhostClass()).toContain("font-medium");
+
+    render(
+      <ModelPicker
+        models={[
+          {
+            key: "openai/deepseek-v4.1-flash",
+            provider: "openai",
+            id: "deepseek-v4.1-flash",
+            name: "deepseek-v4.1-flash",
+            api: "openai-responses",
+            reasoning: true,
+            image: false,
+            contextWindow: 128000,
+            maxTokens: 8192,
+          },
+        ]}
+        current="openai/deepseek-v4.1-flash"
+        thinkingLevel="medium"
+        thinkingLevels={["low", "medium", "high"]}
+        onOpenSettings={() => {}}
+        onSelectModel={() => {}}
+        onSelectThinking={() => {}}
+      />,
+    );
+    const modelName = screen.getByText("deepseek-v4.1-flash");
+    const level = screen.getByText("· 中");
+    expect(modelName.className).toContain("text-fg");
+    expect(level.className).toContain("text-muted");
+    expect(level.className).toContain("font-normal");
+  });
+
   it("GlassButton 静止时不常驻 will-change: transform（避免按钮文字与图标留在离屏层发虚）", () => {
     render(
       <GlassButton variant="capsule" size={36}>
