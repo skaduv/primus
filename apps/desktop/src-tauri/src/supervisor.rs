@@ -63,7 +63,7 @@ const PYTHON_EXE: &str = "python";
 const NODE_EXE: &str = "node";
 
 /// 传递给 `node.exe` 前必须清除的危险注入/调试/证书劫持环境变量（ADR 0028）。
-const SANITIZED_NODE_ENV_VARS: &[&str] = &[
+pub(crate) const SANITIZED_NODE_ENV_VARS: &[&str] = &[
     "NODE_OPTIONS",
     "NODE_TLS_REJECT_UNAUTHORIZED",
     "NODE_EXTRA_CA_CERTS",

@@ -39,6 +39,28 @@ pub(crate) fn default_workspace_dir(paths: &DataPaths) -> PathBuf {
     paths.user_dir().join(DEFAULT_WORKSPACE_DIR)
 }
 
+/// 会话文件只能是会话目录（`paths.sessions_dir()`）内的 `.jsonl` 普通文件：解析符号链接、`..` 与短名后判断，
+/// 防止渠道插件等外部来源把任意路径作为 `--session` 交给 Core。
+pub(crate) fn is_session_file_in(sessions_dir: &Path, file: &Path) -> bool {
+    let is_jsonl = |p: &Path| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+    };
+    if !file.is_absolute() || !is_jsonl(file) {
+        return false;
+    }
+    let (Ok(root), Ok(real)) = (
+        std::fs::canonicalize(sessions_dir),
+        std::fs::canonicalize(file),
+    ) else {
+        return false;
+    };
+    real != root
+        && real.starts_with(&root)
+        && is_jsonl(&real)
+        && std::fs::metadata(&real).is_ok_and(|m| m.is_file())
+}
+
 #[derive(Debug)]
 pub(crate) enum SessionError {
     /// 会话不存在（未打开或已关闭）
@@ -308,6 +330,12 @@ impl<S: BatchSink + Clone> Sessions<S> {
         };
         if !cwd.is_dir() {
             return Err(SessionError::Workspace(cwd));
+        }
+        // 恢复的会话文件必须在会话目录内（与渠道宿主的会话映射同一校验），否则按“会话不存在”拒绝
+        if let Some(file) = session_file.filter(|p| !p.is_empty())
+            && !is_session_file_in(&paths.sessions_dir(), Path::new(file))
+        {
+            return Err(SessionError::NotFound(file.to_owned()));
         }
         let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let key = format!("s{n}");
@@ -1330,14 +1358,12 @@ process.stdin.on("data", (chunk) => {
         let tmp = TempDir::new();
         let (supervisor, paths, sessions) = setup(&tmp);
         let sink = Collect::default();
+        std::fs::create_dir_all(paths.sessions_dir()).unwrap();
+        let file = paths.sessions_dir().join("a.jsonl");
+        std::fs::write(&file, b"").unwrap();
+        let file = file.to_string_lossy().into_owned();
         let key = sessions
-            .open(
-                &supervisor,
-                &paths,
-                "",
-                Some("C:/会话/a.jsonl"),
-                sink.clone(),
-            )
+            .open(&supervisor, &paths, "", Some(&file), sink.clone())
             .unwrap();
         sink.wait_for(1, |r| r.get("start").is_some());
         let start = &starts(&sink)[0];
@@ -1347,10 +1373,50 @@ process.stdin.on("data", (chunk) => {
         );
         assert_eq!(
             arg_after(start, "--session").as_deref(),
-            Some("C:/会话/a.jsonl")
+            Some(file.as_str())
         );
         assert!(arg_after(start, "--session-id").is_none());
         sessions.close(&supervisor, &key);
+    }
+
+    #[test]
+    fn session_file_outside_sessions_dir_is_rejected() {
+        let tmp = TempDir::new();
+        let (supervisor, paths, sessions) = setup(&tmp);
+        let sessions_dir = paths.sessions_dir();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let outside = tmp.0.join("outside.jsonl");
+        std::fs::write(&outside, b"").unwrap();
+        let wrong_ext = sessions_dir.join("a.json");
+        std::fs::write(&wrong_ext, b"").unwrap();
+        std::fs::write(paths.core_dir().join("sibling.jsonl"), b"").unwrap();
+        let traversal = sessions_dir.join("..").join("sibling.jsonl");
+        for bad in [
+            outside.clone(),
+            wrong_ext,
+            traversal,
+            sessions_dir.join("missing.jsonl"),
+            PathBuf::from("relative.jsonl"),
+        ] {
+            let bad = bad.to_string_lossy().into_owned();
+            assert!(
+                matches!(
+                    sessions.open(&supervisor, &paths, "", Some(&bad), Collect::default()),
+                    Err(SessionError::NotFound(_))
+                ),
+                "应拒绝 {bad}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            let link = sessions_dir.join("link.jsonl");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(!is_session_file_in(&sessions_dir, &link));
+        }
+        let inside = sessions_dir.join("sub").join("ok.jsonl");
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        std::fs::write(&inside, b"").unwrap();
+        assert!(is_session_file_in(&sessions_dir, &inside));
     }
 
     #[test]

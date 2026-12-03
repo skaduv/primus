@@ -30,14 +30,14 @@ channel:
 ### 2. 薄壳通用渠道宿主（`channels.rs`）
 
 薄壳完全不理解微信协议，只提供通用托管：
-- **子进程监管**：用内置 `node.exe` 拉起 `channel/index.js`，清空 `NODE_OPTIONS`，放入独立作业对象 `Job::new_channel()`（前缀 `Local\Primus-Channel-`，同样 `KILL_ON_JOB_CLOSE`，但不匹配 `--secret` 的 `Local\Primus-Core-` 前缀，不授予模型保险库访问权限）。
-- **数据目录（约束 C2）**：通过 `PRIMUS_CHANNEL_DATA_DIR` 传入 `<用户根>\app\channels\<名>\`，所有凭据、游标、会话映射与临时图片只落该目录，绝不写入用户主目录。
+- **子进程监管**：用内置 `node.exe` 拉起 `channel/index.js`，清除与 Core 相同的 Node 注入 / 调试 / 证书劫持环境变量（`SANITIZED_NODE_ENV_VARS`，ADR 0028）及宿主内部变量，按 ADR 0015 传入系统代理（`HTTP(S)_PROXY` / `NO_PROXY`），放入独立作业对象 `Job::new_channel()`（前缀 `Local\Primus-Channel-`，同样 `KILL_ON_JOB_CLOSE`，但不匹配 `--secret` 的 `Local\Primus-Core-` 前缀，不授予模型保险库访问权限）。同一插件的拉起与断开由每插件一把操作锁串行化（停旧实例 → 拉起 → 登记在同一把锁内），并发连接 / 自动恢复不会产生两个长轮询实例；失败只回滚本次实例。
+- **数据目录（约束 C2）**：通过 `PRIMUS_CHANNEL_DATA_DIR` 传入 `<用户根>\app\channels\<名>\`，插件的凭据、游标与临时图片只落该目录，绝不写入用户主目录；每次拉起前清空 `media/`，处理线程退出时删除未处理消息的图片。`conversationId` → 会话文件的映射由宿主保存在插件读写不到的 `<用户根>\app\channel-sessions\<名>.json`，读写时都校验会话文件位于 Core 会话目录内且为 `.jsonl`（`Sessions::open_inner` 同样校验），旧版插件目录里的 `session.json` 只带校验迁移一次。启动时清理没有对应已安装插件的渠道数据目录。
 - **stdio JSONL 协议**（严格按 `\n` 切分）：
   - 薄壳 → 插件：`start` / `auth_start` / `auth_submit` / `typing` / `send_reply` / `stop` / `logout`
   - 插件 → 薄壳：`status`（`disconnected | connecting | qr | scanned | need_pin | connected | expired | error`）与 `inbound`（`conversationId`、`text`、`images`）
-- **Core 会话桥接**：复用定时任务（ADR 0030）的无界面 Core 驱动模式（`Sessions::open_channel`），在闲聊目录以无人值守 `edit` 模式运行；支持文本与图片双向收发（入站图片经 `attachments::read_image` 解码缩放后进 `prompt.images`，出站采集 `generate_image` 生成的图片路径）；每轮结束后立即关闭 Core 释放名额与文件锁，会话文件进入会话列表，电脑端随时可打开查看或续聊；内置 `/new`（开新对话）与 `/stop`（中止当前回复）。
-- **托盘与生命周期**：有已连接的渠道插件时，关闭主窗口隐藏到托盘，托盘菜单显示连接数，退出前提示；插件停用 / 卸载 / 更新前先停止渠道子进程，卸载与断开时清理明文凭据。
-- 新增薄壳命令：`channel_status`、`channel_connect`、`channel_auth_input`、`channel_disconnect`、`channel_watch`（均补齐 `mock/` 实现）。
+- **Core 会话桥接**：复用定时任务（ADR 0030）的无界面 Core 驱动模式（`Sessions::open_channel`），在闲聊目录以无人值守 `edit` 模式运行；支持文本与图片双向收发（入站图片经 `attachments::read_image` 解码缩放后进 `prompt.images`，出站采集 `generate_image` 生成的图片路径）；每轮结束后立即关闭 Core 释放名额与文件锁，会话文件进入会话列表，电脑端随时可打开查看或续聊；内置 `/new`（开新对话）与 `/stop`（中止当前回复）。Core 内部错误只写日志，回发到外部渠道的是通用提示。
+- **托盘与生命周期**：有已连接的渠道插件时，关闭主窗口隐藏到托盘，托盘菜单显示连接数，退出前提示；插件停用 / 卸载 / 更新前先停止渠道子进程，卸载与断开时清理明文凭据（退出登录时给插件几秒自行注销再强杀；卸载后清理失败把警告返回前端）；重新启用或更新后恢复已保存凭据的连接。
+- 新增薄壳命令：`channel_status`、`channel_connect`、`channel_auth_input`、`channel_disconnect`、`channel_watch`（返回订阅 ID，支持多订阅者）、`channel_unwatch`（均补齐 `mock/` 实现）。
 
 ### 3. 前端扫码面板
 

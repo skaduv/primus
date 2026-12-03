@@ -546,6 +546,7 @@ pub fn run() {
             commands::channel_auth_input,
             commands::channel_disconnect,
             commands::channel_watch,
+            commands::channel_unwatch,
             commands::market_env_get,
             commands::market_env_set,
             commands::market_config_mark,
