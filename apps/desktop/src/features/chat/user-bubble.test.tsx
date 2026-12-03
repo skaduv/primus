@@ -103,7 +103,9 @@ describe("用户消息的复制按钮", () => {
     const imgs = within(screen.getByRole("list", { name: t.attachments.sentImages })).getAllByRole(
       "img",
     );
-    expect(imgs.map((i) => i.getAttribute("src"))).toEqual(["data:image/png;base64,AAAA"]);
+    // 缩略图用 Blob URL，不把 base64 塞进 DOM 属性
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0]?.getAttribute("src")).toMatch(/^blob:/);
     const files = within(screen.getByRole("list", { name: t.attachments.sent })).getAllByRole(
       "listitem",
     );

@@ -10,7 +10,7 @@
 // 用户自己在两轮之间改的文件不计入。
 
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { chmod, mkdir, readdir, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
@@ -106,6 +106,62 @@ export function parseNumstat(out: string): Map<string, { add?: number; del?: num
   return map;
 }
 
+/**
+ * 解析 `git log --raw -z --no-renames --format=%x01%H%x00%P%x00%B%x00`（`--no-walk` 列出的若干提交，或沿 `--first-parent`）：
+ * 每个提交是 `\x01<id>\0<父>\0<正文>\0`，随后是它相对第一个父提交的 raw 项 `:mode mode sha sha X\0path\0`。
+ * 返回所有 after 快照（有父提交）里变了的路径，去掉 gitlink；与逐对 `diff-tree <before> <after>` 的结果相同。
+ * 按 NUL 分段顺序扫描，路径紧跟在 raw 头之后整段读取，路径里出现 `\x01` 或 `:` 也不会被误认成提交或 raw 头
+ */
+export function parseTouchedLog(out: string): string[] {
+  const parts = out.split("\0");
+  const paths: string[] = [];
+  let inAfter = false;
+  let i = 0;
+  while (i < parts.length) {
+    const token = (parts[i] ?? "").replace(/^\n/, "");
+    if (token.startsWith("\x01")) {
+      const parent = parts[i + 1] ?? "";
+      const body = parts[i + 2] ?? "";
+      inAfter = parent !== "" && parseMessage(body).kind === "after";
+      i += 3;
+      continue;
+    }
+    if (token.startsWith(":")) {
+      const path = parts[i + 1];
+      i += 2;
+      if (!inAfter || !path) continue;
+      const [srcMode = "", dstMode = ""] = token.slice(1).split(" ");
+      if (srcMode !== GITLINK && dstMode !== GITLINK) paths.push(path);
+      continue;
+    }
+    i += 1;
+  }
+  return paths;
+}
+
+/**
+ * 解析 `git log --first-parent --format=%H%x00%P%x00%B%x01`（不带差异）：有父提交的 after 快照 id，从新到旧
+ */
+export function parseAfterCommits(out: string): string[] {
+  const ids: string[] = [];
+  for (const rec of out.split("\x01")) {
+    const [id, parent, body] = rec.replace(/^\n/, "").split("\0");
+    if (!id || !parent) continue;
+    if (parseMessage(body ?? "").kind === "after") ids.push(id);
+  }
+  return ids;
+}
+
+/**
+ * 重建“Agent 改过的文件”时一次 `git log --no-walk --raw` 处理的 after 快照数：每批输出只含这几轮 Agent 的改动，
+ * 不随会话长度增长，也不含用户在两轮之间的改动（before 快照的差异根本不输出）
+ */
+export const TOUCHED_BATCH = 25;
+
+/** execFile 输出超过 maxBuffer */
+const isMaxBuffer = (e: unknown) =>
+  (e as { code?: unknown }).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+
 const statusOf = (s: string): ChangeStatus =>
   s === "A" ? "added" : s === "D" ? "deleted" : "modified";
 
@@ -125,6 +181,21 @@ export const normalizeRel = (p: string) =>
     .replace(/\\/g, "/")
     .replace(/^(\.\/)+/, "");
 
+/**
+ * 串行队列。同一会话索引上的 git 操作必须串行：`git add` 抢不到 index.lock 时会被 --ignore-errors 吞掉，
+ * 随后的 write-tree 就会用旧索引、漏掉改动。会话或工作区切走再切回（A→B→A）时会新建 store，
+ * 旧 store 的后台任务可能还在跑，所以队列按索引文件共享，而不是每个 store 一个
+ */
+export class SerialQueue {
+  private tail: Promise<unknown> = Promise.resolve();
+
+  run<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(fn, fn);
+    this.tail = next.catch(() => undefined);
+    return next;
+  }
+}
+
 export interface StoreOptions {
   git: Git;
   /** 影子仓库目录 */
@@ -133,6 +204,8 @@ export interface StoreOptions {
   workTree: string;
   sessionId: string;
   now?: () => number;
+  /** 与操作同一会话索引的其他 store 共享的串行队列；缺省每个 store 自己一个 */
+  queue?: SerialQueue;
 }
 
 /**
@@ -143,7 +216,7 @@ export class CheckpointStore {
   readonly key: string;
   private readonly git: Git;
   private readonly now: () => number;
-  private queue: Promise<unknown> = Promise.resolve();
+  private readonly queue: SerialQueue;
   /** 历轮 Agent 改过的文件（懒加载：第一次需要时按提交链重建） */
   private touched: Set<string> | undefined;
 
@@ -151,6 +224,7 @@ export class CheckpointStore {
     this.git = opts.git;
     this.key = sessionKey(opts.sessionId);
     this.now = opts.now ?? Date.now;
+    this.queue = opts.queue ?? new SerialQueue();
   }
 
   get workTree(): string {
@@ -166,9 +240,7 @@ export class CheckpointStore {
 
   /** 串行执行 */
   private run<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.queue.then(fn, fn);
-    this.queue = next.catch(() => undefined);
-    return next;
+    return this.queue.run(fn);
   }
 
   private async text(args: string[], timeoutMs?: number): Promise<string> {
@@ -208,15 +280,89 @@ export class CheckpointStore {
     }
   }
 
-  /** 把工作区当前状态写成树（不建提交） */
-  private async currentTree(): Promise<string> {
+  private get indexFile() {
+    return join(this.opts.gitDir, "primus-index", this.key);
+  }
+
+  private async addAll(): Promise<void> {
     await this.git(["add", "--all", "--ignore-errors", "--", "."], {
       timeoutMs: SNAPSHOT_TIMEOUT_MS,
     }).catch((e) => {
       // --ignore-errors：个别文件读不了（被占用）时 git 仍写入其余文件但以非零退出；超时照常抛出
       if ((e as { timedOut?: boolean }).timedOut) throw e;
     });
-    return (await this.text(["write-tree"])).trim();
+  }
+
+  /**
+   * 把工作区当前状态写成树（不建提交）。changes() / diff() / restore() 写的树不进提交链，
+   * 其中的对象不可达；后台维护的 `git prune` 只把引用当根，过了宽限期就会删掉它们，而会话索引里
+   * stat 没变的条目仍指着这些对象，write-tree 会报缺对象。此时按 head 快照（引用可达，不会被删）重建会话索引，
+   * 再重新暂存一次：
+   * - read-tree 写入的条目没有 stat 信息，随后的 `git add --all` 会重新读取并哈希每个文件，补回被删的对象；
+   * - 已跟踪、后来才被 .gitignore 忽略的文件仍在 head 的树里，照常跟踪（忽略规则只管未跟踪文件）；
+   * - 个别文件读不了时保留 head 里的版本，与平常 `--ignore-errors` 的行为一致，不会从快照里消失；
+   * - 只在会话索引里、不在 head 里的已跟踪文件（例如两轮之间新建、后来又被忽略的）：重建前记下原索引的路径，
+   *   重建后对其中仍存在、却没回到索引的文件强制重新暂存，照常跟踪（不对整个工作区强制添加）。
+   * 还没有 head（本会话第一个快照）时才清空索引从头暂存
+   */
+  private async currentTree(): Promise<string> {
+    await this.addAll();
+    try {
+      return (await this.text(["write-tree"])).trim();
+    } catch (e) {
+      if ((e as { timedOut?: boolean }).timedOut) throw e;
+      const tracked = await this.indexPaths();
+      const head = await this.resolveRef(this.headRef);
+      if (head) await this.git(["read-tree", `${head}^{tree}`]);
+      else await rm(this.indexFile, { force: true });
+      await this.addAll();
+      await this.restage(tracked);
+      return (await this.text(["write-tree"])).trim();
+    }
+  }
+
+  /** 会话索引里的路径（相对工作区根）；索引读不了时为空 */
+  private async indexPaths(): Promise<string[]> {
+    try {
+      const out = await this.text(["ls-files", "-z", "--cached", "--full-name"]);
+      return out.split("\0").filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  /** 把重建索引后丢掉的已跟踪路径中仍存在的文件强制重新暂存（被忽略的也照常跟踪） */
+  private async restage(tracked: string[]): Promise<void> {
+    if (tracked.length === 0) return;
+    const now = new Set(await this.indexPaths());
+    // 只要仍是文件（或链接）的：原来的文件现在成了目录时不强制添加，免得把被忽略的整棵子树加进来
+    const dropped = tracked.filter((p) => {
+      if (now.has(p)) return false;
+      const st = lstatSync(join(this.opts.workTree, ...p.split("/")), { throwIfNoEntry: false });
+      return st !== undefined && (st.isFile() || st.isSymbolicLink());
+    });
+    if (dropped.length === 0) return;
+    // 路径可能很多：写成 NUL 分隔的 pathspec 文件（放在影子仓库里，C2），按字面、从工作区根匹配
+    const list = join(this.opts.gitDir, `primus-restage-${this.key}`);
+    await writeFile(list, dropped.map((p) => `:(top,literal)${p}\0`).join(""));
+    try {
+      await this.git(
+        [
+          "add",
+          "--force",
+          "--ignore-errors",
+          `--pathspec-from-file=${list}`,
+          "--pathspec-file-nul",
+        ],
+        { timeoutMs: SNAPSHOT_TIMEOUT_MS },
+      ).catch((e) => {
+        // 失败（例如期间有文件被删、pathspec 不再匹配，或 git 早于 2.25 不支持 --pathspec-from-file）时
+        // 退回不重新暂存：与改动前的行为相同，这些文件这次不进快照；超时照常抛出
+        if ((e as { timedOut?: boolean }).timedOut) throw e;
+      });
+    } finally {
+      await rm(list, { force: true });
+    }
   }
 
   private async commit(
@@ -278,28 +424,61 @@ export class CheckpointStore {
     });
   }
 
-  /** 历轮 Agent 改过的文件：按提交链里每对 before→after 重建（会话恢复后第一次用到时） */
+  /**
+   * 历轮 Agent 改过的文件：按提交链里每对 before→after 重建（会话恢复后第一次用到时）。
+   * 先列出最近 MAX_REPLAY_TURNS 轮的提交（不带差异），再按 TOUCHED_BATCH 个 after 快照一批，
+   * 用 `git log --no-walk --raw` 取回它们相对各自 before 的改动：不再每轮起一个 diff-tree 子进程，
+   * 也不输出 before 快照相对上一轮的差异（用户在两轮之间切分支等大改动），每批输出只与这几轮 Agent 的改动量有关
+   */
   private async touchedFiles(): Promise<Set<string>> {
     if (this.touched) return this.touched;
     const set = new Set<string>();
     const head = await this.resolveRef(this.headRef);
     if (head) {
-      const out = await this.text([
-        "log",
-        `--max-count=${MAX_REPLAY_TURNS * 2}`,
-        "--first-parent",
-        "--format=%H%x00%P%x00%B%x01",
-        head,
-      ]);
-      for (const rec of out.split("\x01")) {
-        const [id, parent, body] = rec.replace(/^\n/, "").split("\0");
-        if (!id || !parent || parseMessage(body ?? "").kind !== "after") continue;
-        for (const e of await this.changedBetween(`${parent}^{tree}`, `${id}^{tree}`))
-          set.add(e.path);
+      const afters = parseAfterCommits(
+        await this.text([
+          "log",
+          `--max-count=${MAX_REPLAY_TURNS * 2}`,
+          "--first-parent",
+          "--format=%H%x00%P%x00%B%x01",
+          head,
+        ]),
+      );
+      for (let i = 0; i < afters.length; i += TOUCHED_BATCH) {
+        await this.collectTouched(afters.slice(i, i + TOUCHED_BATCH), set);
       }
     }
     this.touched = set;
     return set;
+  }
+
+  /**
+   * 一批 after 快照相对其 before 改了的路径并入 into。个别轮次改了极多文件、这一批输出超过 runGit 的 maxBuffer 时
+   * 对半拆开再取；单个 after 快照仍超限才报错（与旧的逐轮 diff-tree 同样的上限）
+   */
+  private async collectTouched(ids: string[], into: Set<string>): Promise<void> {
+    let out: string;
+    try {
+      out = await this.text([
+        "log",
+        "--no-walk=unsorted",
+        "--no-color",
+        "--raw",
+        "-z",
+        "--no-renames",
+        "--format=%x01%H%x00%P%x00%B%x00",
+        ...ids,
+      ]);
+    } catch (e) {
+      if (ids.length > 1 && isMaxBuffer(e)) {
+        const mid = Math.ceil(ids.length / 2);
+        await this.collectTouched(ids.slice(0, mid), into);
+        await this.collectTouched(ids.slice(mid), into);
+        return;
+      }
+      throw e;
+    }
+    for (const path of parseTouchedLog(out)) into.add(path);
   }
 
   /** 本会话的检查点（before 快照），从早到晚 */
@@ -485,7 +664,7 @@ export class CheckpointStore {
     return this.run(async () => {
       for (const ref of [this.baseRef, this.headRef])
         await this.git(["update-ref", "-d", ref]).catch(() => undefined);
-      await rm(join(this.opts.gitDir, "primus-index", this.key), { force: true });
+      await rm(this.indexFile, { force: true });
     });
   }
 }

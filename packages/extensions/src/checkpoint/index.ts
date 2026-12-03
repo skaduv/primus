@@ -23,7 +23,7 @@ import {
   SUBAGENT_TOOL,
 } from "@primus/protocol";
 import { findGit, type Git, GitError, gitEnv, runGit } from "./git.ts";
-import { CheckpointStore, normalizeRel, sessionKey, workspaceKey } from "./store.ts";
+import { CheckpointStore, normalizeRel, SerialQueue, sessionKey, workspaceKey } from "./store.ts";
 
 export const TEXT = {
   noGit: "未找到 Git，检查点与“撤销修改”不可用。安装 Git for Windows 后重新打开会话即可启用。",
@@ -106,6 +106,8 @@ export interface CheckpointDeps {
 
 interface Active {
   key: string;
+  /** 找 git、建 store 的初始化；完成前 store / reason 还没定，调用方先等它 */
+  ready: Promise<void>;
   store?: CheckpointStore;
   reason?: CheckpointUnavailableReason;
   message?: string;
@@ -117,36 +119,54 @@ export function createCheckpoint(deps: CheckpointDeps = {}) {
   const env = deps.env ?? process.env;
   let gitPath: Promise<string | undefined> | undefined;
   let active: Active | undefined;
+  /** 会话索引文件 → 串行队列（跨 store 共享，见 SerialQueue） */
+  const queues = new Map<string, SerialQueue>();
 
   const locateGit = () => {
     gitPath ??= (deps.findGit ?? findGit)(env).catch(() => undefined);
     return gitPath;
   };
 
-  /** 当前会话的检查点状态；会话或工作区变了就换一个 */
+  /**
+   * 当前会话的检查点状态；会话或工作区变了就换一个。同步登记 `active` 后再异步初始化，
+   * 并发的调用（后台的 session_start 发布与紧接着的 tool_call）拿到同一个对象并等同一个 ready，
+   * 不会在 store 建好之前就当成“不可用”跳过快照
+   */
   async function activeFor(ctx: Ctx): Promise<Active> {
     const cwd = resolve(ctx.cwd ?? process.cwd());
     const sessionId = ctx.sessionManager?.getSessionId?.() || "default";
     const key = `${sessionKey(sessionId)}\0${cwd}`;
-    if (active?.key === key) return active;
-    const next: Active = { key };
-    active = next;
+    if (active?.key !== key) {
+      const next = { key } as Active;
+      next.ready = init(next, cwd, sessionId).catch((e: unknown) => {
+        next.store = undefined;
+        next.reason = "error";
+        next.message = TEXT.error(e instanceof Error ? e.message : String(e));
+      });
+      active = next;
+    }
+    const a = active;
+    await a.ready;
+    return a;
+  }
+
+  async function init(next: Active, cwd: string, sessionId: string): Promise<void> {
     const root = checkpointsDir(env);
     if (!root) {
       next.reason = "error";
       next.message = TEXT.noDataDir;
-      return next;
+      return;
     }
     if (tooBroad(cwd, deps.home)) {
       next.reason = "workspace";
       next.message = TEXT.workspace;
-      return next;
+      return;
     }
     const git = await locateGit();
     if (!git) {
       next.reason = "no-git";
       next.message = TEXT.noGit;
-      return next;
+      return;
     }
     const gitDir = join(root, workspaceKey(cwd));
     const vars = {
@@ -158,8 +178,21 @@ export function createCheckpoint(deps: CheckpointDeps = {}) {
     const run: Git = (args, opts) =>
       // init 在 GIT_DIR 还不存在时执行，cwd 用工作区
       runGit(git, genv, cwd, args, opts);
-    next.store = new CheckpointStore({ git: run, gitDir, workTree: cwd, sessionId, now: deps.now });
-    return next;
+    // 同一索引文件共用一个串行队列：A→B→A 切换时旧 store 的后台扫描与新 store 的快照不会同时动这个索引
+    const indexFile = vars.GIT_INDEX_FILE;
+    let queue = queues.get(indexFile);
+    if (!queue) {
+      queue = new SerialQueue();
+      queues.set(indexFile, queue);
+    }
+    next.store = new CheckpointStore({
+      git: run,
+      gitDir,
+      workTree: cwd,
+      sessionId,
+      now: deps.now,
+      queue,
+    });
   }
 
   /** 出错时把本会话的检查点标为不可用（超时 = 工作区太大） */
@@ -174,6 +207,10 @@ export function createCheckpoint(deps: CheckpointDeps = {}) {
     }
   }
 
+  /** 发布序号：后台发布与轮末发布可能交错完成，只推送比已推送的更新的结果 */
+  let publishSeq = 0;
+  let publishedSeq = 0;
+
   async function publish(
     ctx: Ctx,
     a: Active,
@@ -181,6 +218,7 @@ export function createCheckpoint(deps: CheckpointDeps = {}) {
   ): Promise<void> {
     const setWidget = ctx.ui?.setWidget;
     if (typeof setWidget !== "function") return;
+    const seq = ++publishSeq;
     let data: ChangesData;
     if (!a.store) {
       data = { available: false, reason: a.reason, message: a.message, files: [], checkpoints: [] };
@@ -202,15 +240,28 @@ export function createCheckpoint(deps: CheckpointDeps = {}) {
         };
       }
     }
+    // 会话已切换（另一个 session_start）或已有更新的结果推送过：丢弃这次的旧结果
+    if (active !== a || seq < publishedSeq) return;
+    publishedSeq = seq;
     if (notice) data.notice = { ...notice, at: (deps.now ?? Date.now)() };
     setWidget(CHANGES_WIDGET, [JSON.stringify({ v: 1, type: "changes", data })]);
   }
 
-  async function onSessionStart(ctx: Ctx): Promise<void> {
+  /** session_start 的后台发布（测试与关闭时可等待） */
+  let startup: Promise<void> = Promise.resolve();
+
+  /**
+   * 会话开始：立即返回，不等 git。Core 在 RPC 模式下启动 / 切换会话时逐个 await 扩展的 session_start，
+   * 这里若等找 git、`git add --all` 全量扫描工作区与按提交链重建变更清单，整个 RPC（含 get_messages）都会被卡住。
+   * 变更清单在后台算好再推送；之后的 tool_call / turn_end 与它共用 activeFor 的 ready 与 store 的串行队列，顺序不乱。
+   */
+  function onSessionStart(ctx: Ctx): Promise<void> {
     active = undefined;
-    const a = await activeFor(ctx);
     ctx.ui?.setWidget?.(CHANGE_DIFF_WIDGET, undefined);
-    await publish(ctx, a);
+    const job = activeFor(ctx).then((a) => publish(ctx, a));
+    // 后台出错只影响检查点可用性（publish 内部已把出错的 store 标为不可用），不能变成未处理的拒绝
+    startup = job.catch(() => undefined);
+    return Promise.resolve();
   }
 
   async function onToolCall(event: { toolName?: string; input?: unknown }, ctx: Ctx) {
@@ -298,7 +349,16 @@ export function createCheckpoint(deps: CheckpointDeps = {}) {
     }
   }
 
-  return { onSessionStart, onToolCall, onTurnEnd, revertFile, restore, changeDiff };
+  return {
+    onSessionStart,
+    onToolCall,
+    onTurnEnd,
+    revertFile,
+    restore,
+    changeDiff,
+    /** 等 session_start 的后台发布完成（测试用） */
+    settled: () => startup,
+  };
 }
 
 export default function checkpoint(pi: unknown, deps: CheckpointDeps = {}): void {

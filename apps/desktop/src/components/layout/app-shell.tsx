@@ -10,15 +10,16 @@ import {
 } from "react";
 import { Icon } from "@/components/icons";
 import { Tooltip } from "@/components/ui/tooltip";
+import { preloadTurnExtras } from "@/features/chat/agent-turn";
 import { ChatPanel } from "@/features/chat/chat-panel";
 import { useSessionsStore } from "@/features/sessions/sessions-store";
 import { getWindowControls, type WindowControls } from "@/lib/platform";
+import { LoadError, preloadable, whenIdle } from "@/lib/preloadable";
 import { strings } from "@/lib/strings";
 import { cn } from "@/lib/utils";
 import { useAppStore } from "@/stores/app-store";
 import { BottomDrawer } from "./bottom-drawer";
 import { GlassPanel } from "./glass-panel";
-import { InspectorPanel } from "./inspector-panel";
 import {
   BOTTOM_DRAWER,
   LEFT_PANEL,
@@ -35,12 +36,30 @@ import { WindowTitleBar } from "./window-controls";
 
 const t = strings.layout;
 
+/**
+ * 右栏（变更 · 预览，含表格 / 文档 / 幻灯片预览）默认收起，不在首屏的关键路径上：按需加载，
+ * 启动后空闲时预取，第一次展开时通常已就绪（preloadable 对已加载的模块同步渲染）。
+ */
+export const inspectorPanel = preloadable(() =>
+  import("./inspector-panel").then((m) => m.InspectorPanel),
+);
+const InspectorPanel = inspectorPanel.Component;
+
 // 主界面外壳（第 16.2 节），macOS 27 Liquid Glass 风格：
 // 壁纸 → 细标题栏 → 浮动玻璃左栏 / 右栏（可拖动、可收起）→ 中央实色"纸面"时间线 → 通栏底部抽屉（终端 · 日志）。
 // 主窗口去掉了系统标题栏：顶部细标题栏可拖动、双击最大化，右上角是自绘窗口按钮。
 // 各栏尺寸由 resolvePanelLayout 按视口计算：最小窗口 960×640 到 2560×1440 中央区域都不小于下限、不错位。
 export function AppShell() {
   const s = useAppStore();
+  // 首屏渲染完、浏览器空闲时预取按需加载的面板与卡片
+  useEffect(
+    () =>
+      whenIdle(() => {
+        void inspectorPanel.preload();
+        void preloadTurnExtras();
+      }),
+    [],
+  );
   const viewport = useViewportSize();
   const layout = resolvePanelLayout(viewport, {
     leftOpen: s.sessionsPanelOpen,
@@ -155,7 +174,17 @@ export function AppShell() {
             windowMode={center.windowMode}
             fill={center.fill === "right"}
           >
-            {(w) => <InspectorPanel width={w} />}
+            {(w) => (
+              <InspectorPanel
+                width={w}
+                fallback={<div aria-hidden className="shrink-0" style={{ width: w }} />}
+                renderError={(retry) => (
+                  <div className="shrink-0" style={{ width: w }}>
+                    <LoadError onRetry={retry} />
+                  </div>
+                )}
+              />
+            )}
           </SnapSlot>
         </div>
         {layout.drawer.open && (

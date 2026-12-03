@@ -611,6 +611,8 @@ html.window-effects.solid-window body {
 /*
  * 欢迎页动态标志（LogoAssemble）：三块拼件带透视从各自方向嵌入，拼好后整体轻微浮动、微微倾斜。
  * 只动 transform / opacity，交给合成器；减少动态效果时直接显示拼好的标志。
+ * 浮动只播 3 个周期（约 12 秒）后停在静止姿态：欢迎页常驻时无限浮动会让合成器（叠加窗口的 backdrop-filter）
+ * 每帧重合成，空闲 CPU 居高不下。
  */
 .logo-assemble {
   position: relative;
@@ -624,7 +626,7 @@ html.window-effects.solid-window body {
   position: absolute;
   inset: 0;
   transform-style: preserve-3d;
-  animation: logo-float 4s ease-in-out 1.56s infinite;
+  animation: logo-float 4s ease-in-out 1.56s 3;
 }
 
 .logo-assemble-piece {
@@ -788,10 +790,32 @@ html.window-effects.solid-window body {
   animation: think-shimmer 2.6s linear infinite;
 }
 
+/*
+ * 打开历史会话时的加载骨架（history-skeleton.tsx）：整块一层透明度呼吸，提升为独立图层交给合成器，
+ * 不逐帧重绘；只在历史到达前的短暂时间里存在。
+ */
+.history-skeleton {
+  animation: text-pulse 1.8s ease-in-out infinite;
+  will-change: opacity;
+}
+
+/*
+ * 页面不可见（窗口最小化、隐藏到托盘、被切走）时暂停一切 CSS 动画：看不见的转圈、呼吸、流光不再占用合成器。
+ * html.page-hidden 由 AppearanceController 按 document.hidden 切换；回到前台后从暂停处继续。
+ */
+/* biome-ignore lint/style/noDescendingSpecificity: 全局开关，需要盖过任何选择器上的 animation 简写 */
+html.page-hidden *,
+html.page-hidden *::before,
+html.page-hidden *::after {
+  /* biome-ignore lint/complexity/noImportantStyles: animation 简写会把 play-state 重置为 running，只能用 !important 统一暂停 */
+  animation-play-state: paused !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .msg-in,
   .welcome-out,
   .text-pulse,
+  .history-skeleton,
   .shimmer-text,
   .step-in,
   .think-wave-dot {

@@ -1,8 +1,8 @@
 import type { AgentMessage } from "@primus/protocol";
 import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { strings } from "@/lib/strings";
-import { AgentTurn } from "./agent-turn";
+import { AgentTurn, preloadTurnExtras } from "./agent-turn";
 
 const t = strings.chat.work;
 
@@ -39,6 +39,8 @@ function renderTurn(messages: AgentMessage[], running: boolean, streaming: boole
     />,
   );
 }
+
+beforeAll(() => preloadTurnExtras());
 
 describe("工作过程里的思考", () => {
   it("进行中的思考显示波纹点阵、流光的“正在思考”与计时", () => {

@@ -51,6 +51,7 @@
   - 将前端静态导出经 `brotli` 压缩后逐文件以 `ChaCha20-Poly1305` 加密写入 `resources/frontend.pak`（格式魔数 `PRFP` v1，索引密文上限受控且使用可失败分配，索引键为规范化路径的 SHA-256 摘要，不存明文路径）；`tauri.sealed.json` 将 `frontendDist` 指向极简占位目录，使无签名 `Primus.exe` 保持低熵，避免误报与包体膨胀。
   - 使用 `parse5` 精确解析 HTML 中内联 `<script>` 内容计算 SHA-256，供 Tauri `Assets::csp_hashes` 返回 `CspHash::Script`；**严禁返回 `CspHash::Style`**（否则会令 CSP 中 `style-src 'self' 'unsafe-inline'` 失效并破坏样式渲染）。
   - `Primus.exe` 启动时经 `Context::set_assets` 挂载 `SealedAssets`，校验整包 SHA-256 并按需单文件解密；若启动校验失败则挂载 `EmptyBlockedAssets` 阻断明文回退，同时允许进入 `.setup()` 让 `updater::install_on_startup` 先应用已签名的待装更新后再退出报错。文件句柄通过 `SealedAssetsHandle` 在自动更新与退出前主动释放（随后访问可按需惰性重开），保证静默升级不被锁文件阻断。
+  - **解密结果内存缓存（2026-12-02 修订，性能修复）**：静态资源仍是 `Cache-Control: no-store`、WebView2 磁盘缓存仍按 M1 清理（两者不变），因此重载页面、路由切换取 RSC 数据、重复请求同一文件时原本每次都重新读盘、解密、解压。现在 `Primus.exe` 进程内按路径哈希缓存解密后的明文（`sealed_cache.rs`：单条 ≤ 2 MiB、总量 ≤ 24 MiB，最久未用淘汰，`release_lock` 时清空并推进代次，释放前开始、释放后才读完的请求不再写回，之后的读取重新经整包 SHA-256 复核；超过单条上限的明文不复制）。明文本来就交给 WebView 渲染进程，缓存留在同一进程内不扩大暴露面（能读 `Primus.exe` 内存即能读到密钥），磁盘上仍无明文。
 
 ### 3. M3：Agent Core 与第一方扩展分级混淆 + Python 辅助脚本精简
 

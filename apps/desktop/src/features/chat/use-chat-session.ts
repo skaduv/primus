@@ -126,6 +126,8 @@ export interface ChatSession {
   pendingModel: { model?: string; thinkingLevel?: ThinkingLevel };
   /** 模型是否锁定：已有消息，或历史会话的历史还没加载完（思考强度仍可调） */
   modelLocked: boolean;
+  /** 历史会话的历史还没显示出来（界面据此显示加载骨架） */
+  historyLoading: boolean;
   /** 重新读取 Core 的 get_available_models（模型能力以 Core 为准） */
   refreshModels: () => void;
   /**
@@ -166,6 +168,20 @@ export interface ChatSessionOptions {
   onOpening?: (opening: boolean) => void;
   /** 会话已打开：薄壳给出的会话 ID（新会话）与实际使用的工作区 */
   onOpened?: (opened: { sessionId: string | null; workspace: string }) => void;
+}
+
+/**
+ * 打开会话关键路径的耗时（“毫秒级”验收用）：写一条 performance mark 与 debug 日志，
+ * 可在 DevTools Performance 面板或开发构建的控制台里核对。发布构建 console.debug 由打包移除，不产生输出
+ */
+function markOpenTiming(kind: "history" | "new", phase: string, started: number): void {
+  const ms = Math.round(performance.now() - started);
+  try {
+    performance.mark(`primus:${kind}:${phase}`, { detail: { ms } });
+  } catch {
+    // 旧环境不支持带 detail 的 mark：忽略
+  }
+  if (process.env.NODE_ENV !== "test") console.debug(`[open] ${kind} ${phase}: ${ms} ms`);
 }
 
 export function useChatSession(options: ChatSessionOptions = {}): ChatSession {
@@ -346,8 +362,11 @@ export function useChatSession(options: ChatSessionOptions = {}): ChatSession {
     [store],
   );
 
-  // 正在打开的会话：并发的 send 复用同一个 Promise，避免重复 sessionOpen 泄漏 Core 进程
+  // 正在打开的会话：并发的 send 复用同一个 Promise，避免重复 sessionOpen 泄漏 Core 进程。
+  // 它包含打开后的设置（applySession）；`connecting` 在客户端建好时就完成（打开失败时以同一错误失败），
+  // 历史会话据此立即发 get_messages，不等模型、权限模式等设置的串行往返
   const opening = useRef<Promise<void>>(null);
+  const connecting = useRef<Promise<void>>(null);
   const disposed = useRef(false);
   // 重建失败的代次：推迟的“重建成功”清除只在期间没有新的失败时生效，避免旧的成功清掉新失败的提示
   const resyncFailures = useRef(0);
@@ -360,8 +379,15 @@ export function useChatSession(options: ChatSessionOptions = {}): ChatSession {
   const [historyReady, setHistoryReady] = useState(false);
 
   const ensureOpen = useCallback((): Promise<void> => {
-    if (conn.current) return Promise.resolve();
-    opening.current ??= (async () => {
+    // 已连接但打开后的设置还在进行：等它完成（发送前需要模型与权限模式已应用）
+    if (conn.current) return opening.current ?? Promise.resolve();
+    if (opening.current) return opening.current;
+    let markConnected: () => void = () => {};
+    const connected = new Promise<void>((resolve) => {
+      markConnected = resolve;
+    });
+    opening.current = (async () => {
+      const openStarted = performance.now();
       optionsRef.current.onOpening?.(true);
       const platform = await getPlatform();
       // 历史会话用它自己的工作区；新会话用输入框上方选中的工作区，未选择时直接对话，
@@ -424,19 +450,37 @@ export function useChatSession(options: ChatSessionOptions = {}): ChatSession {
       statsCommandReady.current = null;
       setConnected(true);
       syncedMode.current = null;
+      markOpenTiming(sessionPath ? "history" : "new", "session_open", openStarted);
+      markConnected();
       optionsRef.current.onOpening?.(false);
       optionsRef.current.onOpened?.({ sessionId: sessionId ?? null, workspace: path });
-      // 会话已建立：打开后的设置失败不影响会话本身（提示错误；权限模式在下一次发送前会再同步）
+      // 会话已建立：打开后的设置失败不影响会话本身（提示错误；权限模式在下一次发送前会再同步）。
+      // 历史会话的 get_messages 已由 loadHistory 在连接建好时并行发出；这里 get_state 排在设置之后，以它为最终状态
       await applySession(client).catch(fail);
       // 预取上下文清单：打开卡片时已有数据，不再等三次往返
       requestContextStats();
     })().finally(() => {
       opening.current = null;
+      connecting.current = null;
       // 失败时也结束“打开中”（成功时已在 onOpened 之前结束，重复调用无影响）
       if (!disposed.current) optionsRef.current.onOpening?.(false);
     });
+    // 连接建好即完成；在那之前打开失败则以同一错误失败
+    const race = Promise.race([connected, opening.current]);
+    // 新会话不经 ensureConnected 等它：单独观察拒绝，免得打开失败时多出一个未处理的拒绝；
+    // connecting 仍是原来的 Promise，等历史的调用方照样收到连接错误
+    race.catch(() => {});
+    connecting.current = race;
     return opening.current;
   }, [enqueue, setError, clearError, syncUnresponsive, applySession, fail, requestContextStats]);
+
+  /** 只等客户端建好（不等打开后的设置）；打开失败时以打开的错误失败 */
+  const ensureConnected = useCallback((): Promise<void> => {
+    if (conn.current) return Promise.resolve();
+    // 设置阶段的失败已在 ensureOpen 内部提示；连接前的失败经 connecting 交给调用方
+    ensureOpen().catch(() => {});
+    return connecting.current ?? Promise.resolve();
+  }, [ensureOpen]);
 
   // 每条消息输出结束（含一轮结束）后刷新上下文占用；切换模型后也刷新（上下文窗口随模型变化）；
   // 压缩结束（含自动压缩）后也刷新。打开上下文卡片时直接用这里的结果，不再每次都取
@@ -467,6 +511,7 @@ export function useChatSession(options: ChatSessionOptions = {}): ChatSession {
       closeTimer.current = setTimeout(() => {
         disposed.current = true;
         opening.current = null;
+        connecting.current = null;
         const c = conn.current;
         conn.current = null;
         setConnected(false);
@@ -485,15 +530,18 @@ export function useChatSession(options: ChatSessionOptions = {}): ChatSession {
   const historyLoading = useRef<Promise<void>>(null);
   const loadHistory = useCallback((): Promise<void> => {
     historyLoading.current ??= (async () => {
-      await ensureOpen();
+      const started = performance.now();
+      // 连接一建好就取历史，与打开后的设置（applySession）并行，首屏不等设置的串行往返
+      await ensureConnected();
       const c = conn.current;
       // 重建失败已由 onResyncError 提示，historyLoaded 保持 false
-      if (c && !historyLoaded.current) await c.client.resync();
+      if (c && !historyLoaded.current && (await c.client.resync()))
+        markOpenTiming("history", "first_messages", started);
     })().finally(() => {
       historyLoading.current = null;
     });
     return historyLoading.current;
-  }, [ensureOpen]);
+  }, [ensureConnected]);
   useEffect(() => {
     if (!historyPath || historyLoaded.current) return;
     loadHistory().catch(fail);
@@ -507,7 +555,8 @@ export function useChatSession(options: ChatSessionOptions = {}): ChatSession {
         // 历史会话的历史尚未加载成功（之前打开或重建失败）：先打开并重建再发送；
         // 重建失败时照常发送（Core 已从会话文件恢复，失败提示保留到之后的重建成功）
         if (optionsRef.current.sessionPath && !historyLoaded.current) await loadHistory();
-        else await ensureOpen();
+        // 历史加载不等打开后的设置：发送前仍要等它完成（模型、权限模式已应用）
+        await ensureOpen();
         // coreSend 只表示已提交；以 Core 的响应为准（失败原因由 session-store 显示为 lastError）
         const c = conn.current;
         if (!c) throw new Error(strings.chat.sessionNotOpen);
@@ -929,6 +978,7 @@ export function useChatSession(options: ChatSessionOptions = {}): ChatSession {
     refreshModels,
     pendingModel,
     modelLocked: state.messages.length > 0 || (historyPath !== null && !historyReady),
+    historyLoading: historyPath !== null && !historyReady,
     connected,
     refreshStats,
     requestContextStats,
