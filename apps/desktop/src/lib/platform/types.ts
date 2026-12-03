@@ -337,6 +337,10 @@ export interface KnowledgeAuthStatus {
   loggedIn: boolean;
   baseUrl: string;
   defaultBaseUrl: string;
+  /** 当前生效地址是明文 http（薄壳只对本机 / 内网地址允许 http），可据此提示连接不加密 */
+  insecure?: boolean;
+  /** 已登录但凭证已失效（刷新被拒、续期后仍 401，或服务地址与登录时不一致），需要重新登录 */
+  needsRelogin?: boolean;
   email?: string;
   username?: string;
   tenantName?: string;
@@ -345,6 +349,7 @@ export interface KnowledgeAuthStatus {
 export interface KnowledgeLoginInput {
   email: string;
   password: string;
+  /** 显式传入即生效（传 defaultBaseUrl 即恢复默认）；不传沿用当前生效地址 */
   baseUrl?: string;
 }
 

@@ -4,6 +4,8 @@
 //!   （`{"v":1,"secrets":{"<id>":"<值>"}}`）。目录本身已是仅当前用户与 SYSTEM 可访问（第 4.3 节），
 //!   DPAPI 再保证文件被复制到别处、或被其他 Windows 用户读到时也无法解密。
 //! - 写入先写同目录临时文件再替换，避免中途崩溃留下半个文件。
+//! - 读改写在跨进程文件锁（同目录 `secrets.lock`，Windows 为 `LockFileEx`、Unix 为 `flock`，经标准库 `File::lock`）内完成：
+//!   薄壳与 Core 拉起的 `--refresh-knowledge-token` 子进程可能同时写保险库，无锁时后写者会覆盖先写者的改动。
 //! - `Primus.exe --secret provider:<渠道 ID>`：不打开窗口，确认自己在本 App 的 Core 作业内后把该渠道的密钥写到 stdout 并退出，
 //!   供 `models.json` 的 `"apiKey": "!<Primus.exe> --secret provider:<id>"` 使用；密钥不进命令行参数、环境变量与会话文件。
 //!   只接受 `provider:<id>` 或 `ssh:<服务器 ID>` 形式的用户保险库名字；三组内置服务密钥改由本地回环代理隔离
@@ -41,6 +43,12 @@ pub(crate) const ACCOUNT_TOKEN_ID: &str = "account:token";
 
 /// 统一账号刷新令牌在保险库中的键名（仅薄壳内部自动续期用，不暴露给 `--secret`）。
 pub(crate) const ACCOUNT_REFRESH_TOKEN_ID: &str = "account:refresh-token";
+
+/// 访问令牌签发方的 origin（`scheme://host:port`）：登录时与令牌一起写入，带令牌的请求只发往同一 origin，不暴露给 `--secret`。
+pub(crate) const ACCOUNT_TOKEN_ORIGIN_ID: &str = "account:token-origin";
+
+/// 保险库跨进程锁文件名（与 `secrets.bin` 同目录；`secrets.bin` 会被整体替换，锁不能加在它身上）。
+const LOCK_FILE: &str = "secrets.lock";
 
 /// 远程 SSH 服务器 ID 校验：只允许小写字母、数字与 `-`，长度 1–48（覆盖 UUID 与自定义短 ID）。
 pub(crate) fn is_valid_ssh_id(id: &str) -> bool {
@@ -128,9 +136,69 @@ impl Vault {
         result
     }
 
+    fn dir(&self) -> io::Result<&Path> {
+        self.file.parent().ok_or_else(|| invalid("保险库路径无效"))
+    }
+
+    /// 打开（必要时创建）保险库目录下的锁文件。
+    fn open_lock(&self, name: &str) -> io::Result<fs::File> {
+        let dir = self.dir()?;
+        fs::create_dir_all(dir)?;
+        open_lock_file(&dir.join(name))
+    }
+
+    /// 共享锁下读取全部内容；目录还不存在时（从未写过）不创建任何文件，直接视为空。
+    fn load_shared(&self) -> io::Result<Contents> {
+        if !self.dir()?.exists() {
+            return Ok(Contents::default());
+        }
+        let lock = self.open_lock(LOCK_FILE)?;
+        lock.lock_shared()?;
+        let res = self.load();
+        drop(lock);
+        res
+    }
+
     /// 读取一个密钥；不存在时返回 `None`。
     pub(crate) fn get(&self, id: &str) -> io::Result<Option<String>> {
-        Ok(self.load()?.secrets.remove(id))
+        Ok(self.load_shared()?.secrets.remove(id))
+    }
+
+    /// 在同一把共享锁下一次读取多个密钥（保证彼此一致，例如令牌与其签发 origin）。
+    pub(crate) fn get_many<const N: usize>(
+        &self,
+        ids: [&str; N],
+    ) -> io::Result<[Option<String>; N]> {
+        let mut contents = self.load_shared()?;
+        Ok(ids.map(|id| contents.secrets.remove(id)))
+    }
+
+    /// 在跨进程排他锁内完成一次读改写：`f` 返回 `Ok` 且内容有变化时才落盘。
+    pub(crate) fn update<R>(
+        &self,
+        f: impl FnOnce(&mut BTreeMap<String, String>) -> io::Result<R>,
+    ) -> io::Result<R> {
+        let lock = self.open_lock(LOCK_FILE)?;
+        lock.lock()?;
+        let res = (|| {
+            let mut contents = self.load()?;
+            let before = contents.secrets.clone();
+            let out = f(&mut contents.secrets)?;
+            if contents
+                .secrets
+                .keys()
+                .any(|k| !before.contains_key(k) && !is_valid_id(k))
+            {
+                return Err(invalid("密钥 ID 无效"));
+            }
+            if contents.secrets != before {
+                contents.v = 1;
+                self.store(&contents)?;
+            }
+            Ok(out)
+        })();
+        drop(lock);
+        res
     }
 
     /// 写入（或覆盖）一个密钥。
@@ -138,29 +206,50 @@ impl Vault {
         if !is_valid_id(id) {
             return Err(invalid("密钥 ID 无效"));
         }
-        let mut contents = self.load()?;
-        contents.v = 1;
-        contents.secrets.insert(id.to_owned(), value.to_owned());
-        self.store(&contents)
+        self.update(|secrets| {
+            secrets.insert(id.to_owned(), value.to_owned());
+            Ok(())
+        })
     }
 
     /// 删除一个密钥（删除渠道、迁移旧令牌时用）；不存在时什么也不做。
     pub(crate) fn remove(&self, id: &str) -> io::Result<()> {
-        let mut contents = self.load()?;
-        if contents.secrets.remove(id).is_some() {
-            self.store(&contents)?;
+        self.update(|secrets| {
+            secrets.remove(id);
+            Ok(())
+        })
+    }
+
+    /// 尝试获取保险库目录下的辅助排他锁（如知识库令牌刷新锁）；已被其他进程持有时返回 `None`。
+    /// 返回的文件句柄 drop 即释放。
+    pub(crate) fn try_lock_aux(&self, name: &str) -> io::Result<Option<fs::File>> {
+        let lock = self.open_lock(name)?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(lock)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e),
         }
-        Ok(())
     }
 
     /// 保证 `id` 的值等于 `value`：相同则不动文件，不同（或不存在、文件损坏）则重写。返回是否写入。
     pub(crate) fn ensure(&self, id: &str, value: &str) -> io::Result<bool> {
-        match self.get(id) {
-            Ok(Some(current)) if current == value => Ok(false),
-            Ok(_) => self.set(id, value).map(|()| true),
+        if !is_valid_id(id) {
+            return Err(invalid("密钥 ID 无效"));
+        }
+        let lock = self.open_lock(LOCK_FILE)?;
+        lock.lock()?;
+        let res = match self.load() {
+            Ok(contents) if contents.secrets.get(id).map(String::as_str) == Some(value) => {
+                Ok(false)
+            }
+            Ok(mut contents) => {
+                contents.v = 1;
+                contents.secrets.insert(id.to_owned(), value.to_owned());
+                self.store(&contents).map(|()| true)
+            }
             // 无法解密（如从其他用户 / 机器复制来的文件）时整份重建：里面的值本来就用不了。
             // 重建前把原文件另存一份（损坏、或新版本写入的文件降级后读不了时，原内容还能找回），备份失败则不重建
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => (|| {
                 let backup = self.backup_unreadable()?;
                 eprintln!(
                     "[vault] 保险库无法读取（{e}），已备份为 {} 后重建",
@@ -172,9 +261,11 @@ impl Vault {
                 };
                 contents.secrets.insert(id.to_owned(), value.to_owned());
                 self.store(&contents).map(|()| true)
-            }
+            })(),
             Err(e) => Err(e),
-        }
+        };
+        drop(lock);
+        res
     }
 
     /// 把读不了的保险库另存一份：每次用新的文件名（`.bak`、`.bak.1`…），不覆盖之前的备份
@@ -209,6 +300,16 @@ impl Vault {
             "保险库备份过多",
         ))
     }
+}
+
+/// 打开（必要时创建）一个只用来加锁的文件，不截断已有内容。
+pub(crate) fn open_lock_file(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -478,6 +579,54 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_read_modify_write_does_not_lose_updates() {
+        let dir = temp_dir("concurrent");
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let vault = Vault::new(&dir);
+                    for round in 0..10 {
+                        vault
+                            .set(&format!("provider:t{i}"), &format!("v{round}"))
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let vault = Vault::new(&dir);
+        for i in 0..8 {
+            assert_eq!(
+                vault.get(&format!("provider:t{i}")).unwrap().as_deref(),
+                Some("v9"),
+                "并发读改写不得丢失其他写者的键"
+            );
+        }
+        let [a, b] = vault.get_many(["provider:t0", "provider:none"]).unwrap();
+        assert_eq!(a.as_deref(), Some("v9"));
+        assert_eq!(b, None);
+        let held = vault.try_lock_aux("aux.lock").unwrap();
+        assert!(held.is_some());
+        assert!(
+            vault.try_lock_aux("aux.lock").unwrap().is_none(),
+            "辅助锁被持有时再次获取返回 None"
+        );
+        drop(held);
+        assert!(vault.try_lock_aux("aux.lock").unwrap().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_on_missing_dir_creates_nothing() {
+        let dir = temp_dir("missing");
+        assert_eq!(Vault::new(&dir).get("provider:x").unwrap(), None);
+        assert!(!dir.exists());
+    }
+
+    #[test]
     fn ids_and_args() {
         assert!(is_valid_id("model-token") && is_valid_id("provider:ioply"));
         for bad in ["", "Model", "a b", "a/b", "a\"", &"x".repeat(65)] {
@@ -487,6 +636,10 @@ mod tests {
             is_secret_name("provider:ioply")
                 && is_secret_name("provider:my-gw-2")
                 && is_secret_name(ACCOUNT_TOKEN_ID)
+        );
+        assert!(
+            !is_secret_name(ACCOUNT_REFRESH_TOKEN_ID) && !is_secret_name(ACCOUNT_TOKEN_ORIGIN_ID),
+            "刷新令牌与签发 origin 不经 --secret 暴露"
         );
         for bad in [
             "model-token",
