@@ -11,17 +11,36 @@ import {
   GlassDialogDescription,
   GlassDialogTitle,
 } from "./glass-dialog";
+import { resolveMapSize } from "./glass-surface";
 import { Tabs, TabsList, TabsTrigger } from "./glass-tabs";
 
 describe("高分屏 / 4K 清晰度防退化检查", () => {
-  it("全局样式使用灰度抗锯齿并优先回落标准 Microsoft YaHei，避免细横画压扁断笔与彩边", () => {
+  it("Windows：字体优先回落标准 Microsoft YaHei（先于 YaHei UI），避免细横画压扁断笔", () => {
     const css = readFileSync(resolve(__dirname, "../../app/globals.css"), "utf8");
-    expect(css).toMatch(/body\s*\{[^}]*-webkit-font-smoothing:\s*antialiased;/);
-    expect(css).not.toMatch(/-webkit-font-smoothing:\s*auto;/);
     const yaheiIdx = css.indexOf('"Microsoft YaHei"');
     const yaheiUiIdx = css.indexOf('"Microsoft YaHei UI"');
     expect(yaheiIdx).toBeGreaterThan(-1);
     expect(yaheiUiIdx).toBeGreaterThan(yaheiIdx);
+  });
+
+  it("macOS：body 使用灰度抗锯齿（-webkit-font-smoothing 仅 macOS 生效，不作为 Windows 清晰度保障）", () => {
+    const css = readFileSync(resolve(__dirname, "../../app/globals.css"), "utf8");
+    expect(css).toMatch(/body\s*\{[^}]*-webkit-font-smoothing:\s*antialiased;/);
+    expect(css).not.toMatch(/-webkit-font-smoothing:\s*auto;/);
+  });
+
+  it("折射贴图：小面板（弹窗/菜单/按钮）在高分屏也保持 256，只有大面板升到 384 / 512", () => {
+    const prev = window.devicePixelRatio;
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 2 });
+    try {
+      expect(resolveMapSize(480, 360)).toBe(256);
+      expect(resolveMapSize(480, 360, false)).toBe(256);
+      expect(resolveMapSize(480, 360, true)).toBe(512);
+      expect(resolveMapSize(160, 100, true)).toBe(256);
+      expect(resolveMapSize(200, 100, true)).toBe(384);
+    } finally {
+      Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: prev });
+    }
   });
 
   it("输入框底栏幽灵按钮采用 text-sm font-medium，模型按钮主名称与思考档位主次分明", () => {

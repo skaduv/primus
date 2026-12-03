@@ -41,6 +41,8 @@ export function GlassPanel({
       tintColor={dark ? PANEL_DARK_TINT : undefined}
       veil={dark ? 0.82 : 0.9}
       sheen={false}
+      // 大面板面积大，高分屏下折射贴图允许升到 512；弹窗/菜单/按钮等小面板保持 256
+      hiResMap
       className={cn("shadow-[0_14px_24px_-18px_rgb(0_0_0/0.35)]", className)}
       {...props}
     />

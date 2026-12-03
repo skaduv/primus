@@ -39,8 +39,15 @@ function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
-/** 乾元补丁：按物理像素尺寸（含 4K / 高 DPI 缩放）自适应提升折射贴图分辨率，避免高分屏边缘与高光发虚 */
-function resolveMapSize(w: number, h: number): number {
+/**
+ * 乾元补丁：折射贴图分辨率。只有大面板（侧栏、检查器、设置导航等 `hiResMap`）才按物理像素尺寸
+ * （含 4K / 高 DPI 缩放）升到 384 / 512，避免高分屏大面积边缘与高光发虚；弹窗、菜单、按钮等小面板
+ * 始终用 256：512² 的像素量是 256² 的 4 倍，且在主线程逐像素生成 + toDataURL，会拖慢弹窗/菜单首开。
+ */
+export function resolveMapSize(w: number, h: number, hiRes = false): number {
+  if (!hiRes) {
+    return MAP_SIZE_MIN;
+  }
   const dpr = typeof window === "undefined" ? 1 : Math.min(window.devicePixelRatio || 1, 4);
   const physical = Math.max(w, h) * dpr;
   if (physical >= 512) {
@@ -125,6 +132,8 @@ interface GlassSurfaceProps extends ComponentProps<"div"> {
    * 关掉它：效果看不见，但其中任何内容变化（流式文字、动画）都会让 GPU 整块重算模糊与 SVG 位移。
    */
   backdrop?: boolean;
+  /** 大面板专用：高分屏下允许把折射贴图升到 384 / 512（默认关闭，小面板保持 256） */
+  hiResMap?: boolean;
 }
 
 function GlassSurface({
@@ -139,6 +148,7 @@ function GlassSurface({
   veil = TINT_MAX_ALPHA,
   sheen: sheenOn = true,
   backdrop = true,
+  hiResMap = false,
   className,
   style,
   children,
@@ -209,7 +219,7 @@ function GlassSurface({
       const half = Math.min(w, h) / 2;
       const r = Math.max(0, Math.min(radius, w / 2, h / 2));
       const rim = Math.max(6, Math.min(0.18 * Math.min(w, h), 24, half - 2));
-      const mapSize = resolveMapSize(w, h);
+      const mapSize = resolveMapSize(w, h, hiResMap);
       const key = `${w}|${h}|${r}|${rim}|${mapSize}`;
       if (key !== lastKey) {
         const first = lastKey === "";
@@ -264,7 +274,7 @@ function GlassSurface({
       dprMedia?.removeEventListener?.("change", onDprChange);
       observer.disconnect();
     };
-  }, [refract, radius, chroma, chromaOn, dispFade]);
+  }, [refract, radius, chroma, chromaOn, dispFade, hiResMap]);
 
   const filterParts: string[] = [];
   if (refract) {
