@@ -1,5 +1,95 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { encodeQr, qrToPath } from "./qr-code";
+
+// 参考向量由 python-qrcode 8.x 生成（Byte 模式、ECC L、指定版本、border=0）：
+// digest 为掩码 0–7 各自矩阵（行优先 0/1 串）以 "|" 连接后的 SHA-256；
+// mask 为对这 8 个完整矩阵（含格式信息）按 qrcode.util.lost_point（规则 1–4）取最小罚分的掩码（并列取小号）。
+// 生成时另用 OpenCV QRCodeDetector 解码确认 encodeQr 自动选出的矩阵均可正确读出。
+const REFERENCE_VECTORS: ReadonlyArray<{
+  text: string;
+  size: number;
+  mask: number;
+  digest: string;
+}> = [
+  {
+    text: "hello",
+    size: 21,
+    mask: 7,
+    digest: "9ca25f6ce36e695bf5ae06d0b860b12704b1115dd2b32d682dc33e77732f561f",
+  },
+  {
+    text: "https://weixin.qq.com/x/cAbCdEfGhIj1234567890",
+    size: 29,
+    mask: 2,
+    digest: "ec357bfe8aebf83468f3b6e2e7a2169267958f004479e2cc362de6b55219f5cb",
+  },
+  {
+    text: "https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=0f3a9c2b8e7d4f6a1b2c3d4e5f60718293a4b5c6&bot_type=3",
+    size: 37,
+    mask: 2,
+    digest: "3114f3c40ec2d94fe90516977b09e1438c3c6f1c6379ccb7097a32b6254f2487",
+  },
+  {
+    text: "微信 ClawBot 扫码登录测试",
+    size: 29,
+    mask: 5,
+    digest: "23b1b9dd7627dbe5c210f621290a96cdfa70367cd48de0b1f2f116ef4dfbff55",
+  },
+  {
+    text: "HTTPS://WEIXIN.QQ.COM/X/UPPER1234",
+    size: 29,
+    mask: 1,
+    digest: "48ff083afe9cf54baf9ee4e954045fedc915acbaeff351a89b6205eec9ceecd6",
+  },
+  {
+    text: "a".repeat(95),
+    size: 37,
+    mask: 0,
+    digest: "55838650a40c1a004ed81b022285e7fea3f392c4f94f670d58330fe0f4bf7978",
+  },
+  {
+    text: `https://weixin.qq.com/x/${"A".repeat(120)}`,
+    size: 45,
+    mask: 3,
+    digest: "e7dfc4705a78901b07b6c07a45a5558fbe66606cb1c624383ee58a499ca803e5",
+  },
+  {
+    text: `https://weixin.qq.com/x/${"0123456789abcdefghijklmnopqrstuvwxyz".repeat(6)}0123456789`,
+    size: 57,
+    mask: 2,
+    digest: "c32c35744bbf5cf29f40b377be4fccfa775ccc459cacbe0f214dc09ae4069bc0",
+  },
+];
+
+// python-qrcode 对 "hello"（版本 1、ECC L、掩码 7）的完整矩阵快照，# 为深色模块
+const HELLO_V1_MASK7 = [
+  "#######..#.##.#######",
+  "#.....#.##.#..#.....#",
+  "#.###.#.##..#.#.###.#",
+  "#.###.#..#.#..#.###.#",
+  "#.###.#.#...#.#.###.#",
+  "#.....#.#..##.#.....#",
+  "#######.#.#.#.#######",
+  "........#####........",
+  "##.#..##.##...###.##.",
+  ".#####.###....#....##",
+  "..##.####.#.##...##.#",
+  "...#.#..#..#.....#.##",
+  "....#.##.##.#.#.#....",
+  "........####...##.#.#",
+  "#######.###..#.#.###.",
+  "#.....#..#####.##....",
+  "#.###.#..#.#..###...#",
+  "#.###.#.#.##...#.####",
+  "#.###.#..##.#...#.#.#",
+  "#.....#.###..##......",
+  "#######.#.###..#.#.#.",
+];
+
+function bits(modules: boolean[]): string {
+  return modules.map((m) => (m ? "1" : "0")).join("");
+}
 
 describe("qr-code", () => {
   it("encodes typical WeChat login URLs into a valid QR matrix with finder patterns", () => {
@@ -74,5 +164,38 @@ describe("qr-code", () => {
       expect(qr.size).toBe(size);
       expect(hasAlignment(qr, size - 7, size - 7)).toBe(true);
     }
+  });
+
+  it("matches python-qrcode bit-for-bit for every mask and picks the reference lowest-penalty mask", () => {
+    // 参考向量中的拼接文本需与 python 生成时一致
+    expect(REFERENCE_VECTORS[5]?.text).toHaveLength(95);
+    expect(REFERENCE_VECTORS[6]?.text).toHaveLength(144);
+    expect(new TextEncoder().encode(REFERENCE_VECTORS[7]?.text).length).toBe(250);
+    for (const v of REFERENCE_VECTORS) {
+      const forced = Array.from({ length: 8 }, (_, mask) => {
+        const qr = encodeQr(v.text, { mask });
+        expect(qr.size).toBe(v.size);
+        expect(qr.mask).toBe(mask);
+        return bits(qr.modules);
+      });
+      const digest = createHash("sha256").update(forced.join("|")).digest("hex");
+      expect(digest, v.text).toBe(v.digest);
+      const auto = encodeQr(v.text);
+      expect(auto.mask, v.text).toBe(v.mask);
+      expect(bits(auto.modules)).toBe(forced[v.mask]);
+    }
+  });
+
+  it("reproduces the python-qrcode reference matrix for a version 1 symbol", () => {
+    const qr = encodeQr("hello");
+    expect(qr.mask).toBe(7);
+    const rows = Array.from({ length: qr.size }, (_, r) =>
+      qr.modules
+        .slice(r * qr.size, (r + 1) * qr.size)
+        .map((m) => (m ? "#" : "."))
+        .join(""),
+    );
+    expect(rows).toEqual(HELLO_V1_MASK7);
+    expect(() => encodeQr("hello", { mask: 8 })).toThrow("掩码");
   });
 });

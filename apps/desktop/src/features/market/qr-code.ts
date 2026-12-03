@@ -4,6 +4,13 @@
 export interface QrMatrix {
   size: number;
   modules: boolean[];
+  /** 选用的掩码编号（0–7） */
+  mask: number;
+}
+
+export interface EncodeQrOptions {
+  /** 强制使用指定掩码（0–7），仅用于测试比对；缺省按罚分自动选择。 */
+  mask?: number;
 }
 
 // 版本 1–10 在 ECC Level L 下的配置：总码字、数据码字、RS 块数、每块纠错码字数、对齐图形坐标
@@ -215,6 +222,7 @@ function maskBit(mask: number, r: number, c: number): boolean {
 
 function penalty(modules: boolean[], size: number): number {
   let score = 0;
+  // 按 ISO/IEC 18004 掩码评估规则 1–4 计分，写入格式信息后整体评估
   // 1. 行/列连续 5+ 同色
   for (let r = 0; r < size; r++) {
     let runColor = false;
@@ -254,11 +262,31 @@ function penalty(modules: boolean[], size: number): number {
         score += 3;
     }
   }
+  // 3. 行/列中出现类定位图形 1:1:3:1:1 且一侧带 4 个浅色模块（10111010000 / 00001011101），每处 40 分
+  const at = (r: number, c: number) => modules[r * size + c] ?? false;
+  const finderLike = (get: (k: number) => boolean) =>
+    !get(1) &&
+    get(4) &&
+    !get(5) &&
+    get(6) &&
+    !get(9) &&
+    ((get(0) && get(2) && get(3) && !get(7) && !get(8) && !get(10)) ||
+      (!get(0) && !get(2) && !get(3) && get(7) && get(8) && get(10)));
+  for (let i = 0; i < size; i++) {
+    for (let j = 0; j + 10 < size; j++) {
+      if (finderLike((k) => at(i, j + k))) score += 40;
+      if (finderLike((k) => at(j + k, i))) score += 40;
+    }
+  }
+  // 4. 深色模块占比偏离 50% 每 5% 计 10 分
+  let dark = 0;
+  for (const m of modules) if (m) dark++;
+  score += Math.floor(Math.abs((dark / (size * size)) * 100 - 50) / 5) * 10;
   return score;
 }
 
 /** 生成二维码布尔矩阵（true 为深色模块）。 */
-export function encodeQr(text: string): QrMatrix {
+export function encodeQr(text: string, options: EncodeQrOptions = {}): QrMatrix {
   const bytes = new TextEncoder().encode(text);
   const spec = chooseVersion(bytes.length);
   const size = spec.version * 4 + 17;
@@ -354,7 +382,12 @@ export function encodeQr(text: string): QrMatrix {
   let bestScore = Number.POSITIVE_INFINITY;
   let bestModules = base;
 
+  const forced = options.mask;
+  if (forced !== undefined && !(Number.isInteger(forced) && forced >= 0 && forced < 8)) {
+    throw new Error("掩码编号须为 0–7");
+  }
   for (let mask = 0; mask < 8; mask++) {
+    if (forced !== undefined && mask !== forced) continue;
     const candidate = base.slice();
     for (let r = 0; r < size; r++) {
       for (let c = 0; c < size; c++) {
@@ -373,15 +406,14 @@ export function encodeQr(text: string): QrMatrix {
     for (let i = 0; i < 7; i++)
       candidate[(size - 1 - i) * size + 8] = ((fmt >>> (14 - i)) & 1) === 1;
 
-    const score = penalty(candidate, size);
+    const score = forced !== undefined ? 0 : penalty(candidate, size);
     if (score < bestScore) {
       bestScore = score;
       bestMask = mask;
       bestModules = candidate;
     }
   }
-  void bestMask;
-  return { size, modules: bestModules };
+  return { size, modules: bestModules, mask: bestMask };
 }
 
 /** 将矩阵转为单路径 SVG `d` 字符串（含 2 模块静区偏移），便于直接在前端渲染清晰矢量二维码。 */
