@@ -193,7 +193,8 @@ const ADMINISTRATORS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20,
 /// 需要在根上重设受保护 DACL、向子树重新传播来清除。显式 ACE（用户或其他程序自行添加的）不在此列，
 /// 与重设时的传播行为一致（传播不覆盖显式 ACE，其下级照常继承它们）。
 /// - `child` 为 `None` 表示 NULL DACL（任何人完全访问，不同于空 DACL）：未受保护的子项有它一定要重设；
-/// - 上级的 CREATOR 类 ACE 只解释子项上对应的实际所有者 / 主要组（`owner` / `group`）与其仅继承副本；
+/// - 上级的 CREATOR 类 ACE 只解释子项上对应的实际所有者 / 主要组（`owner` / `group`）且不带传播位（OI / CI）的有效 ACE，
+///   以及保留 CREATOR SID 的仅继承副本；
 /// - 不放宽访问的继承 ACE 不算过期：拒绝 ACE，以及给 Administrators 的允许 ACE（管理员本可取得所有权；
 ///   从用户 `%TEMP%` 等位置改名移入的文件都带它，算作过期会让每次启动都重新传播）。
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -222,8 +223,9 @@ pub(crate) fn inherited_aces_explained(
                     && inherits_to(p, c, child_is_dir)
                     && granted & !map_generic_file(p.mask) == 0
                     && (p.sid == c.sid
-                        || creator_target(&p.sid, owner, group)
-                            .is_some_and(|t| !t.is_empty() && t == c.sid.as_slice()))
+                        || (c.flags & ACE_FLAGS_INHERITABLE == 0
+                            && creator_target(&p.sid, owner, group)
+                                .is_some_and(|t| !t.is_empty() && t == c.sid.as_slice())))
             })
         })
 }
@@ -2190,13 +2192,44 @@ mod tests {
             ]
         ));
         // CREATOR GROUP（S-1-3-1）对应主要组，不对应所有者
-        let creator_group = [entry(
-            0,
-            ACE_FLAGS_INHERITABLE,
-            &[1, 1, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0],
-        )];
+        let creator_group_sid = [1, 1, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0];
+        let creator_group = [entry(0, ACE_FLAGS_INHERITABLE, &creator_group_sid)];
         assert!(ok(&creator_group, &[entry(0, ACE_FLAG_INHERITED, &group)]));
         assert!(!ok(&creator_group, &[entry(0, ACE_FLAG_INHERITED, &user)]));
+        // 替换后的具体 SID 副本在子目录上不带 OI / CI 传播位（继续向下传的是保留 CREATOR SID 的仅继承副本）：
+        // 移入的目录若带着具体组 / 所有者的 OI / CI 继承 ACE，不能由 CREATOR 解释
+        assert!(inherited_aces_explained(
+            &creator_group,
+            Some(&[
+                entry(0, ACE_FLAG_INHERITED, &group),
+                entry(
+                    0,
+                    ACE_FLAGS_INHERITABLE | ACE_FLAG_INHERIT_ONLY | ACE_FLAG_INHERITED,
+                    &creator_group_sid
+                ),
+            ]),
+            true,
+            &user,
+            &group,
+        ));
+        assert!(!inherited_aces_explained(
+            &creator_group,
+            Some(&[entry(0, ACE_FLAGS_INHERITABLE | ACE_FLAG_INHERITED, &group)]),
+            true,
+            &user,
+            &group,
+        ));
+        assert!(!inherited_aces_explained(
+            &creator,
+            Some(&[entry(
+                0,
+                ACE_FLAG_CONTAINER_INHERIT | ACE_FLAG_INHERITED,
+                &user
+            )]),
+            true,
+            &user,
+            &group,
+        ));
         // OWNER RIGHTS（S-1-3-4）不是 CREATOR 类
         assert_eq!(
             creator_target(&[1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0], &user, &group),

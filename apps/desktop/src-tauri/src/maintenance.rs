@@ -303,14 +303,43 @@ impl<'a> IndexRoots<'a> {
                 }
             }
         }
-        let Ok(entries) = fs::read_dir(repo.join("primus-index")) else {
-            return Some(roots);
+        let index_dir = repo.join("primus-index");
+        let entries = match fs::read_dir(&index_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(roots),
+            Err(e) => {
+                eprintln!(
+                    "[maintenance] 无法读取会话索引目录 {}，本次跳过：{e}",
+                    index_dir.display()
+                );
+                return None;
+            }
         };
         let copy = repo.join(INDEX_COPY);
-        for (n, entry) in entries.flatten().enumerate() {
+        for (n, entry) in entries.enumerate() {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    eprintln!(
+                        "[maintenance] 读取会话索引目录项 {} 失败，本次跳过：{e}",
+                        index_dir.display()
+                    );
+                    return None;
+                }
+            };
             let path = entry.path();
-            let is_index = entry.file_type().is_ok_and(|t| t.is_file())
-                && !entry.file_name().to_string_lossy().ends_with(".lock");
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    eprintln!(
+                        "[maintenance] 无法检查会话索引 {}，本次跳过：{e}",
+                        path.display()
+                    );
+                    return None;
+                }
+            };
+            let is_index = ft.is_file() && !entry.file_name().to_string_lossy().ends_with(".lock");
             if !is_index {
                 continue;
             }
@@ -735,6 +764,22 @@ mod tests {
             later(REPO_IDLE + Duration::from_secs(1))
         ));
         assert!(!git.calls.borrow().iter().any(|c| c.contains(" gc ")));
+    }
+
+    #[test]
+    fn index_dir_read_failure_skips_maintenance() {
+        let tmp = TempDir::new("indexdirfail");
+        let repo = bare_repo(&tmp.0, "r");
+        // 用普通文件占住 primus-index：read_dir 报非 NotFound 错误（跨平台模拟目录无法枚举）
+        fs::write(repo.join("primus-index"), b"not a dir").unwrap();
+        let git = FakeGit::default();
+        assert!(!prune_repo(&git, &repo));
+        assert!(!gc_repo(
+            &git,
+            &repo,
+            later(REPO_IDLE + Duration::from_secs(1))
+        ));
+        assert!(git.calls.borrow().is_empty(), "索引目录读不了时不跑维护");
     }
 
     #[test]
