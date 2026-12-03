@@ -8,6 +8,7 @@ import { useRestartUpdate } from "@/features/update/restart-update";
 import { useUpdateStore } from "@/features/update/update-store";
 import type { UpdateChannel, UpdateStatus } from "@/lib/platform";
 import { strings } from "@/lib/strings";
+import { fillTemplate } from "@/lib/template";
 import {
   Row,
   Section,
@@ -31,13 +32,13 @@ export function updateStateText(status: UpdateStatus, checked: boolean): string 
     const p = status.progress;
     if (p?.total) {
       const n = Math.min(100, Math.floor((p.downloaded / p.total) * 100));
-      return tu.downloadingPercent.replace("{n}", String(n));
+      return fillTemplate(tu.downloadingPercent, { n: String(n) });
     }
     return tu.downloading;
   }
   // 最近一次检查失败的原因优先：已有待装版本时它仍显示在下方的“重启更新”行
-  if (status.lastError) return tu.lastError.replace("{message}", status.lastError);
-  if (status.pending) return tu.pendingReady.replace("{version}", status.pending.version);
+  if (status.lastError) return fillTemplate(tu.lastError, { message: status.lastError });
+  if (status.pending) return fillTemplate(tu.pendingReady, { version: status.pending.version });
   return checked ? tu.upToDate : null;
 }
 
@@ -178,7 +179,7 @@ export function UpdateSettings({
         )}
         {!compact && status.pending && (
           <Row
-            label={tu.pendingReady.replace("{version}", status.pending.version)}
+            label={fillTemplate(tu.pendingReady, { version: status.pending.version })}
             hint={restartUpdate.error ?? undefined}
           >
             <button

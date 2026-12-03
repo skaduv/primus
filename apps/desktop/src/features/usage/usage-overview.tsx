@@ -2,6 +2,7 @@ import type { UsageHeatmapData, UsageRange } from "@primus/protocol";
 import type { ReactNode } from "react";
 import { Icon, type IconName } from "@/components/icons";
 import { strings } from "@/lib/strings";
+import { fillTemplate } from "@/lib/template";
 import { cn } from "@/lib/utils";
 import {
   formatCost,
@@ -286,7 +287,7 @@ export function UsageOverviewCards({
     const parts: string[] = [];
     if (calls && calls > 0) {
       parts.push(
-        t.avgPerCall.replace("{cost}", formatCost({ ...cost, amount: cost.amount / calls })),
+        fillTemplate(t.avgPerCall, { cost: formatCost({ ...cost, amount: cost.amount / calls }) }),
       );
     }
     return parts.length > 0 ? parts.join(" · ") : t.recordedCost;
@@ -304,9 +305,10 @@ export function UsageOverviewCards({
         visual={<ActivitySparkline data={data} />}
         footer={
           calls !== null && calls > 0 && success !== null
-            ? t.successRate
-                .replace("{count}", formatCount(success, true))
-                .replace("{rate}", formatPercent(success / calls))
+            ? fillTemplate(t.successRate, {
+                count: formatCount(success, true),
+                rate: formatPercent(success / calls),
+              })
             : t.noCallData
         }
       >
@@ -381,7 +383,7 @@ export function UsageOverviewCards({
         visual={<CacheRingGauge rate={cacheRate} />}
         footer={
           cacheReadTokens != null && cacheReadTokens > 0
-            ? t.cacheSaved.replace("{tokens}", formatCount(cacheReadTokens, true))
+            ? fillTemplate(t.cacheSaved, { tokens: formatCount(cacheReadTokens, true) })
             : cacheRate === 0
               ? t.cacheZero
               : t.cacheUnavailable

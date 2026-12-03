@@ -7,6 +7,7 @@ import type MarkdownIt from "markdown-it";
 import type { StateCore, Token } from "markdown-it";
 import { fileIconHtml, iconHtml } from "@/components/icons";
 import { strings } from "@/lib/strings";
+import { fillTemplate } from "@/lib/template";
 import {
   type FileRef,
   fileRefCopyText,
@@ -28,10 +29,7 @@ const EXTERNAL = /^https?:\/\//i;
 export function fileRefAriaLabel(ref: FileRef, name = ref.name): string {
   const t = strings.chat.fileRef;
   const tpl = ref.isDir ? t.folder : ref.endLine ? t.labelRange : ref.line ? t.labelLine : t.label;
-  return tpl
-    .replace("{name}", name)
-    .replace("{line}", String(ref.line ?? ""))
-    .replace("{end}", String(ref.endLine ?? ""));
+  return fillTemplate(tpl, { name, line: String(ref.line ?? ""), end: String(ref.endLine ?? "") });
 }
 
 /** 链接文字：只取文本与行内代码的内容 */

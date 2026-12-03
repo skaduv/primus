@@ -14,6 +14,7 @@ import { Tooltip } from "@/components/ui/tooltip";
 import { canPickFiles, canUseWorkspaces, getPlatform } from "@/lib/platform";
 import type { WorkspaceInfo } from "@/lib/platform/types";
 import { strings } from "@/lib/strings";
+import { fillTemplate } from "@/lib/template";
 import { cn } from "@/lib/utils";
 import type { PermissionMode } from "@/stores/app-store";
 import {
@@ -431,7 +432,9 @@ function CapabilitySection({
           <AddRow
             icon="chevron-down"
             iconClassName={expanded ? "rotate-180" : undefined}
-            label={expanded ? t.add.showLess : t.add.showAll.replace("{n}", String(list.length))}
+            label={
+              expanded ? t.add.showLess : fillTemplate(t.add.showAll, { n: String(list.length) })
+            }
           />
         </Menu.Item>
       )}
@@ -607,7 +610,7 @@ export function CapabilityChips({
           <span className="min-w-0 truncate">/{c.name}</span>
           <button
             type="button"
-            aria-label={t.capabilities.remove.replace("{name}", `/${c.name}`)}
+            aria-label={fillTemplate(t.capabilities.remove, { name: `/${c.name}` })}
             disabled={locked}
             onClick={() => onRemove(c)}
             className="grid size-5 shrink-0 place-items-center rounded-md outline-none hover:bg-accent/15"

@@ -22,6 +22,7 @@ import { Tooltip } from "@/components/ui/tooltip";
 import { getPlatform } from "@/lib/platform";
 import type { SessionSummary } from "@/lib/platform/types";
 import { strings } from "@/lib/strings";
+import { fillTemplate } from "@/lib/template";
 import { cn } from "@/lib/utils";
 import { useAppStore } from "@/stores/app-store";
 import { groupSessions, type ListRow, workspaceKey, workspaceName } from "./session-groups";
@@ -58,11 +59,11 @@ function useDefaultWorkspaceKey(): string | null | undefined {
 export function relativeTime(ms: number, now: number): string {
   const minutes = Math.floor(Math.max(0, now - ms) / 60_000);
   if (minutes < 1) return t.justNow;
-  if (minutes < 60) return t.minutesAgo.replace("{n}", String(minutes));
+  if (minutes < 60) return fillTemplate(t.minutesAgo, { n: String(minutes) });
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return t.hoursAgo.replace("{n}", String(hours));
+  if (hours < 24) return fillTemplate(t.hoursAgo, { n: String(hours) });
   const days = Math.floor(hours / 24);
-  if (days <= 30) return t.daysAgo.replace("{n}", String(days));
+  if (days <= 30) return fillTemplate(t.daysAgo, { n: String(days) });
   const d = new Date(ms);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
@@ -265,9 +266,10 @@ export function SessionList() {
         const failed = results.filter((r) => r.status === "rejected");
         if (failed[0])
           setActionError(
-            t.archiveProjectFailed
-              .replace("{n}", String(failed.length))
-              .replace("{reason}", errorText(failed[0].reason)),
+            fillTemplate(t.archiveProjectFailed, {
+              n: String(failed.length),
+              reason: errorText(failed[0].reason),
+            }),
           );
       } catch (e) {
         setActionError(errorText(e));
@@ -471,7 +473,7 @@ export function SessionList() {
       >
         <GlassDialogContent>
           <GlassDialogTitle>
-            {t.archiveProjectTitle.replace("{name}", pendingArchive?.name ?? "")}
+            {fillTemplate(t.archiveProjectTitle, { name: pendingArchive?.name ?? "" })}
           </GlassDialogTitle>
           <GlassDialogDescription>{t.archiveProjectDescription}</GlassDialogDescription>
           <div className="mt-5 flex justify-end gap-2 text-sm">

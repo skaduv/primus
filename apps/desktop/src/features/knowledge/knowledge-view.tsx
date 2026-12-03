@@ -356,13 +356,14 @@ function KnowledgeCard({
             <span className="truncate text-sm font-semibold tracking-tight text-fg">{kb.name}</span>
             {chunkLabel && (
               <>
-                <span
-                  aria-hidden="true"
-                  title={chunkLabel}
-                  className="shrink-0 text-sm font-medium text-fg tabular-nums"
-                >
-                  ({kb.chunkCount})
-                </span>
+                <Tooltip content={chunkLabel}>
+                  <span
+                    aria-hidden="true"
+                    className="shrink-0 text-sm font-medium text-fg tabular-nums"
+                  >
+                    ({kb.chunkCount})
+                  </span>
+                </Tooltip>
                 <span className="sr-only">{chunkLabel}</span>
               </>
             )}
@@ -374,14 +375,13 @@ function KnowledgeCard({
         </p>
 
         <div className="mt-2.5 flex items-center gap-1.5 border-t border-black/[0.055] pt-2.5 dark:border-white/[0.06]">
-          <span
-            title={docLabel}
-            className="inline-flex items-center gap-1 rounded-md bg-black/[0.04] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.07]"
-          >
-            <Icon name="file-text" size="xs" />
-            <span aria-hidden="true">{kb.docCount}</span>
-            <span className="sr-only">{docLabel}</span>
-          </span>
+          <Tooltip content={docLabel}>
+            <span className="inline-flex items-center gap-1 rounded-md bg-black/[0.04] px-1.5 py-0.5 text-2xs font-medium text-muted tabular-nums dark:bg-white/[0.07]">
+              <Icon name="file-text" size="xs" />
+              <span aria-hidden="true">{kb.docCount}</span>
+              <span className="sr-only">{docLabel}</span>
+            </span>
+          </Tooltip>
           {kb.vlmEnabled && (
             <span className="inline-flex items-center justify-center rounded-md bg-warning/10 px-1.5 py-0.5 text-warning dark:bg-warning/15">
               <Icon name="image" size="xs" label={tc.multimodalEnabled} />

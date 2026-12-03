@@ -10,6 +10,7 @@ import {
   settingsButtonClass,
 } from "@/features/settings/settings-section";
 import { strings } from "@/lib/strings";
+import { fillTemplate } from "@/lib/template";
 import { cn } from "@/lib/utils";
 import { formatCost, formatCount, formatPercent, formatSpeed, integerFmt } from "./usage-format";
 
@@ -203,10 +204,11 @@ export function UsageCallTable({
           className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5"
         >
           <span aria-live="polite" className="text-xs text-muted tabular-nums">
-            {t.callPage
-              .replace("{page}", String(page + 1))
-              .replace("{pages}", String(pages))
-              .replace("{total}", integerFmt.format(total))}
+            {fillTemplate(t.callPage, {
+              page: String(page + 1),
+              pages: String(pages),
+              total: integerFmt.format(total),
+            })}
           </span>
           {pages > 1 && (
             <div className="flex gap-2">

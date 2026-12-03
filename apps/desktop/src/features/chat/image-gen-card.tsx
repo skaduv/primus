@@ -14,6 +14,7 @@ import { Icon, type IconName } from "@/components/icons";
 import { Tooltip } from "@/components/ui/tooltip";
 import { getPlatform } from "@/lib/platform";
 import { strings } from "@/lib/strings";
+import { fillTemplate } from "@/lib/template";
 import { cn } from "@/lib/utils";
 import { ImageLightbox } from "./attachments/image-lightbox";
 
@@ -494,7 +495,7 @@ function ImageFrame({
       setNotice({
         kind: "error",
         action: "save",
-        text: t.saveFailed.replace("{reason}", e instanceof Error ? e.message : String(e)),
+        text: fillTemplate(t.saveFailed, { reason: e instanceof Error ? e.message : String(e) }),
       });
     } finally {
       setBusy(false);
@@ -607,7 +608,7 @@ function ImageFrame({
             <span aria-hidden="true" className="shrink-0 text-muted tabular-nums">
               {seconds}s
             </span>
-            <span className="sr-only">{t.elapsed.replace("{s}", String(seconds))}</span>
+            <span className="sr-only">{fillTemplate(t.elapsed, { s: String(seconds) })}</span>
           </p>
         )
       )}
@@ -746,7 +747,7 @@ function ImageCarousel({
             // biome-ignore lint/suspicious/noArrayIndexKey: 圆点按位置对应第 i 张图
             key={i}
             type="button"
-            aria-label={t.goTo.replace("{n}", String(i + 1))}
+            aria-label={fillTemplate(t.goTo, { n: String(i + 1) })}
             aria-current={i === active || undefined}
             onClick={() => setIndex(i)}
             className={cn(
@@ -775,7 +776,7 @@ export function ImageGenCard({
   // 卡片出现时还在生成：之后的完成要展开进入、揭示；打开历史会话时直接显示
   const [animateIn] = useState(() => running && !details);
   const prompt = details?.prompt ?? (typeof args?.prompt === "string" ? args.prompt : "");
-  const alt = t.alt.replace("{prompt}", prompt);
+  const alt = fillTemplate(t.alt, { prompt });
   const editing = Array.isArray(args?.images) && args.images.length > 0;
   const generating = running && !details;
   const doneImages = details?.status === "done" ? details.images : [];

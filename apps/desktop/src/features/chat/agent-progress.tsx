@@ -7,6 +7,7 @@
 import { currentTodo, type TodoItem } from "@primus/protocol";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { strings } from "@/lib/strings";
+import { fillTemplate } from "@/lib/template";
 import { cn } from "@/lib/utils";
 
 const t = strings.chat.progress;
@@ -179,7 +180,7 @@ export function LipProgress({
   const phase = useLifecycle(items, allDone);
   const activeIndex = items.findIndex((i) => i.status === "in_progress");
   const left = items.length - doneCount;
-  const label = allDone ? t.allDone : t.left.replace("{n}", String(left));
+  const label = allDone ? t.allDone : fillTemplate(t.left, { n: String(left) });
 
   // 当前步骤换了，或让位结束重新显示：列表里滚到它（步数超过 8 时；弹出列表未展开时也保持在位置上）
   // biome-ignore lint/correctness/useExhaustiveDependencies: hidden / phase 变化时列表重新挂载，需要重新定位

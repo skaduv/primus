@@ -5,6 +5,7 @@ import { Icon } from "@/components/icons";
 import { useGlassDark } from "@/components/ui/glass";
 import { GlassSurface } from "@/components/ui/glass-surface";
 import { strings } from "@/lib/strings";
+import { fillTemplate } from "@/lib/template";
 import { useRestartUpdate } from "./restart-update";
 import { useUpdateStore } from "./update-store";
 
@@ -28,7 +29,7 @@ export function UpdatePrompt() {
   }, [start]);
 
   if (!pending || pending.version === dismissedVersion) return null;
-  const text = t.ready.replace("{version}", pending.version);
+  const text = fillTemplate(t.ready, { version: pending.version });
 
   return (
     <>

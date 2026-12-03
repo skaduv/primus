@@ -1,5 +1,6 @@
 // 知识库视图共用的类型与 Primind（WeKnora）响应解析工具：后端字段名在不同版本间不完全一致，统一在这里兜底。
 import { strings } from "@/lib/strings";
+import { fillTemplate } from "@/lib/template";
 
 const t = strings.knowledge;
 
@@ -60,16 +61,8 @@ const toRecords = (items: unknown[]): Record<string, unknown>[] =>
     return r ? [r] : [];
   });
 
-/**
- * 用占位符模板拼文案。替换值一律走函数形式，名称里含 `$&`、`$'` 等也不会被当成替换模式。
- */
-export function fillTemplate(template: string, values: Record<string, string | number>): string {
-  let out = template;
-  for (const [key, value] of Object.entries(values)) {
-    out = out.split(`{${key}}`).join(String(value));
-  }
-  return out;
-}
+/** 用占位符模板拼文案（全应用共用 `@/lib/template` 的单次函数式替换实现）。 */
+export { fillTemplate };
 
 export function extractPageMeta(
   payload: unknown,

@@ -1741,7 +1741,8 @@ export const strings = {
     docCountLabel: "{count} 篇文档",
     errorWithDetail: "{message}：{detail}",
     connected: "已连接",
-    insecureNotice: "当前服务为 http 明文连接，账号令牌与知识库内容传输未加密，仅建议在本机或可信内网使用。",
+    insecureNotice:
+      "当前服务为 http 明文连接，账号令牌与知识库内容传输未加密，仅建议在本机或可信内网使用。",
     needsRelogin: "登录已过期，请重新登录",
     reloginAction: "重新登录",
     cardMenu: {

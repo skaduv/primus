@@ -9,6 +9,7 @@ import {
   pluginConnectionContract,
   pluginConnector,
 } from "@primus/protocol";
+import { fillTemplate } from "@/lib/template";
 import { strings } from "../../strings";
 import {
   type ChannelStatus,
@@ -247,7 +248,7 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
       if (!had || had.kind !== kind || had.missing) {
         if (had?.kind === kind) installed.delete(name);
         if (kind === "mcp") return;
-        throw new PlatformError(strings.settings.market.mcp.notInstalled.replace("{name}", name));
+        throw new PlatformError(fillTemplate(strings.settings.market.mcp.notInstalled, { name }));
       }
       installed.delete(name);
       return null;
@@ -298,7 +299,7 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
       const tm = strings.settings.market.mcp;
       for (const k of Object.keys(values))
         if (k === "__proto__" || !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(k))
-          throw new PlatformError(tm.invalidEnvName.replace("{name}", k));
+          throw new PlatformError(fillTemplate(tm.invalidEnvName, { name: k }));
       if (Object.keys(values).length) env.set(name, structuredClone(values));
       else env.delete(name);
     },
@@ -306,15 +307,15 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
       const tm = strings.settings.market.mcp;
       for (const [k, v] of Object.entries(values)) {
         if (k === "__proto__" || !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(k))
-          throw new PlatformError(tm.invalidEnvName.replace("{name}", k));
+          throw new PlatformError(fillTemplate(tm.invalidEnvName, { name: k }));
         if (new TextEncoder().encode(v).length > 32 * 1024 || v.includes("\0"))
-          throw new PlatformError(tm.invalidEnvValue.replace("{name}", k));
+          throw new PlatformError(fillTemplate(tm.invalidEnvValue, { name: k }));
       }
     },
     marketConfigMark: async (name, installId, pending) => {
       const had = installed.get(name);
       if (!had || had.missing || had.kind !== "mcp" || !installId || had.installId !== installId)
-        throw new PlatformError(strings.settings.market.mcp.installChanged.replace("{name}", name));
+        throw new PlatformError(fillTemplate(strings.settings.market.mcp.installChanged, { name }));
       const {
         configPending: _pending,
         configEnvOnly: _envOnly,

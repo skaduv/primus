@@ -9,6 +9,7 @@ import { FileIcon, Icon } from "@/components/icons";
 import { Tooltip } from "@/components/ui/tooltip";
 import { showPreview } from "@/features/files/preview-store";
 import { strings } from "@/lib/strings";
+import { fillTemplate } from "@/lib/template";
 import { cn } from "@/lib/utils";
 import { fileIconForName } from "../file-ref";
 import { ImageLightbox } from "./image-lightbox";
@@ -96,7 +97,7 @@ export function AttachmentTile({
             {canOpen && (
               <button
                 type="button"
-                aria-label={t.attachments.open.replace("{name}", item.name)}
+                aria-label={fillTemplate(t.attachments.open, { name: item.name })}
                 onClick={open}
                 className="absolute inset-0 cursor-pointer rounded-[inherit] outline-none focus-visible:ring-2 focus-visible:ring-accent"
               />
