@@ -302,6 +302,7 @@ pub(super) fn orphans(dirs: &MarketDirs) -> Vec<InstalledEntry> {
                 installed_at: 0,
                 source: "official".into(),
                 connector: None,
+                channel: None,
                 runtime: None,
                 entry: None,
                 server: Some(server),

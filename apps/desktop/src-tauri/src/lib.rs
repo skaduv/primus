@@ -9,6 +9,7 @@ mod account;
 mod app_settings;
 mod attachments;
 mod builtin;
+mod channels;
 mod commands;
 mod core_config;
 mod fs_watch;
@@ -176,6 +177,8 @@ pub fn run() {
     let workspaces_dir = data_paths.app_dir();
     // 定时任务：users/<SID>/app/schedules（ADR 0030）
     let scheduler = Arc::new(scheduler::Scheduler::new(&data_paths));
+    // 渠道插件宿主：users/<SID>/app/channels（ADR 0031）
+    let channels = Arc::new(channels::ChannelHost::new(&data_paths));
     // App 设置：users/<SID>/app/settings.json（第 18 章）
     let app_settings = app_settings::AppSettings::load(&workspaces_dir);
     // 内置语音转文字：各模型暂停记录放在 app 目录
@@ -472,6 +475,8 @@ pub fn run() {
                 }
                 // 定时任务的计时线程（ADR 0030）
                 scheduler::start(app.handle());
+                // 自动恢复已绑定的渠道插件（ADR 0031）
+                channels::start(app.handle());
                 // 主窗口起来后约 10 秒自动检查更新，之后每 24 小时一次（自动更新关闭时跳过，失败只记日志）
                 updater::start_auto_check(app.handle().clone(), updater);
                 // 启动时只比对了 users/<SID> 根目录的 DACL：后台低优先级校验子树里有没有移入的、带过期继承权限的子项，
@@ -495,6 +500,7 @@ pub fn run() {
         .manage(speech)
         .manage(Arc::new(notifications::NotificationHub::default()))
         .manage(scheduler)
+        .manage(channels)
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
             commands::settings_get,
@@ -529,6 +535,11 @@ pub fn run() {
             commands::market_uninstall,
             commands::market_installed_list,
             commands::market_plugin_set_enabled,
+            commands::channel_status,
+            commands::channel_connect,
+            commands::channel_auth_input,
+            commands::channel_disconnect,
+            commands::channel_watch,
             commands::market_env_get,
             commands::market_env_set,
             commands::market_config_mark,
@@ -597,10 +608,13 @@ pub fn run() {
         .build(context)
         .expect("failed to build Primus")
         .run(|app, event| {
-            // 正常退出时主动结束 Core；异常退出由 Job Object 兜底
+            // 正常退出时主动结束 Core 与渠道进程；异常退出由 Job Object 兜底
             if let tauri::RunEvent::Exit = event {
                 if let Some(tracker) = app.try_state::<Arc<window_placement::PlacementTracker>>() {
                     tracker.flush();
+                }
+                if let Some(channels) = app.try_state::<Arc<channels::ChannelHost>>() {
+                    channels.shutdown();
                 }
                 // 退出时安装已下载的更新（ADR 0007）：自动更新开启、有待装包、没有运行中的 Agent 时，结束 Core 后交给
                 // 更新服务静默安装（不重新打开）；有 Agent 在跑就留到下次（下次退出或启动）

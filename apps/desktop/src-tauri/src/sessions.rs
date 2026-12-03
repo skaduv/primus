@@ -268,6 +268,26 @@ impl<S: BatchSink + Clone> Sessions<S> {
         )
     }
 
+    /// 打开渠道插件驱动的会话：在闲聊目录以无人值守模式运行（可恢复已有会话文件），只用空闲名额，不淘汰用户会话。
+    pub(crate) fn open_channel(
+        &self,
+        supervisor: &Supervisor,
+        paths: &DataPaths,
+        session_file: Option<&str>,
+        mode: &str,
+        sink: S,
+    ) -> Result<String, SessionError> {
+        self.open_inner(
+            supervisor,
+            paths,
+            "",
+            session_file,
+            false,
+            Some(mode.to_owned()),
+            sink,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn open_inner(
         &self,

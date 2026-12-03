@@ -449,7 +449,11 @@ describe("primus-guard 扩展", () => {
     const img = (images: string[]) =>
       deniedUnattended({ toolName: "generate_image", input: { prompt: "x", images } }, cwd, ge);
     expect(img(["/home/me/.ssh/id_rsa"])).toBe(true);
+    expect(img([`${root}/app/channels/weixin/credentials.json`])).toBe(true);
     expect(img(["/work/a.png"])).toBe(false);
+    const r = (path: string) => deniedUnattended({ toolName: "read", input: { path } }, cwd, ge);
+    expect(r(`${root}/app/channels/weixin/credentials.json`)).toBe(true);
+    expect(r(`${root}/chat/notes.md`)).toBe(false);
   });
 
   it("schedule 工具任何模式都放行（完全访问的任务由工具自己确认）", () => {

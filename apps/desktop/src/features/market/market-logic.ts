@@ -15,6 +15,7 @@ import {
   type MarketIndex,
   type MarketKind,
   type MarketVersion,
+  pluginChannel,
   pluginConnector,
   recommendedVersion,
 } from "@primus/protocol";
@@ -213,7 +214,10 @@ export function entryState(
       (v) =>
         hasPackageFor(v, options.arch) &&
         (entry.kind !== "mcp" || v.mcp?.transport === "stdio") &&
-        (entry.kind !== "plugin" || !v.mcp || pluginConnector(v.mcp) !== null),
+        (entry.kind !== "plugin" ||
+          ((!v.mcp || pluginConnector(v.mcp) !== null) &&
+            (!v.channel || pluginChannel(v.channel) !== null) &&
+            !(v.mcp && v.channel))),
     ),
   };
   const target = recommendedVersion(usable, appVersion);
@@ -231,7 +235,12 @@ export function entryState(
       return { status: "update", target, installed: inst };
     return { status: "installed", target, installed: inst };
   }
-  if (entry.kind === "plugin" && entry.versions.every((v) => v.mcp && !pluginConnector(v.mcp)))
+  if (
+    entry.kind === "plugin" &&
+    entry.versions.every(
+      (v) => (v.mcp && !pluginConnector(v.mcp)) || (v.channel && !pluginChannel(v.channel)),
+    )
+  )
     return { status: "unsupported", target, installed: null };
   if (!target) return { status: "incompatible", target: null, installed: null };
   return { status: "install", target, installed: null };

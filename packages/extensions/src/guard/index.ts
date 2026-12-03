@@ -534,6 +534,13 @@ function writesUnattendedRoot(p: string, ge: GuardEnv): boolean {
   );
 }
 
+function inChannelsDir(p: string, ge: GuardEnv): boolean {
+  const schedules = ge.env[SCHEDULES_DIR_ENV];
+  if (!schedules) return false;
+  const channels = join(dirname(resolve(schedules)), "channels");
+  return within(channels, p, ge.platform) || within(realDir(channels, ge.real), p, ge.platform);
+}
+
 export function deniedUnattended(
   call: ToolCall,
   cwd: string,
@@ -542,13 +549,14 @@ export function deniedUnattended(
   const ssh = join(ge.home, ".ssh");
   const inSsh = (p: string) =>
     within(ssh, p, ge.platform) || within(realPath(ssh, ge.real), p, ge.platform);
-  // 生图的参考图会被读取并上传：不许取自 ~/.ssh
+  const inPrivate = (p: string) => inSsh(p) || inChannelsDir(p, ge);
+  // 生图的参考图会被读取并上传：不许取自 ~/.ssh 或渠道凭据目录
   const images = call.input?.images;
   if (call.toolName === IMAGEGEN_TOOL && Array.isArray(images)) {
     return images.some((img) => {
       if (typeof img !== "string") return false;
       const abs = resolveToolPath(img, cwd, ge.platform, ge.home);
-      return inSsh(abs) || inSsh(realPath(abs, ge.real));
+      return inPrivate(abs) || inPrivate(realPath(abs, ge.real));
     });
   }
   const raw = targetPath(call);
@@ -560,7 +568,7 @@ export function deniedUnattended(
         (p) =>
           isProtectedPath(p, ge.env, ge.platform, ge.home, ge.real) || writesUnattendedRoot(p, ge),
       );
-    return paths.some(inSsh);
+    return paths.some(inPrivate);
   }
   const command = call.input?.command;
   if ((call.toolName === "bash" || call.toolName === "powershell") && typeof command === "string")

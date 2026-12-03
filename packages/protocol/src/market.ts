@@ -82,6 +82,35 @@ export interface MarketPluginConnector {
   exposure?: string;
 }
 
+/** 市场插件的消息渠道声明：由薄壳用内置运行时托管，经 stdio JSONL 桥接微信等外部会话。 */
+export interface MarketPluginChannel {
+  runtime: "node";
+  /** 插件目录内的相对路径（`/` 分隔，位于 `channel/` 下，如 `channel/index.js`） */
+  entry: string;
+  auth: "qr";
+}
+
+const CHANNEL_ENTRY_RE = /^channel\/(?:[A-Za-z0-9._-]+\/)?[A-Za-z0-9._-]+\.js$/;
+
+/** 可供当前客户端托管的插件渠道声明；不识别的组合绝不作为普通插件安装。 */
+export function pluginChannel(raw: unknown): MarketPluginChannel | null {
+  if (!isObj(raw)) return null;
+  if (raw.runtime !== "node" || raw.auth !== "qr" || typeof raw.entry !== "string") return null;
+  if (
+    raw.entry.length > 260 ||
+    !CHANNEL_ENTRY_RE.test(raw.entry) ||
+    raw.entry.split("/").some((p) => p === "." || p === ".." || p.startsWith("."))
+  )
+    return null;
+  return { runtime: "node", entry: raw.entry, auth: "qr" };
+}
+
+/** 渠道契约相同的更新沿用本机已保存的凭据；契约变化时须先断开再更新。 */
+export function pluginChannelContract(c: MarketPluginChannel | null | undefined): string {
+  if (!c) return "";
+  return JSON.stringify([c.runtime, c.entry, c.auth]);
+}
+
 /** 可供当前客户端连接的模板子集；不识别的组合绝不作为独立插件安装。 */
 export function pluginConnector(mcp: MarketMcpTemplate | undefined): MarketPluginConnector | null {
   if (
@@ -163,6 +192,8 @@ export interface MarketVersion {
    */
   sourceSha256?: string;
   mcp?: MarketMcpTemplate;
+  /** 插件：消息渠道声明（与 `mcp` 二选一） */
+  channel?: MarketPluginChannel;
 }
 
 export interface MarketEntry {
@@ -629,6 +660,17 @@ function version(
     if (kind === "skill") issues.add(`${path}.mcp`, "技能不能声明 mcp");
     else mcp = mcpTemplate(v.mcp, `${path}.mcp`, issues);
   } else if (kind === "mcp") issues.add(`${path}.mcp`, "MCP 条目缺少服务器模板");
+  let channel: MarketPluginChannel | undefined;
+  if (v.channel !== undefined) {
+    if (kind !== "plugin") issues.add(`${path}.channel`, "只有插件条目能声明 channel");
+    else if (v.mcp !== undefined) issues.add(`${path}.channel`, "插件不能同时声明 mcp 与 channel");
+    else {
+      const parsedChannel = pluginChannel(v.channel);
+      if (!parsedChannel)
+        issues.add(`${path}.channel`, "渠道声明无效（需为 node + channel/*.js + qr）");
+      else channel = parsedChannel;
+    }
+  }
   if (issues.list.length !== before || (!pkg && !packages)) return undefined;
   const out: MarketVersion = {
     version: v.version as string,
@@ -640,6 +682,7 @@ function version(
   if (engines) out.engines = engines;
   if (changelog) out.changelog = changelog;
   if (mcp) out.mcp = mcp;
+  if (channel) out.channel = channel;
   return out;
 }
 

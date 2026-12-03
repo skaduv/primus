@@ -68,6 +68,7 @@ import {
   testMarketMcp,
   uninstallMarketMcp,
 } from "./mcp-install";
+import { PluginChannelPanel } from "./plugin-channel-panel";
 import { installPlugin, setPluginEnabled, uninstallPlugin } from "./plugin-connection";
 import { type PluginAction, PluginConnectionPanel } from "./plugin-connection-panel";
 
@@ -1222,14 +1223,14 @@ function InstalledRow({
                   {isBroken ? t.repair : t.status.update}
                 </button>
               )}
-              {!entry && inst.kind === "plugin" && inst.connector && (
+              {!entry && inst.kind === "plugin" && (inst.connector || inst.channel) && (
                 <button
                   type="button"
                   className={compactButtonClass}
                   aria-expanded={detailOpen}
                   onClick={onToggleConnection}
                 >
-                  {tp.connection}
+                  {inst.channel ? tp.channelTitle : tp.connection}
                 </button>
               )}
               {inst.kind === "plugin" && (
@@ -1260,12 +1261,21 @@ function InstalledRow({
 
       {active && isExpandedUnlisted && (
         <div className="relative z-10 mt-1 border-t border-black/[0.055] pt-3 dark:border-white/[0.06]">
-          <PluginConnectionPanel
-            key={inst.installId}
-            inst={inst}
-            disabled={disabled}
-            run={runPluginAction}
-          />
+          {inst.channel ? (
+            <PluginChannelPanel
+              key={inst.installId}
+              inst={inst}
+              disabled={disabled}
+              run={runPluginAction}
+            />
+          ) : (
+            <PluginConnectionPanel
+              key={inst.installId}
+              inst={inst}
+              disabled={disabled}
+              run={runPluginAction}
+            />
+          )}
         </div>
       )}
     </li>
@@ -1556,7 +1566,16 @@ function EntryDetail({
                   <SettingsAlert title={pluginError.title} message={pluginError.message} />
                 )}
                 {entry.kind === "plugin" &&
-                  (inst?.connector ? (
+                  (inst?.channel ? (
+                    <div className="settings-card rounded-2xl p-4">
+                      <PluginChannelPanel
+                        key={inst.installId}
+                        inst={inst}
+                        disabled={disabled}
+                        run={runPluginAction}
+                      />
+                    </div>
+                  ) : inst?.connector ? (
                     <div className="settings-card rounded-2xl p-4">
                       <PluginConnectionPanel
                         key={inst.installId}
@@ -1567,11 +1586,15 @@ function EntryDetail({
                     </div>
                   ) : (
                     !inst &&
-                    pending?.mcp?.transport === "http" && (
-                      <p className="px-1 text-xs text-muted">
-                        {tp.beforeInstall} {pending.mcp.url}
-                      </p>
-                    )
+                    (pending?.channel ? (
+                      <p className="px-1 text-xs text-muted">{tp.channelBeforeInstall}</p>
+                    ) : (
+                      pending?.mcp?.transport === "http" && (
+                        <p className="px-1 text-xs text-muted">
+                          {tp.beforeInstall} {pending.mcp.url}
+                        </p>
+                      )
+                    ))
                   ))}
                 {isMcp && template && needsEnv && (
                   <div className="settings-card flex flex-col gap-3 rounded-2xl p-4">

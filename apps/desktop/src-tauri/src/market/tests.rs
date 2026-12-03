@@ -35,6 +35,7 @@ fn located(data: &[u8]) -> Located {
         pkg: pkg_of(data),
         mcp: None,
         connector: None,
+        channel: None,
     }
 }
 
@@ -49,6 +50,7 @@ fn install_skill(
         pkg: pkg.clone(),
         mcp: None,
         connector: None,
+        channel: None,
     };
     install(d, "skill", name, version, &loc, data)
 }
@@ -714,6 +716,7 @@ fn mcp_zip(extra: &[(&str, &[u8])]) -> Vec<u8> {
 fn mcp_located(data: &[u8]) -> Located {
     Located {
         connector: None,
+        channel: None,
         pkg: PackageRef {
             file: "mcp-demo-1.0.0-x64.zip".into(),
             size: data.len() as u64,
@@ -943,6 +946,7 @@ fn write_record(dir: &Path, kind: &str, name: &str) {
         installed_at: 0,
         source: "official".into(),
         connector: None,
+        channel: None,
         runtime: None,
         entry: None,
         server: None,
@@ -1629,5 +1633,62 @@ fn lists_mcp_json_servers_whose_install_dir_is_gone() {
         "kind": "skill", "name": "a", "version": "1.0.0", "sha256": "", "installedAt": 1, "source": "official"
     }))
     .unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn installs_channel_plugin_and_detects_missing_entry() {
+    let (root, d) = dirs("channel-plugin");
+    let zip = ZipBuilder::new()
+        .entry("channel/index.js", b"console.log('ok');", false, 0, None)
+        .finish();
+    let sha = crate::updater::sha256_hex(&zip);
+    let idx = serde_json::json!({
+        "entries": [{
+            "name": "weixin",
+            "kind": "plugin",
+            "versions": [{
+                "version": "1.0.0",
+                "package": {
+                    "file": "plugin-weixin-1.0.0.zip",
+                    "size": zip.len(),
+                    "sha256": sha,
+                },
+                "channel": {
+                    "runtime": "node",
+                    "entry": "channel/index.js",
+                    "auth": "qr",
+                }
+            }]
+        }]
+    });
+    let loc = find_package(
+        idx.to_string().as_bytes(),
+        "plugin",
+        "weixin",
+        "1.0.0",
+        "x64",
+    )
+    .unwrap();
+    assert!(loc.channel.is_some());
+
+    let cfg = crate::core_config::ModelConfigState::new(
+        d.core.clone(),
+        root.join("vault"),
+        &root.join("app"),
+    );
+    let entry = install_plugin(&d, &cfg, "weixin", "1.0.0", &loc, &zip).unwrap();
+    assert!(!entry.broken);
+    assert_eq!(entry.enabled, Some(true));
+    assert_eq!(
+        entry.record.channel.as_ref().map(|c| c.entry.as_str()),
+        Some("channel/index.js")
+    );
+
+    // 删掉入口文件后应标记为 broken
+    fs::remove_file(d.plugins.join("weixin/channel/index.js")).unwrap();
+    let list = installed(&d);
+    let wx = list.iter().find(|e| e.record.name == "weixin").unwrap();
+    assert!(wx.broken);
     fs::remove_dir_all(root).unwrap();
 }

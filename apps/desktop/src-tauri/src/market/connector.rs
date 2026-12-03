@@ -166,3 +166,30 @@ pub(super) fn installed_connector(
         c
     }))
 }
+
+/// 市场插件的消息渠道声明（仅保存公开的运行时、入口与认证方式）。
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChannelDecl {
+    pub(crate) runtime: String,
+    pub(crate) entry: String,
+    pub(crate) auth: String,
+}
+
+/// 校验并解析插件版本里的 `channel` 声明。
+pub(super) fn parse_channel(raw: &Value) -> Result<ChannelDecl, MarketError> {
+    let unsupported = || MarketError::Unsupported("插件的渠道声明不受支持".into());
+    let c: ChannelDecl = serde_json::from_value(raw.clone()).map_err(|_| unsupported())?;
+    let Some(parts) = crate::skill_archive::safe_parts(&c.entry) else {
+        return Err(unsupported());
+    };
+    let entry_ok = c.entry.len() <= 260
+        && parts.first().copied() == Some("channel")
+        && (parts.len() == 2 || parts.len() == 3)
+        && parts.iter().all(|p| !p.starts_with('.'))
+        && parts.last().is_some_and(|f| f.ends_with(".js"));
+    if c.runtime != "node" || c.auth != "qr" || !entry_ok {
+        return Err(unsupported());
+    }
+    Ok(c)
+}

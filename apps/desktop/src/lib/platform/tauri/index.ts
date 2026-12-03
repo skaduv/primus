@@ -1,6 +1,7 @@
 import type { CoreBatch } from "@primus/protocol";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import {
+  type ChannelStatus,
   COMMANDS,
   type ModelsInfo,
   type Platform,
@@ -219,6 +220,15 @@ export function createTauriPlatform(): Platform {
     marketUninstall: (kind, name) => call("marketUninstall", { kind, name }),
     marketInstalledList: () => call("marketInstalledList"),
     marketPluginSetEnabled: (name, enabled) => call("marketPluginSetEnabled", { name, enabled }),
+    channelStatus: (name) => call("channelStatus", { name }),
+    channelConnect: (name) => call("channelConnect", { name }),
+    channelAuthInput: (name, code) => call("channelAuthInput", { name, code }),
+    channelDisconnect: (name) => call("channelDisconnect", { name }),
+    channelWatch: (onChange) => {
+      const channel = new Channel<ChannelStatus>();
+      channel.onmessage = onChange;
+      return call("channelWatch", { onEvent: channel });
+    },
     marketEnvGet: (name) => call("marketEnvGet", { name }),
     marketEnvSet: (name, values) => call("marketEnvSet", { name, values }),
     marketEnvCheck: (name, values) => call("marketEnvCheck", { name, values }),

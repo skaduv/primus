@@ -3,9 +3,15 @@
 // 名字含 `tampered` 的条目模拟安装包 SHA-256 不符（code `integrity`）、`offline` 时第一次读取就以 code `network`
 // 拒绝、之后读取返回缓存并带上原因；卸载 MCP 同时删掉 env.json 里它的值。
 
-import { type MarketIndex, pluginConnectionContract, pluginConnector } from "@primus/protocol";
+import {
+  type MarketIndex,
+  pluginChannel,
+  pluginConnectionContract,
+  pluginConnector,
+} from "@primus/protocol";
 import { strings } from "../../strings";
 import {
+  type ChannelStatus,
   MARKET_INTEGRITY,
   MARKET_NETWORK,
   MARKET_UNSUPPORTED,
@@ -27,6 +33,11 @@ type MarketMethods = Pick<
   | "marketUninstall"
   | "marketInstalledList"
   | "marketPluginSetEnabled"
+  | "channelStatus"
+  | "channelConnect"
+  | "channelAuthInput"
+  | "channelDisconnect"
+  | "channelWatch"
   | "marketEnvGet"
   | "marketEnvSet"
   | "marketConfigMark"
@@ -118,6 +129,12 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
     (options.installed ?? []).map((e) => [e.name, structuredClone(e)]),
   );
   const env = new Map(Object.entries(structuredClone(options.env ?? {})));
+  const channelStates = new Map<string, ChannelStatus>();
+  let channelListener: ((status: ChannelStatus) => void) | null = null;
+  const setChannelStatus = (status: ChannelStatus) => {
+    channelStates.set(status.plugin, status);
+    channelListener?.(structuredClone(status));
+  };
   let cached: string | null = null;
   let installSeq = 0;
   let fetchedAt = 0;
@@ -147,7 +164,11 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
         .find((e) => e.kind === kind && e.name === name)
         ?.versions.find((v) => v.version === version);
       const connector = kind === "plugin" ? pluginConnector(advertised?.mcp) : null;
-      if (kind === "plugin" && advertised?.mcp && !connector)
+      const channel = kind === "plugin" ? pluginChannel(advertised?.channel) : null;
+      if (
+        kind === "plugin" &&
+        ((advertised?.mcp && !connector) || (advertised?.channel && !channel))
+      )
         throw new PlatformError(strings.settings.market.statusHint.unsupported, MARKET_UNSUPPORTED);
       const caseConflict = [...installed.values()].find(
         (item) =>
@@ -193,6 +214,7 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
             owner: (keep && old?.connector?.owner) || entry.installId,
           };
         }
+        if (channel) entry.channel = channel;
       }
       if (kind === "mcp") {
         const old = installed.get(name);
@@ -219,6 +241,9 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
     marketUninstall: async (kind, name) => {
       const had = installed.get(name);
       if (kind === "mcp" || (kind === "plugin" && had?.connector)) env.delete(name);
+      if (kind === "plugin" && had?.channel) {
+        setChannelStatus({ plugin: name, state: "disconnected" });
+      }
       if (!had || had.kind !== kind || had.missing) {
         if (had?.kind === kind) installed.delete(name);
         if (kind === "mcp") return;
@@ -230,9 +255,37 @@ export function createMockMarket(options: MockMarketOptions = {}): MarketMethods
       const had = installed.get(name);
       if (had?.kind !== "plugin" || (enabled && had.broken))
         throw new PlatformError(strings.settings.market.plugin.toggleFailed);
+      if (!enabled && had.channel) {
+        setChannelStatus({ plugin: name, state: "disconnected" });
+      }
       const next = { ...had, enabled };
       installed.set(name, next);
       return structuredClone(next);
+    },
+    channelStatus: async (name) =>
+      structuredClone(channelStates.get(name) ?? { plugin: name, state: "disconnected" }),
+    channelConnect: async (name) => {
+      const had = installed.get(name);
+      if (had?.kind !== "plugin" || !had.channel || !had.enabled || had.broken) {
+        throw new PlatformError(strings.settings.market.plugin.changed);
+      }
+      const qr: ChannelStatus = {
+        plugin: name,
+        state: "qr",
+        qrUrl: `https://weixin.qq.com/x/primus-mock-${name}`,
+      };
+      setChannelStatus(qr);
+      return structuredClone(qr);
+    },
+    channelAuthInput: async (name, code) => {
+      if (!code.trim()) throw new PlatformError("验证码无效");
+      setChannelStatus({ plugin: name, state: "connected", account: "mock@im.bot" });
+    },
+    channelDisconnect: async (name) => {
+      setChannelStatus({ plugin: name, state: "disconnected" });
+    },
+    channelWatch: async (onChange) => {
+      channelListener = onChange;
     },
     marketEnvGet: async (name) => structuredClone(env.get(name) ?? {}),
     marketEnvSet: async (name, values) => {

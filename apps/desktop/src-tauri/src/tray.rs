@@ -46,20 +46,25 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 /// 托盘图标、菜单与刷新线程都已创建：只有这时关闭窗口才隐藏到托盘
 static TRAY_READY: AtomicBool = AtomicBool::new(false);
 
-fn running_status(running: usize, schedules: usize) -> String {
-    match (running, schedules) {
-        (0, 0) => IDLE_STATUS.to_owned(),
-        (0, n) => format!("{n} 个定时任务已启用"),
-        (r, _) => format!("{r} 个会话正在运行"),
+fn running_status(running: usize, schedules: usize, channels: usize) -> String {
+    match (running, schedules, channels) {
+        (0, 0, 0) => IDLE_STATUS.to_owned(),
+        (0, 0, c) => format!("{c} 个渠道已连接"),
+        (0, n, 0) => format!("{n} 个定时任务已启用"),
+        (0, n, c) => format!("{n} 个定时任务已启用 · {c} 个渠道已连接"),
+        (r, _, _) => format!("{r} 个会话正在运行"),
     }
 }
 
-/// 托盘提示文字：应用名，有运行中的会话（或启用的定时任务）时另起一行附上数目。
-fn tooltip(running: usize, schedules: usize) -> String {
-    if running == 0 && schedules == 0 {
+/// 托盘提示文字：应用名，有运行中的会话（或启用的定时任务、已连接的渠道）时另起一行附上数目。
+fn tooltip(running: usize, schedules: usize, channels: usize) -> String {
+    if running == 0 && schedules == 0 && channels == 0 {
         APP_NAME.to_owned()
     } else {
-        format!("{APP_NAME}\n{}", running_status(running, schedules))
+        format!(
+            "{APP_NAME}\n{}",
+            running_status(running, schedules, channels)
+        )
     }
 }
 
@@ -69,10 +74,21 @@ fn schedule_quit_message(schedules: usize) -> String {
     )
 }
 
+fn channel_quit_message(channels: usize) -> String {
+    format!("{channels} 个消息渠道已连接。退出后将暂时无法在微信等渠道收到回复。确定退出吗？")
+}
+
 /// 启用中的定时任务数（ADR 0030）
 fn schedule_count(app: &AppHandle) -> usize {
     app.try_state::<std::sync::Arc<crate::scheduler::Scheduler>>()
         .map(|s| s.enabled_count())
+        .unwrap_or(0)
+}
+
+/// 已连接的渠道插件数（ADR 0031）
+fn channel_count(app: &AppHandle) -> usize {
+    app.try_state::<std::sync::Arc<crate::channels::ChannelHost>>()
+        .map(|c| c.connected_count())
         .unwrap_or(0)
 }
 
@@ -106,7 +122,7 @@ pub(crate) fn init(app: &AppHandle) -> tauri::Result<()> {
     let status = MenuItem::with_id(
         app,
         MENU_STATUS,
-        running_status(0, schedule_count(app)),
+        running_status(0, schedule_count(app), channel_count(app)),
         false,
         None::<&str>,
     )?;
@@ -116,7 +132,7 @@ pub(crate) fn init(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[&status, &separator, &open, &quit])?;
     let tray = TrayIconBuilder::with_id(TRAY_ID)
         .icon(tauri::include_image!("icons/32x32.png"))
-        .tooltip(tooltip(0, schedule_count(app)))
+        .tooltip(tooltip(0, schedule_count(app), channel_count(app)))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -143,14 +159,18 @@ pub(crate) fn init(app: &AppHandle) -> tauri::Result<()> {
     std::thread::Builder::new()
         .name("primus-tray".into())
         .spawn(move || {
-            let mut shown = (0, schedule_count(&handle));
+            let mut shown = (0, schedule_count(&handle), channel_count(&handle));
             loop {
                 std::thread::sleep(POLL_INTERVAL);
-                let now = (running_count(&handle), schedule_count(&handle));
+                let now = (
+                    running_count(&handle),
+                    schedule_count(&handle),
+                    channel_count(&handle),
+                );
                 if now != shown {
                     shown = now;
-                    let _ = tray.set_tooltip(Some(tooltip(now.0, now.1)));
-                    let _ = status.set_text(running_status(now.0, now.1));
+                    let _ = tray.set_tooltip(Some(tooltip(now.0, now.1, now.2)));
+                    let _ = status.set_text(running_status(now.0, now.1, now.2));
                 }
             }
         })?;
@@ -180,14 +200,15 @@ pub(crate) fn keep_in_tray_on_close(window: &tauri::WebviewWindow) -> bool {
         .try_state::<crate::app_settings::AppSettings>()
         .is_some_and(|s| s.minimize_to_tray());
     if running == 0 {
-        // 有启用的定时任务时同样留在托盘：应用退出后到点不会运行（ADR 0030）
-        let schedules = schedule_count(window.app_handle()) > 0;
-        if (always_tray || schedules) && TRAY_READY.load(Ordering::Acquire) {
+        // 有启用的定时任务或已连接的渠道插件时同样留在托盘
+        let keep_bg =
+            schedule_count(window.app_handle()) > 0 || channel_count(window.app_handle()) > 0;
+        if (always_tray || keep_bg) && TRAY_READY.load(Ordering::Acquire) {
             let _ = window.hide();
             return true;
         }
-        if schedules {
-            // 托盘没建成时不能隐藏：保留窗口，询问是否退出（退出后任务不再按时运行）
+        if keep_bg {
+            // 托盘没建成时不能隐藏：保留窗口，询问是否退出
             request_quit(window.app_handle());
             return true;
         }
@@ -208,20 +229,23 @@ fn request_quit(app: &AppHandle) {
     }
     let running = running_count(app);
     let schedules = schedule_count(app);
-    if running == 0 && schedules == 0 {
+    let channels = channel_count(app);
+    if running == 0 && schedules == 0 && channels == 0 {
         QUITTING.store(true, Ordering::Release);
         app.exit(0);
         return;
     }
-    let message = match (running > 0, schedules > 0) {
-        (true, true) => format!(
-            "{}\n{}",
-            quit_confirm_message(running),
-            schedule_quit_message(schedules)
-        ),
-        (true, false) => quit_confirm_message(running),
-        _ => schedule_quit_message(schedules),
-    };
+    let mut parts = Vec::new();
+    if running > 0 {
+        parts.push(quit_confirm_message(running));
+    }
+    if schedules > 0 {
+        parts.push(schedule_quit_message(schedules));
+    }
+    if channels > 0 {
+        parts.push(channel_quit_message(channels));
+    }
+    let message = parts.join("\n");
     let handle = app.clone();
     app.dialog()
         .message(message)
@@ -268,12 +292,14 @@ mod tests {
 
     #[test]
     fn tooltip_shows_running_count_only_when_running() {
-        assert_eq!(tooltip(0, 0), "乾元 Primus");
-        assert_eq!(tooltip(2, 1), "乾元 Primus\n2 个会话正在运行");
-        assert_eq!(tooltip(0, 3), "乾元 Primus\n3 个定时任务已启用");
-        assert_eq!(running_status(0, 0), "没有运行中的会话");
-        assert_eq!(running_status(1, 0), "1 个会话正在运行");
+        assert_eq!(tooltip(0, 0, 0), "乾元 Primus");
+        assert_eq!(tooltip(2, 1, 0), "乾元 Primus\n2 个会话正在运行");
+        assert_eq!(tooltip(0, 3, 0), "乾元 Primus\n3 个定时任务已启用");
+        assert_eq!(tooltip(0, 0, 1), "乾元 Primus\n1 个渠道已连接");
+        assert_eq!(running_status(0, 0, 0), "没有运行中的会话");
+        assert_eq!(running_status(1, 0, 0), "1 个会话正在运行");
         assert!(schedule_quit_message(2).starts_with("2 个定时任务已启用"));
+        assert!(channel_quit_message(1).starts_with("1 个消息渠道已连接"));
     }
 
     #[test]

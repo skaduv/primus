@@ -83,6 +83,10 @@ fn is_resource(parts: &[String]) -> bool {
                 && ((rest.len() == 1 && (file.ends_with(".ts") || file.ends_with(".js")))
                     || (rest.len() == 2 && matches!(file.as_str(), "index.ts" | "index.js")))
         }
+        "channel" => {
+            (rest.len() == 1 && file.ends_with(".js"))
+                || (rest.len() == 2 && file.as_str() == "index.js")
+        }
         "skills" if rest.len() > 1 => file == "SKILL.md",
         "skills" | "prompts" => file.ends_with(".md"),
         "themes" => file.ends_with(".json"),
