@@ -88,7 +88,7 @@ fn schedule_count(app: &AppHandle) -> usize {
 /// 已连接的渠道插件数（ADR 0031）
 fn channel_count(app: &AppHandle) -> usize {
     app.try_state::<std::sync::Arc<crate::channels::ChannelHost>>()
-        .map(|c| c.connected_count())
+        .map(|c| c.active_count())
         .unwrap_or(0)
 }
 

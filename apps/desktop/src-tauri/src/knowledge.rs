@@ -1338,6 +1338,11 @@ mod tests {
                 "GET",
                 "/api/v1/knowledge-bases/kb-1/knowledge?page=1&page_size=50",
             ),
+            // 文档弹窗按名称筛选：服务端 keyword 查询参数（前端已 encodeURIComponent）
+            (
+                "GET",
+                "/api/v1/knowledge-bases/kb-%E5%A4%A7/knowledge?page=1&page_size=50&keyword=%E6%8A%A5%E5%91%8A",
+            ),
             ("GET", "/api/v1/chunks/doc-1?page=2&page_size=20"),
             ("GET", "/api/v1/models"),
         ] {

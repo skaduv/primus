@@ -562,12 +562,18 @@ function writesUnattendedRoot(p: string, ge: GuardEnv): boolean {
   );
 }
 
+/** 无人值守时禁读的渠道私有目录：插件凭据（`channels/`）与宿主保存的会话映射（`channel-sessions/`，ADR 0031） */
+const CHANNEL_PRIVATE_DIRS = ["channels", "channel-sessions"] as const;
+
 function inChannelsDir(p: string, ge: GuardEnv): boolean {
   const schedules = ge.env[SCHEDULES_DIR_ENV];
   if (!schedules) return false;
-  const channels = join(dirname(resolve(schedules)), "channels");
-  // channels 的真实路径每次重新解析、不缓存：会话中改链接目标时不能漏掉新目标
-  return within(channels, p, ge.platform) || within(realPath(channels, ge.real), p, ge.platform);
+  const appDir = dirname(resolve(schedules));
+  // 真实路径每次重新解析、不缓存：会话中改链接目标时不能漏掉新目标
+  return CHANNEL_PRIVATE_DIRS.some((name) => {
+    const dir = join(appDir, name);
+    return within(dir, p, ge.platform) || within(realPath(dir, ge.real), p, ge.platform);
+  });
 }
 
 export function deniedUnattended(
@@ -579,7 +585,7 @@ export function deniedUnattended(
   const inSsh = (p: string) =>
     within(ssh, p, ge.platform) || within(realPath(ssh, ge.real), p, ge.platform);
   const inPrivate = (p: string) => inSsh(p) || inChannelsDir(p, ge);
-  // 生图的参考图会被读取并上传：不许取自 ~/.ssh 或渠道凭据目录
+  // 生图的参考图会被读取并上传：不许取自 ~/.ssh、渠道凭据目录或渠道会话映射目录
   const images = call.input?.images;
   if (call.toolName === IMAGEGEN_TOOL && Array.isArray(images)) {
     return images.some((img) => {

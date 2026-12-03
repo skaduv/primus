@@ -483,6 +483,11 @@ describe("primus-guard 扩展", () => {
     const r = (path: string) => deniedUnattended({ toolName: "read", input: { path } }, cwd, ge);
     expect(r(`${root}/app/channels/weixin/credentials.json`)).toBe(true);
     expect(r(`${root}/chat/notes.md`)).toBe(false);
+    // 宿主保存的渠道会话映射（channel-sessions）同样禁读、禁作参考图、禁写
+    expect(r(`${root}/app/channel-sessions/weixin.json`)).toBe(true);
+    expect(img([`${root}/app/channel-sessions/weixin.json`])).toBe(true);
+    expect(w(`${root}/app/channel-sessions/weixin.json`)).toBe(true);
+    expect(r(`${root}/app/channel-sessions-other/x.json`)).toBe(false);
   });
 
   it("无人值守：channels 目录是符号链接且在会话中切换目标后，新目标仍禁止读取与用作生图参考图", () => {

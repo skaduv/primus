@@ -802,6 +802,10 @@ export interface ChannelStatus {
   qrUrl?: string;
   account?: string;
   message?: string;
+  /** `expired` 时的原因：`qr` 二维码过期 / 验证码错误过多（刷新二维码即可），`session` 登录会话失效 */
+  reason?: "qr" | "session";
+  /** `need_pin` 时递增的提示次数（验证码输错后与上次状态不同） */
+  attempt?: number;
 }
 
 /** 市场命令错误码：安装包大小或 SHA-256 与索引不符 */

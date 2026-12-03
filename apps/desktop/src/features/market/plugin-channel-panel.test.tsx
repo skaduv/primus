@@ -312,4 +312,51 @@ describe("PluginChannelPanel", () => {
     expect(a).toEqual(["qr"]);
     expect(b).toEqual(["qr", "disconnected"]);
   });
+
+  it("maps reconnecting, expired reasons, wrong PIN and errors to dedicated copy", async () => {
+    const watchers: ((s: ChannelStatus) => void)[] = [];
+    setPlatformForTesting({
+      ...createMockPlatform(),
+      ...createMockMarket({ installed: [WEIXIN_INSTALLED] }),
+      channelWatch: vi.fn(async (cb: (s: ChannelStatus) => void) => {
+        watchers.push(cb);
+        return () => {};
+      }),
+    });
+    render(
+      <PluginChannelPanel inst={WEIXIN_INSTALLED} disabled={false} run={async (_n, fn) => fn()} />,
+    );
+    await waitFor(() => expect(watchers).toHaveLength(1));
+    const push = (s: Omit<ChannelStatus, "plugin">) => {
+      for (const cb of watchers) cb({ plugin: "weixin", ...s });
+    };
+    const statusText = () => screen.getByRole("status").textContent ?? "";
+
+    push({ state: "connecting", account: "44b9…ec", message: "正在连接微信…" });
+    await waitFor(() => expect(statusText()).toContain(tp.channelReconnecting));
+    expect(statusText()).not.toContain(tp.channelConnecting);
+
+    push({ state: "connecting" });
+    await waitFor(() => expect(statusText()).toContain(tp.channelConnecting));
+
+    push({ state: "expired", reason: "qr" });
+    await waitFor(() => expect(statusText()).toContain(tp.channelQrExpired));
+    expect(screen.getByRole("button", { name: tp.channelRefreshQr })).toBeTruthy();
+
+    push({ state: "expired", reason: "session", message: "x" });
+    await waitFor(() => expect(statusText()).toContain(tp.channelSessionExpired));
+    expect(screen.getByRole("button", { name: tp.channelReconnect })).toBeTruthy();
+
+    push({ state: "need_pin", attempt: 1 });
+    await waitFor(() => expect(statusText()).toContain(tp.channelNeedPin));
+    push({ state: "need_pin", attempt: 2, message: "验证码错误，请重新输入（第 1 次）" });
+    await waitFor(() => expect(statusText()).toContain("第 1 次"));
+    push({ state: "need_pin", attempt: 3, message: " " });
+    await waitFor(() => expect(statusText()).toContain(tp.channelPinWrong));
+
+    push({ state: "error", account: "44b9…ec" });
+    await waitFor(() => expect(statusText()).toContain(tp.channelUnstable));
+    push({ state: "error", message: "微信连接异常，正在自动重试（超时）" });
+    await waitFor(() => expect(statusText()).toContain("超时"));
+  });
 });

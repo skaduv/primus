@@ -18,19 +18,23 @@ const tp = strings.settings.market.plugin;
 function statusText(status: ChannelStatus): string {
   switch (status.state) {
     case "connecting":
-      return tp.channelConnecting;
+      // 已有账号（从保存的凭据重连）或插件附带说明时是重连中，不是在取二维码
+      return status.account || status.message ? tp.channelReconnecting : tp.channelConnecting;
     case "qr":
       return tp.channelQrPrompt;
     case "scanned":
       return tp.channelScanned;
     case "need_pin":
-      return tp.channelNeedPin;
+      // 上次验证码输错时插件附带 message（含次数），优先显示
+      return status.message ? status.message.trim() || tp.channelPinWrong : tp.channelNeedPin;
     case "connected":
       return status.account ? `${tp.channelConnected} · ${status.account}` : tp.channelConnected;
     case "expired":
-      return tp.channelExpired;
+      if (status.reason === "session") return tp.channelSessionExpired;
+      if (status.reason === "qr") return status.message || tp.channelQrExpired;
+      return status.message || tp.channelExpired;
     case "error":
-      return status.message || tp.channelActionFailed;
+      return status.message || tp.channelUnstable;
     default:
       return tp.channelDisconnected;
   }
@@ -277,7 +281,7 @@ export function PluginChannelPanel({
               status.state === "qr" && !qrFailed ? settingsButtonClass : settingsPrimaryButtonClass
             }
           >
-            {status.state === "qr"
+            {status.state === "qr" || (status.state === "expired" && status.reason === "qr")
               ? tp.channelRefreshQr
               : status.state === "expired" || status.state === "error"
                 ? tp.channelReconnect
