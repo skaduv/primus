@@ -1,7 +1,8 @@
 "use client";
 
 // 时间线里的一条用户消息：附件标签 + 正文气泡，下方右对齐的操作行（复制正文）。
-// 长篇正文超过 6 行时默认折叠并底部渐隐，提供「展开全部 / 收起」按钮。
+// 长篇正文超过 6 行时默认折叠（高度 = 计算行高 × 6）并在底部叠一层与气泡同色的渐隐盖层，
+// 不用 mask-image（会把文字挪到离屏合成层，非整数缩放下发虚），提供「展开全部 / 收起」按钮。
 // 操作行悬停或键盘焦点进入时显示，触屏常显；与助手回复的操作行同一套按钮与显隐规则。
 import { type ImageContent, splitFileTags } from "@primus/protocol";
 import { memo, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -53,6 +54,10 @@ export const UserBubble = memo(function UserBubble({
   const textRef = useRef<HTMLParagraphElement>(null);
   const [overflowing, setOverflowing] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  // 折叠高度与溢出判断用同一个计算行高，行高令牌改动后两者仍一致
+  const [collapsedMaxPx, setCollapsedMaxPx] = useState(
+    FALLBACK_LINE_PX * USER_BUBBLE_COLLAPSED_LINES,
+  );
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: 正文变化时重新测量是否需要折叠
   useLayoutEffect(() => {
@@ -64,7 +69,9 @@ export const UserBubble = memo(function UserBubble({
     const measure = () => {
       // 隐藏态（切标签 / 进设置）尺寸为 0，不覆盖已有折叠判断
       if (el.clientWidth === 0 && el.scrollHeight === 0) return;
-      setOverflowing(el.scrollHeight > collapsedHeightPx(el) + OVERFLOW_TOLERANCE_PX);
+      const limit = collapsedHeightPx(el);
+      setCollapsedMaxPx(limit);
+      setOverflowing(el.scrollHeight > limit + OVERFLOW_TOLERANCE_PX);
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
@@ -86,17 +93,21 @@ export const UserBubble = memo(function UserBubble({
       <SentCapabilities image={caps.image} skills={caps.skills} mcp={caps.mcp} />
       {message && (
         <div className="max-w-full rounded-[18px] rounded-br-md bg-bubble px-3.5 py-2 text-base text-fg">
-          <p
-            id={bodyId}
-            ref={textRef}
-            data-copy-pre=""
-            className={cn(
-              "whitespace-pre-wrap break-words",
-              collapsed && "user-bubble-collapsed max-h-[9.6em] overflow-hidden",
-            )}
-          >
-            {message}
-          </p>
+          <div className="relative">
+            <p
+              id={bodyId}
+              ref={textRef}
+              data-copy-pre=""
+              className={cn(
+                "whitespace-pre-wrap break-words",
+                collapsed && "user-bubble-collapsed overflow-hidden",
+              )}
+              style={collapsed ? { maxHeight: `${collapsedMaxPx}px` } : undefined}
+            >
+              {message}
+            </p>
+            {collapsed && <div aria-hidden="true" className="user-bubble-fade" />}
+          </div>
           {overflowing && (
             <div className="mt-1 flex justify-end">
               <button

@@ -201,6 +201,9 @@ describe("长篇用户消息自动折叠", () => {
     const p = screen.getByText(/第 1 行长篇正文内容/);
     expect(p.className).toContain("user-bubble-collapsed");
     expect(p.className).toContain("overflow-hidden");
+    // 折叠高度 = 计算行高（jsdom 下回落 22.4px）× 6，与溢出判断同一口径；渐隐用盖层而非 mask-image
+    expect(Number.parseFloat(p.style.maxHeight)).toBeCloseTo(22.4 * 6, 3);
+    expect(p.parentElement?.querySelector(".user-bubble-fade")).toBeTruthy();
 
     const expandBtn = screen.getByRole("button", { name: t.expandMessage });
     expect(expandBtn.getAttribute("aria-expanded")).toBe("false");
@@ -215,6 +218,8 @@ describe("长篇用户消息自动折叠", () => {
     // 点击展开全文
     fireEvent.click(expandBtn);
     expect(p.className).not.toContain("user-bubble-collapsed");
+    expect(p.style.maxHeight).toBe("");
+    expect(p.parentElement?.querySelector(".user-bubble-fade")).toBeNull();
     const collapseBtn = screen.getByRole("button", { name: t.collapseMessage });
     expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
 
