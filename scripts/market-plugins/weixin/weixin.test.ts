@@ -21,8 +21,10 @@ const {
   chunkText,
   decodeAesKey,
   decryptAesEcb,
+  enableEnvProxy,
   encryptAesEcb,
   maskAccount,
+  mergeSeenIds,
   parseValidBaseUrl,
   sniffImageExt,
   stripMarkdown,
@@ -241,6 +243,12 @@ describe("WeixinBridge protocol flow", () => {
     expect(savedCreds.token).toBe("tok_secret_demo");
     expect(savedCreds.userId).toBe("owner@im.wechat");
 
+    // 入站消息已带不可信标注，图片在会话失效清理前可读
+    const earlyInbound = events.find((e) => e.type === "inbound");
+    expect(earlyInbound).toMatchObject({ source: "weixin", untrusted: true });
+    const earlyImg = ((earlyInbound?.images ?? []) as string[])[0] as string;
+    expect(readFileSync(earlyImg)).toEqual(pngBytes);
+
     // 放行第二轮 -14，等待凭据清除与 expired 上报
     releaseSecondPoll();
     await vi.waitFor(() => {
@@ -258,11 +266,12 @@ describe("WeixinBridge protocol flow", () => {
     expect(inbounds[0]?.text).toBe("看看这张图");
     const inboundImgs = inbounds[0]?.images as string[];
     expect(inboundImgs).toHaveLength(1);
-    expect(readFileSync(inboundImgs[0] as string)).toEqual(pngBytes);
 
-    // -14 后本地凭据已清除并上报 expired
+    // -14 后本地凭据与临时图片已清除并上报会话过期
     expect(states.at(-1)).toBe("expired");
+    expect(events.at(-1)).toMatchObject({ reason: "session" });
     expect(existsSync(credsFile)).toBe(false);
+    expect(existsSync(inboundImgs[0] as string)).toBe(false);
 
     // 验证出站文本 + 图片发送
     bridge.saveCreds({
@@ -691,5 +700,385 @@ describe("WeixinBridge protocol flow", () => {
       await bridge.sendImage("u1", "ctx", linkImg);
       expect(uploaded).toHaveLength(0);
     }
+  });
+});
+
+type Ev = Record<string, unknown>;
+
+const OWNER = "owner@im.wechat";
+const CREDS = {
+  token: "tok_r",
+  baseUrl: "https://ilinkai.weixin.qq.com",
+  accountId: "bot@im.bot",
+  userId: OWNER,
+  savedAt: "",
+};
+
+function textMsg(id: number, text: string) {
+  return {
+    message_id: id,
+    from_user_id: OWNER,
+    message_type: 1,
+    context_token: "ctx_r",
+    item_list: [{ type: 1, text_item: { text } }],
+  };
+}
+
+function never(): Promise<Response> {
+  return new Promise<Response>(() => {});
+}
+
+function bodyOf(init?: RequestInit): Record<string, unknown> {
+  return JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+}
+
+function statusEvents(events: Ev[]) {
+  return events.filter((e) => e.type === "status");
+}
+
+describe("WeixinBridge review fixes", () => {
+  it("does not redeliver messages when stop/start or a process kill happens mid-batch", async () => {
+    const dataDir = makeTemp("primus-weixin-dedupe-");
+    writeFileSync(join(dataDir, "credentials.json"), JSON.stringify(CREDS));
+    const delivered: string[] = [];
+    const batch = {
+      ret: 0,
+      get_updates_buf: "b1",
+      msgs: [textMsg(1, "hello"), textMsg(2, "world")],
+    };
+    const fetchImpl = async (url: string, init?: RequestInit) => {
+      if (url.includes("/getupdates")) {
+        const buf = bodyOf(init).get_updates_buf;
+        if (buf === "") return new Response(JSON.stringify(batch), { status: 200 });
+        return never();
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    // 1) 同一进程：第一条投递后立刻 stop 再 start
+    let bridge!: InstanceType<typeof WeixinBridge>;
+    let restarted = false;
+    bridge = new WeixinBridge({
+      dataDir,
+      fetch: fetchImpl,
+      emit: (e: Ev) => {
+        if (e.type !== "inbound") return;
+        delivered.push(String(e.text));
+        if (!restarted) {
+          restarted = true;
+          void bridge
+            .handleCommand({ type: "stop" })
+            .then(() => bridge.handleCommand({ type: "start" }));
+        }
+      },
+    });
+    await bridge.handleCommand({ type: "start" });
+    await vi.waitFor(() => expect(delivered).toEqual(["hello", "world"]));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(delivered).toEqual(["hello", "world"]);
+    bridge.stopLoops();
+
+    // 2) 进程被杀：新实例按旧游标重拉，去重记录已落盘
+    rmSync(join(dataDir, "state.json"), { force: true });
+    const delivered2: string[] = [];
+    const first = new WeixinBridge({
+      dataDir,
+      fetch: fetchImpl,
+      emit: (e: Ev) => {
+        if (e.type !== "inbound") return;
+        delivered2.push(String(e.text));
+        // 模拟在第一条投递后被杀：直接废弃该实例
+        first.stopping = true;
+      },
+    });
+    await first.handleCommand({ type: "start" });
+    await vi.waitFor(() => expect(delivered2).toEqual(["hello"]));
+    const saved = JSON.parse(readFileSync(join(dataDir, "state.json"), "utf8"));
+    expect(saved.seenIds).toEqual(["1"]);
+    expect(saved.getUpdatesBuf).toBe("");
+
+    const second = new WeixinBridge({
+      dataDir,
+      fetch: fetchImpl,
+      emit: (e: Ev) => {
+        if (e.type === "inbound") delivered2.push(String(e.text));
+      },
+    });
+    await second.handleCommand({ type: "start" });
+    await vi.waitFor(() => expect(delivered2).toEqual(["hello", "world"]));
+    second.stopLoops();
+  });
+
+  it("merges in-memory and on-disk dedupe records in loadLocal", () => {
+    const dataDir = makeTemp("primus-weixin-merge-");
+    writeFileSync(join(dataDir, "credentials.json"), JSON.stringify(CREDS));
+    writeFileSync(
+      join(dataDir, "state.json"),
+      JSON.stringify({ getUpdatesBuf: "disk", contextTokens: { a: "1" }, seenIds: ["1", "2"] }),
+    );
+    const bridge = new WeixinBridge({ dataDir, emit: () => {}, fetch: never });
+    bridge.state = { getUpdatesBuf: "", contextTokens: { b: "2" }, seenIds: ["2", "3"] };
+    bridge.loadLocal();
+    expect(bridge.state.seenIds).toEqual(["1", "2", "3"]);
+    expect(bridge.state.getUpdatesBuf).toBe("disk");
+    expect(bridge.state.contextTokens).toEqual({ a: "1", b: "2" });
+    expect(
+      mergeSeenIds(
+        Array.from({ length: 600 }, (_, i) => String(i)),
+        ["x"],
+      ),
+    ).toHaveLength(500);
+  });
+
+  it("reports connecting until the first poll succeeds, error after 3 failures, connected on recovery", async () => {
+    const dataDir = makeTemp("primus-weixin-health-");
+    writeFileSync(join(dataDir, "credentials.json"), JSON.stringify(CREDS));
+    const events: Ev[] = [];
+    let call = 0;
+    const bridge = new WeixinBridge({
+      dataDir,
+      pollRetryDelayMs: 1,
+      pollBackoffMs: 1,
+      emit: (e: Ev) => events.push(e),
+      fetch: async (url: string) => {
+        if (!url.includes("/getupdates")) return new Response("{}", { status: 200 });
+        call++;
+        if (call === 1 || call === 5) {
+          return new Response(JSON.stringify({ ret: 0, msgs: [] }), { status: 200 });
+        }
+        if (call <= 4) return new Response("busy", { status: 502 });
+        return never();
+      },
+    });
+    await bridge.handleCommand({ type: "start" });
+    expect(statusEvents(events).map((e) => e.state)).toEqual(["connecting"]);
+    await vi.waitFor(() => expect(call).toBeGreaterThanOrEqual(6));
+    const states = statusEvents(events).map((e) => e.state);
+    expect(states).toEqual(["connecting", "connected", "error", "connected"]);
+    expect(String(statusEvents(events)[2]?.message)).toContain("HTTP 502");
+    bridge.stopLoops();
+  });
+
+  it("treats HTTP 401/403 on getupdates as session expiry", async () => {
+    for (const code of [401, 403]) {
+      const dataDir = makeTemp("primus-weixin-401-");
+      writeFileSync(join(dataDir, "credentials.json"), JSON.stringify(CREDS));
+      const events: Ev[] = [];
+      let polls = 0;
+      const bridge = new WeixinBridge({
+        dataDir,
+        emit: (e: Ev) => events.push(e),
+        fetch: async (url: string) => {
+          if (url.includes("/getupdates")) polls++;
+          return new Response("denied", { status: code });
+        },
+      });
+      await bridge.handleCommand({ type: "start" });
+      await vi.waitFor(() => expect(events.at(-1)).toMatchObject({ state: "expired" }));
+      expect(events.at(-1)).toMatchObject({ reason: "session" });
+      expect(existsSync(join(dataDir, "credentials.json"))).toBe(false);
+      expect(polls).toBe(1);
+    }
+  });
+
+  it("emits expired once and stops polling when -14 cleanup fails to delete files", async () => {
+    const dataDir = makeTemp("primus-weixin-14-");
+    writeFileSync(join(dataDir, "credentials.json"), JSON.stringify(CREDS));
+    const events: Ev[] = [];
+    let polls = 0;
+    const realUnlink = fs.unlinkSync.bind(fs);
+    vi.spyOn(fs, "unlinkSync").mockImplementation((p) => {
+      if (String(p).endsWith("credentials.json")) {
+        throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+      }
+      return realUnlink(p);
+    });
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const bridge = new WeixinBridge({
+      dataDir,
+      pollRetryDelayMs: 1,
+      emit: (e: Ev) => events.push(e),
+      fetch: async (url: string) => {
+        if (url.includes("/getupdates")) polls++;
+        return new Response(JSON.stringify({ ret: -14 }), { status: 200 });
+      },
+    });
+    await bridge.handleCommand({ type: "start" });
+    await vi.waitFor(() => expect(events.at(-1)).toMatchObject({ state: "expired" }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(polls).toBe(1);
+    expect(events.filter((e) => e.state === "expired")).toHaveLength(1);
+    expect(bridge.creds).toBeNull();
+  });
+
+  it("serializes concurrent send_reply / typing / logout in arrival order", async () => {
+    const dataDir = makeTemp("primus-weixin-order-");
+    const order: string[] = [];
+    const bridge = new WeixinBridge({
+      dataDir,
+      emit: () => {},
+      fetch: async (url: string, init?: RequestInit) => {
+        if (url.includes("/sendmessage")) {
+          const msg = bodyOf(init).msg as { item_list: [{ text_item: { text: string } }] };
+          const text = msg.item_list[0].text_item.text;
+          // 先发的消息故意更慢，验证不会被后发的抢先
+          await new Promise((r) => setTimeout(r, text === "第一条" ? 40 : 1));
+          order.push(text);
+        } else if (url.includes("/notifystop")) {
+          order.push("notifystop");
+        } else if (url.includes("/getconfig")) {
+          return new Response(JSON.stringify({ typing_ticket: "tk" }), { status: 200 });
+        } else if (url.includes("/sendtyping")) {
+          order.push(`typing:${bodyOf(init).status}`);
+        }
+        return new Response("{}", { status: 200 });
+      },
+    });
+    bridge.saveCreds(CREDS);
+    bridge.state.contextTokens[OWNER] = "ctx";
+    const all = Promise.all([
+      bridge.handleCommand({ type: "send_reply", conversationId: OWNER, text: "第一条" }),
+      bridge.handleCommand({ type: "send_reply", conversationId: OWNER, text: "第二条" }),
+      bridge.handleCommand({ type: "typing", conversationId: OWNER, active: false }),
+      bridge.handleCommand({ type: "send_reply", conversationId: OWNER, text: "第三条" }),
+      bridge.handleCommand({ type: "logout" }),
+    ]);
+    await all;
+    // typing ticket 无 ret 字段也视为成功
+    expect(order).toEqual(["第一条", "第二条", "typing:2", "第三条", "notifystop"]);
+    expect(existsSync(join(dataDir, "credentials.json"))).toBe(false);
+  });
+
+  it("replies to the user when a pure image message fails to download, and removes images of abandoned messages", async () => {
+    const dataDir = makeTemp("primus-weixin-imgfail-");
+    const events: Ev[] = [];
+    const sent: string[] = [];
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01]);
+    let active = true;
+    const bridge = new WeixinBridge({
+      dataDir,
+      emit: (e: Ev) => events.push(e),
+      fetch: async (url: string, init?: RequestInit) => {
+        if (url.includes("broken")) return new Response("x", { status: 404 });
+        if (url.includes("ok_then_abort")) {
+          active = false;
+          return new Response(pngBytes, { status: 200 });
+        }
+        if (url.includes("/sendmessage")) {
+          const msg = bodyOf(init).msg as { item_list: [{ text_item: { text: string } }] };
+          sent.push(msg.item_list[0].text_item.text);
+        }
+        return new Response("{}", { status: 200 });
+      },
+    });
+    bridge.saveCreds(CREDS);
+
+    const ok = await bridge.processInbound({
+      message_id: 301,
+      message_type: 1,
+      from_user_id: OWNER,
+      context_token: "ctx_img",
+      item_list: [{ type: 2, image_item: { media: { encrypt_query_param: "broken" } } }],
+    });
+    expect(ok).toBe(true);
+    await vi.waitFor(() => expect(sent).toEqual(["图片接收失败，请重新发送。"]));
+    expect(events.filter((e) => e.type === "inbound")).toHaveLength(0);
+    expect(bridge.state.seenIds).toContain("301");
+
+    // 文字 + 失败图片：仍投递文字，并标注失败张数
+    await bridge.processInbound({
+      message_id: 302,
+      message_type: 1,
+      from_user_id: OWNER,
+      context_token: "ctx_img",
+      item_list: [
+        { type: 1, text_item: { text: "看图" } },
+        { type: 2, image_item: { media: { encrypt_query_param: "broken" } } },
+      ],
+    });
+    expect(events.find((e) => e.type === "inbound")).toMatchObject({
+      text: "看图",
+      images: [],
+      imageFailures: 1,
+      untrusted: true,
+    });
+    await vi.waitFor(() => expect(sent).toContain("有 1 张图片接收失败，请重新发送。"));
+
+    // 下载完成后轮询失效：已写入的图片被删除，不投递
+    const dropped = await bridge.processInbound(
+      {
+        message_id: 303,
+        message_type: 1,
+        from_user_id: OWNER,
+        item_list: [{ type: 2, image_item: { media: { encrypt_query_param: "ok_then_abort" } } }],
+      },
+      undefined,
+      () => active,
+    );
+    expect(dropped).toBe(false);
+    const mediaDir = join(dataDir, "media");
+    expect(existsSync(mediaDir) ? fs.readdirSync(mediaDir) : []).toEqual([]);
+    expect(bridge.state.seenIds).not.toContain("303");
+
+    // clearLocal 同时清理 media/
+    mkdirSync(mediaDir, { recursive: true });
+    writeFileSync(join(mediaDir, "left.png"), pngBytes);
+    bridge.clearLocal();
+    expect(existsSync(mediaDir)).toBe(false);
+  });
+
+  it("flags wrong verification codes and distinguishes QR expiry from session expiry", async () => {
+    const dataDir = makeTemp("primus-weixin-pin-");
+    const events: Ev[] = [];
+    const statusUrls: string[] = [];
+    const script = ["need_verifycode", "need_verifycode", "wait", "expired"];
+    const bridge = new WeixinBridge({
+      dataDir,
+      qrPollIntervalMs: 1,
+      emit: (e: Ev) => events.push(e),
+      fetch: async (url: string) => {
+        if (url.includes("/get_bot_qrcode")) {
+          return new Response(
+            JSON.stringify({ qrcode: "q", qrcode_img_content: "https://weixin.qq.com/x/q" }),
+            { status: 200 },
+          );
+        }
+        statusUrls.push(url);
+        return new Response(JSON.stringify({ status: script.shift() ?? "expired" }), {
+          status: 200,
+        });
+      },
+    });
+    const auth = bridge.startAuth();
+    await vi.waitFor(() => expect(events.filter((e) => e.state === "need_pin")).toHaveLength(1));
+    await bridge.handleCommand({ type: "auth_submit", code: "111111" });
+    await vi.waitFor(() => expect(events.filter((e) => e.state === "need_pin")).toHaveLength(2));
+    const pins = events.filter((e) => e.state === "need_pin");
+    expect(pins[0]?.message).toBeUndefined();
+    expect(pins[1]).toMatchObject({ attempt: 2 });
+    expect(String(pins[1]?.message)).toContain("验证码错误");
+    expect(pins[1]).not.toEqual(pins[0]);
+    await bridge.handleCommand({ type: "auth_submit", code: "222222" });
+    await auth;
+    expect(statusUrls[1]).toContain("verify_code=111111");
+    // 未得到明确结果（wait）前持续携带同一验证码
+    expect(statusUrls[2]).toContain("verify_code=222222");
+    expect(statusUrls[3]).toContain("verify_code=222222");
+    expect(events.at(-1)).toMatchObject({ state: "expired", reason: "qr" });
+    expect(String(events.at(-1)?.message)).toContain("二维码已过期");
+  });
+
+  it("enables Node built-in env proxy support only when a proxy is configured", () => {
+    const calls: unknown[] = [];
+    const fakeHttp = { setGlobalProxyFromEnv: (env: unknown) => calls.push(env) };
+    expect(enableEnvProxy({}, fakeHttp)).toBe(false);
+    expect(calls).toHaveLength(0);
+    expect(enableEnvProxy({ HTTPS_PROXY: "http://127.0.0.1:7890" }, fakeHttp)).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(enableEnvProxy({ HTTPS_PROXY: "http://p", NODE_USE_ENV_PROXY: "1" }, fakeHttp)).toBe(
+      true,
+    );
+    expect(calls).toHaveLength(1);
+    expect(enableEnvProxy({ HTTP_PROXY: "http://p" }, {})).toBe(false);
   });
 });

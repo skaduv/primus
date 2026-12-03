@@ -378,6 +378,22 @@ describe("build-market：生成索引与安装包（ADR 0024 第 6 节）", () =
     });
   });
 
+  it("渠道入口最多一层子目录，更深路径与点开头的段一律拒绝", () => {
+    for (const entry of ["channel/a/b/worker.js", "channel/.hidden/worker.js", "channel/../x.js"]) {
+      const root = repo({
+        "plugins/chan/market.yaml": yaml(
+          `channel:\n  runtime: node\n  entry: ${entry}\n  auth: qr\n`,
+        ),
+        "plugins/chan/channel/index.js": "console.log('ready');\n",
+      });
+      const errors = errorsOf(() => buildMarket({ root, generatedAt: 1 }));
+      expect(
+        errors.some((e) => e.includes("channel/[子目录/]*.js")),
+        entry,
+      ).toBe(true);
+    }
+  });
+
   it("图标同样扫描密钥，错误里不回显匹配到的内容", () => {
     const token = `ghp_${"B".repeat(36)}`;
     const root = repo(

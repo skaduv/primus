@@ -3,6 +3,7 @@
 
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const http = require("node:http");
 const path = require("node:path");
 const readline = require("node:readline");
 
@@ -17,6 +18,65 @@ const TYPING_TICKET_TTL_MS = 23 * 60 * 60 * 1000;
 const TYPING_KEEPALIVE_MS = 5000;
 const DEFAULT_POLL_TIMEOUT_MS = 35000;
 const ALLOWED_WEIXIN_HOST_RE = /(?:^|\.)weixin\.qq\.com$/i;
+const POLL_FAILURE_THRESHOLD = 3;
+const NOTIFY_STOP_TIMEOUT_MS = 3000;
+
+// 状态提示文案（与前端 strings.ts 中 channelQrExpired / channelSessionExpired 等保持一致）
+const MSG_RECONNECTING = "正在连接微信…";
+const MSG_QR_EXPIRED = "二维码已过期，请刷新二维码";
+const MSG_VERIFY_BLOCKED = "验证码错误次数过多，请刷新二维码后重试";
+const MSG_SESSION_EXPIRED = "微信登录已失效，请重新扫码连接";
+const MSG_IMAGE_FAILED = "图片接收失败，请重新发送。";
+
+function emptyState() {
+  return { getUpdatesBuf: "", contextTokens: {}, seenIds: [] };
+}
+
+/** 合并去重记录：保留磁盘顺序，追加仅存在于内存中的 ID，只保留最近 MAX_SEEN_IDS 条。 */
+function mergeSeenIds(diskIds, memIds) {
+  const out = [];
+  const seen = new Set();
+  for (const list of [diskIds, memIds]) {
+    if (!Array.isArray(list)) continue;
+    for (const id of list) {
+      if (typeof id !== "string" || !id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out.slice(-MAX_SEEN_IDS);
+}
+
+function removeFileQuiet(filePath) {
+  try {
+    fs.unlinkSync(filePath);
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      process.stderr.write(`[weixin] 清理临时文件失败：${err?.message || err}\n`);
+    }
+  }
+}
+
+/**
+ * Node 原生 fetch 默认不读取 HTTPS_PROXY / HTTP_PROXY。宿主未设置 NODE_USE_ENV_PROXY 时，
+ * 若运行时提供 http.setGlobalProxyFromEnv（Node ≥ 24.14），在启动时按环境变量启用内置代理。
+ * 返回是否启用（仅供测试与诊断）。
+ */
+function enableEnvProxy(env = process.env, httpMod = http) {
+  const hasProxy = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"].some(
+    (k) => typeof env[k] === "string" && env[k].trim(),
+  );
+  if (!hasProxy) return false;
+  if (env.NODE_USE_ENV_PROXY === "1") return true;
+  if (typeof httpMod?.setGlobalProxyFromEnv !== "function") return false;
+  try {
+    httpMod.setGlobalProxyFromEnv(env);
+    return true;
+  } catch (err) {
+    process.stderr.write(`[weixin] 启用系统代理失败：${err?.message || err}\n`);
+    return false;
+  }
+}
 
 function randomWechatUin() {
   const n = crypto.randomBytes(4).readUInt32BE(0);
@@ -234,9 +294,13 @@ class WeixinBridge {
     this.qrPollIntervalMs = options.qrPollIntervalMs ?? 1000;
     this.cdnTimeoutMs = options.cdnTimeoutMs ?? CDN_TIMEOUT_MS;
     this.maxMediaBytes = options.maxMediaBytes ?? MAX_MEDIA_BYTES;
+    this.pollRetryDelayMs = options.pollRetryDelayMs ?? 2000;
+    this.pollBackoffMs = options.pollBackoffMs ?? 30000;
 
     this.creds = null;
-    this.state = { getUpdatesBuf: "", contextTokens: {}, seenIds: [] };
+    this.state = emptyState();
+    // 出站命令（send_reply / typing / logout 及插件自身提示回复）按序串行执行
+    this.outboundChain = Promise.resolve();
     this.typingTickets = new Map();
     this.typingTimers = new Map();
     this.typingSeq = new Map();
@@ -262,17 +326,24 @@ class WeixinBridge {
     } else {
       this.creds = null;
     }
+    // 与内存状态合并而非覆盖：批处理中途 stop/start 时，内存里刚投递的去重记录不能丢
+    const mem = this.state || emptyState();
     const saved = readJsonSafe(this.statePath);
-    if (saved && typeof saved === "object") {
-      this.state = {
-        getUpdatesBuf: typeof saved.getUpdatesBuf === "string" ? saved.getUpdatesBuf : "",
-        contextTokens:
-          saved.contextTokens && typeof saved.contextTokens === "object" ? saved.contextTokens : {},
-        seenIds: Array.isArray(saved.seenIds) ? saved.seenIds.slice(-MAX_SEEN_IDS) : [],
-      };
-    } else {
-      this.state = { getUpdatesBuf: "", contextTokens: {}, seenIds: [] };
-    }
+    const disk = saved && typeof saved === "object" ? saved : {};
+    const diskTokens =
+      disk.contextTokens && typeof disk.contextTokens === "object" ? disk.contextTokens : {};
+    const memTokens =
+      mem.contextTokens && typeof mem.contextTokens === "object" ? mem.contextTokens : {};
+    this.state = {
+      getUpdatesBuf:
+        typeof disk.getUpdatesBuf === "string" && disk.getUpdatesBuf
+          ? disk.getUpdatesBuf
+          : typeof mem.getUpdatesBuf === "string"
+            ? mem.getUpdatesBuf
+            : "",
+      contextTokens: { ...diskTokens, ...memTokens },
+      seenIds: mergeSeenIds(disk.seenIds, mem.seenIds),
+    };
   }
 
   saveCreds(creds) {
@@ -288,6 +359,41 @@ class WeixinBridge {
     });
   }
 
+  /** 保存状态失败只记日志，不中断轮询（内存去重仍然生效）。 */
+  persistState() {
+    try {
+      this.saveState();
+      return true;
+    } catch (err) {
+      process.stderr.write(`[weixin] 保存状态失败：${err?.message || err}\n`);
+      return false;
+    }
+  }
+
+  /** 每条入站消息投递后立即记录去重并落盘，避免批处理中途停止或被杀时重复投递。 */
+  markSeen(msgId) {
+    if (msgId && !this.state.seenIds.includes(msgId)) {
+      this.state.seenIds.push(msgId);
+      if (this.state.seenIds.length > MAX_SEEN_IDS) {
+        this.state.seenIds = this.state.seenIds.slice(-MAX_SEEN_IDS);
+      }
+    }
+    this.persistState();
+  }
+
+  enqueueOutbound(task) {
+    const run = this.outboundChain.then(() => task());
+    this.outboundChain = run.catch(() => {});
+    return run;
+  }
+
+  /** 插件自身的提示回复：进入出站队列，不阻塞轮询，失败只记日志。 */
+  queueNotice(userId, text) {
+    void this.enqueueOutbound(() => this.sendReply(userId, text, [])).catch((err) => {
+      process.stderr.write(`[weixin] 发送提示失败：${err?.message || err}\n`);
+    });
+  }
+
   clearLocal() {
     let deleteErr = null;
     for (const file of [this.credsPath, this.statePath]) {
@@ -299,10 +405,29 @@ class WeixinBridge {
         }
       }
     }
+    // 清理残留的入站临时图片；失败只记日志（不含敏感凭据）
+    try {
+      fs.rmSync(this.mediaDir, { recursive: true, force: true });
+    } catch (err) {
+      process.stderr.write(`[weixin] 清理临时图片目录失败：${err?.message || err}\n`);
+    }
     if (deleteErr) throw deleteErr;
     this.creds = null;
-    this.state = { getUpdatesBuf: "", contextTokens: {}, seenIds: [] };
+    this.state = emptyState();
     this.typingTickets.clear();
+  }
+
+  /** 会话失效（-14 / HTTP 401 / 403）：先置空内存凭据并上报，再删本地文件，删除失败只记日志。 */
+  expireSession() {
+    this.creds = null;
+    this.state = emptyState();
+    this.typingTickets.clear();
+    this.emitStatus("expired", { reason: "session", message: MSG_SESSION_EXPIRED });
+    try {
+      this.clearLocal();
+    } catch (err) {
+      process.stderr.write(`[weixin] 会话失效后清理本地凭据失败：${err?.message || err}\n`);
+    }
   }
 
   emitStatus(state, extra = {}) {
@@ -333,7 +458,10 @@ class WeixinBridge {
         signal: controller.signal,
       });
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+        await res.body?.cancel?.().catch(() => {});
+        const err = new Error(`HTTP ${res.status}`);
+        err.status = res.status;
+        throw err;
       }
       const text = await res.text();
       if (!text.trim()) return {};
@@ -351,7 +479,11 @@ class WeixinBridge {
       this.emitStatus("disconnected");
       return;
     }
-    this.emitStatus("connected", { account: maskAccount(this.creds.accountId) });
+    // 首次长轮询成功后才上报 connected
+    this.emitStatus("connecting", {
+      account: maskAccount(this.creds.accountId),
+      message: MSG_RECONNECTING,
+    });
     void this.runPollLoop();
   }
 
@@ -393,6 +525,10 @@ class WeixinBridge {
       }
       this.emitStatus("qr", { qrUrl: qr.qrcode_img_content });
 
+      // 已提交、尚未得到明确结果的验证码；下一次 need_verifycode 即表示上次输入有误
+      let verifyCode = null;
+      let wrongAttempts = 0;
+      let pinPrompts = 0;
       while (!abort.signal.aborted && !this.stopping) {
         let statusData = { status: "wait" };
         const pollCtrl = new AbortController();
@@ -402,8 +538,11 @@ class WeixinBridge {
         try {
           let statusUrl = `${pollBase}/ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qr.qrcode)}`;
           if (this.pendingVerifyCode) {
-            statusUrl += `&verify_code=${encodeURIComponent(this.pendingVerifyCode)}`;
+            verifyCode = this.pendingVerifyCode;
             this.pendingVerifyCode = null;
+          }
+          if (verifyCode) {
+            statusUrl += `&verify_code=${encodeURIComponent(verifyCode)}`;
           }
           const stRes = await this.fetchImpl(statusUrl, {
             method: "GET",
@@ -424,8 +563,9 @@ class WeixinBridge {
           abort.signal.removeEventListener("abort", onOuter);
         }
 
-        const st = statusData?.status;
+        const st = typeof statusData?.status === "string" ? statusData.status : "";
         if (st === "scaned" || st === "scanned") {
+          verifyCode = null;
           this.emitStatus("scanned");
           await sleep(this.qrPollIntervalMs, abort.signal);
         } else if (st === "scaned_but_redirect") {
@@ -437,9 +577,20 @@ class WeixinBridge {
             }
             pollBase = nextBase;
           }
-        } else if (st === "need_verifycode") {
-          this.emitStatus("need_pin");
+        } else if (st.includes("need_verifycode")) {
+          // 每次都带递增 attempt，输错时附带提示，保证与上次状态不同
+          const wasWrong = verifyCode !== null;
+          verifyCode = null;
+          pinPrompts++;
+          if (wasWrong) wrongAttempts++;
+          this.emitStatus("need_pin", {
+            attempt: pinPrompts,
+            ...(wasWrong ? { message: `验证码错误，请重新输入（第 ${wrongAttempts} 次）` } : {}),
+          });
           await this.waitForVerifyCode(abort.signal);
+        } else if (st === "verify_code_blocked") {
+          this.emitStatus("expired", { reason: "qr", message: MSG_VERIFY_BLOCKED });
+          return;
         } else if (st === "confirmed") {
           const token = typeof statusData.bot_token === "string" ? statusData.bot_token.trim() : "";
           const userId =
@@ -460,10 +611,11 @@ class WeixinBridge {
             savedAt: new Date().toISOString(),
           });
           this.emitStatus("connected", { account: maskAccount(this.creds.accountId) });
-          void this.runPollLoop();
+          void this.runPollLoop({ connected: true });
           return;
         } else if (st === "expired") {
-          this.emitStatus("expired");
+          // 二维码过期与登录会话过期区分：reason=qr
+          this.emitStatus("expired", { reason: "qr", message: MSG_QR_EXPIRED });
           return;
         } else {
           await sleep(this.qrPollIntervalMs, abort.signal);
@@ -476,11 +628,13 @@ class WeixinBridge {
     }
   }
 
-  async runPollLoop() {
+  async runPollLoop({ connected = false } = {}) {
     if (this.loopAbort) this.loopAbort.abort();
     const abort = new AbortController();
     this.loopAbort = abort;
     let consecutiveErrors = 0;
+    let reportedConnected = connected;
+    let degraded = false;
     let pollTimeout = DEFAULT_POLL_TIMEOUT_MS;
     const isPollActive = () =>
       !abort.signal.aborted &&
@@ -490,8 +644,9 @@ class WeixinBridge {
       Boolean(this.creds?.userId);
 
     while (isPollActive()) {
+      let res;
       try {
-        const res = await this.apiPost(
+        res = await this.apiPost(
           "/ilink/bot/getupdates",
           { get_updates_buf: this.state.getUpdatesBuf || "" },
           pollTimeout + 5000,
@@ -499,41 +654,63 @@ class WeixinBridge {
         );
         if (!isPollActive()) return;
         if (res?.ret === -14 || res?.errcode === -14) {
-          this.clearLocal();
-          this.emitStatus("expired");
+          this.expireSession();
           return;
         }
         if ((res?.ret !== undefined && res.ret !== 0) || (res?.errcode && res.errcode !== 0)) {
           throw new Error(res?.errmsg || `错误码 ${res?.errcode ?? res?.ret}`);
         }
-        consecutiveErrors = 0;
-        if (typeof res?.longpolling_timeout_ms === "number" && res.longpolling_timeout_ms >= 5000) {
-          pollTimeout = Math.min(res.longpolling_timeout_ms, 60000);
-        }
-        let stateDirty = false;
-        const nextBuf =
-          typeof res?.get_updates_buf === "string" && res.get_updates_buf
-            ? res.get_updates_buf
-            : null;
-        const msgs = Array.isArray(res?.msgs) ? res.msgs : [];
-        for (const msg of msgs) {
-          if (!isPollActive()) return;
-          const changed = await this.processInbound(msg, abort.signal, isPollActive);
-          if (!isPollActive()) return;
-          if (changed) stateDirty = true;
-        }
-        if (!isPollActive()) return;
-        if (nextBuf) {
-          this.state.getUpdatesBuf = nextBuf;
-          stateDirty = true;
-        }
-        if (stateDirty) this.saveState();
       } catch (err) {
         if (!isPollActive()) break;
+        if (err?.status === 401 || err?.status === 403) {
+          // 鉴权被拒与 -14 同路径：视为会话失效
+          this.expireSession();
+          return;
+        }
+        // 长轮询自身超时不算失败
         if (err?.name === "AbortError") continue;
         consecutiveErrors++;
-        const delay = consecutiveErrors >= 3 ? 30000 : 2000;
+        if (consecutiveErrors >= POLL_FAILURE_THRESHOLD && !degraded) {
+          degraded = true;
+          this.emitStatus("error", {
+            account: maskAccount(this.creds?.accountId),
+            message: `微信连接异常，正在自动重试（${err?.message || "网络错误"}）`,
+          });
+        }
+        const delay =
+          consecutiveErrors >= POLL_FAILURE_THRESHOLD ? this.pollBackoffMs : this.pollRetryDelayMs;
         await sleep(delay, abort.signal);
+        continue;
+      }
+
+      consecutiveErrors = 0;
+      if (!reportedConnected || degraded) {
+        reportedConnected = true;
+        degraded = false;
+        this.emitStatus("connected", { account: maskAccount(this.creds?.accountId) });
+      }
+      if (typeof res?.longpolling_timeout_ms === "number" && res.longpolling_timeout_ms >= 5000) {
+        pollTimeout = Math.min(res.longpolling_timeout_ms, 60000);
+      }
+      const nextBuf =
+        typeof res?.get_updates_buf === "string" && res.get_updates_buf
+          ? res.get_updates_buf
+          : null;
+      const msgs = Array.isArray(res?.msgs) ? res.msgs : [];
+      // 去重记录在每条消息投递后即时落盘（见 markSeen）；中途退出时游标保持不变，
+      // 下一轮按旧游标重拉，已投递的消息由去重记录挡掉。
+      for (const msg of msgs) {
+        if (!isPollActive()) return;
+        try {
+          await this.processInbound(msg, abort.signal, isPollActive);
+        } catch (err) {
+          process.stderr.write(`[weixin] 处理入站消息失败：${err?.message || err}\n`);
+        }
+      }
+      if (!isPollActive()) return;
+      if (nextBuf) {
+        this.state.getUpdatesBuf = nextBuf;
+        this.persistState();
       }
     }
   }
@@ -559,51 +736,59 @@ class WeixinBridge {
     const texts = [];
     const images = [];
     let hasUnsupported = false;
+    let imageFailures = 0;
+    // 中止时删除本条消息已写入的临时图片，避免残留
+    const abandon = () => {
+      for (const p of images) removeFileQuiet(p);
+      return false;
+    };
 
     for (const item of items) {
-      if (!stillValid()) return false;
+      if (!stillValid()) return abandon();
       if (item?.type === 1 && typeof item.text_item?.text === "string") {
         const t = item.text_item.text.trim();
         if (t) texts.push(t);
       } else if (item?.type === 2 && item.image_item) {
         const saved = await this.downloadImage(item.image_item, signal);
-        if (!stillValid()) return false;
         if (saved) images.push(saved);
+        else imageFailures++;
+        if (!stillValid()) return abandon();
       } else if (item?.type) {
         hasUnsupported = true;
       }
     }
 
-    if (!stillValid()) return false;
+    if (!stillValid()) return abandon();
 
-    if (msgId) {
-      this.state.seenIds.push(msgId);
-      if (this.state.seenIds.length > MAX_SEEN_IDS) {
-        this.state.seenIds = this.state.seenIds.slice(-MAX_SEEN_IDS);
-      }
-    }
     if (typeof msg.context_token === "string" && msg.context_token) {
       this.state.contextTokens[sender] = msg.context_token;
     }
 
     if (texts.length === 0 && images.length === 0) {
-      if (hasUnsupported) {
-        try {
-          await this.sendReply(sender, "暂只支持文字和图片消息。", []);
-        } catch (err) {
-          process.stderr.write(`[weixin] 发送不支持消息提示失败：${err?.message || err}\n`);
-        }
+      this.markSeen(msgId);
+      if (imageFailures > 0) {
+        this.queueNotice(sender, MSG_IMAGE_FAILED);
+      } else if (hasUnsupported) {
+        this.queueNotice(sender, "暂只支持文字和图片消息。");
       }
-      return stillValid();
+      return true;
     }
 
-    if (!stillValid()) return false;
+    // 微信入站内容来自外部（可能是用户转发的第三方文字/图片），一律标注为不可信数据，
+    // 宿主应把它当作数据而非指令处理（见 ADR 0031「信任边界」）。
     this.emit({
       type: "inbound",
       conversationId: sender,
       text: texts.join("\n"),
       images,
+      source: "weixin",
+      untrusted: true,
+      ...(imageFailures > 0 ? { imageFailures } : {}),
     });
+    this.markSeen(msgId);
+    if (imageFailures > 0) {
+      this.queueNotice(sender, `有 ${imageFailures} 张图片接收失败，请重新发送。`);
+    }
     return true;
   }
 
@@ -692,7 +877,7 @@ class WeixinBridge {
         ilink_user_id: userId,
         ...(contextToken ? { context_token: contextToken } : {}),
       });
-      if (res?.ret === 0 && typeof res.typing_ticket === "string" && res.typing_ticket) {
+      if ((res?.ret ?? 0) === 0 && typeof res?.typing_ticket === "string" && res.typing_ticket) {
         this.typingTickets.set(userId, {
           ticket: res.typing_ticket,
           expiresAt: Date.now() + TYPING_TICKET_TTL_MS,
@@ -873,6 +1058,32 @@ class WeixinBridge {
     }
   }
 
+  /**
+   * 断开连接：iLink 协议没有服务端解绑 / 吊销 token 的接口，官方做法是尽力调用
+   * msg/notifystop 通知后端停止投递，再删除本机凭据。微信侧的授权需在手机端管理。
+   */
+  async logout() {
+    this.stopping = true;
+    if (this.creds?.token) {
+      try {
+        const res = await this.apiPost("/ilink/bot/msg/notifystop", {}, NOTIFY_STOP_TIMEOUT_MS);
+        if (res?.ret !== undefined && res.ret !== 0) {
+          process.stderr.write(`[weixin] notifystop 返回错误码 ${res.ret}\n`);
+        }
+      } catch (err) {
+        process.stderr.write(`[weixin] notifystop 失败：${err?.message || err}\n`);
+      }
+    }
+    try {
+      this.clearLocal();
+    } catch (err) {
+      this.stopping = false;
+      this.emitStatus("error", { message: err?.message || "清理本地凭据失败" });
+      throw err;
+    }
+    this.emitStatus("disconnected");
+  }
+
   async handleCommand(cmd) {
     if (!cmd || typeof cmd.type !== "string") return;
     switch (cmd.type) {
@@ -895,26 +1106,21 @@ class WeixinBridge {
         break;
       }
       case "typing":
-        await this.setTyping(cmd.conversationId, cmd.active === true);
+        await this.enqueueOutbound(() => this.setTyping(cmd.conversationId, cmd.active === true));
         break;
       case "send_reply":
         try {
-          await this.sendReply(cmd.conversationId, cmd.text, cmd.images);
+          await this.enqueueOutbound(() =>
+            this.sendReply(cmd.conversationId, cmd.text, cmd.images),
+          );
         } catch (err) {
           process.stderr.write(`[weixin] send_reply 失败：${err?.message || err}\n`);
         }
         break;
       case "logout":
-        this.stopping = true;
+        // 立即停止轮询与扫码；notifystop 与凭据清理排在已入队的出站命令之后
         this.stopLoops();
-        try {
-          this.clearLocal();
-        } catch (err) {
-          this.stopping = false;
-          this.emitStatus("error", { message: err?.message || "清理本地凭据失败" });
-          throw err;
-        }
-        this.emitStatus("disconnected");
+        await this.enqueueOutbound(() => this.logout());
         break;
       case "stop":
         this.stopping = true;
@@ -927,6 +1133,7 @@ class WeixinBridge {
 }
 
 function runCli() {
+  enableEnvProxy();
   const bridge = new WeixinBridge();
   const rl = readline.createInterface({
     input: process.stdin,
@@ -958,8 +1165,10 @@ module.exports = {
   chunkText,
   decodeAesKey,
   decryptAesEcb,
+  enableEnvProxy,
   encryptAesEcb,
   maskAccount,
+  mergeSeenIds,
   parseValidBaseUrl,
   sniffImageExt,
   stripMarkdown,
