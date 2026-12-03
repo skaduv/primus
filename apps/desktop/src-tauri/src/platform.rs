@@ -96,13 +96,66 @@ pub(crate) fn user_dir_dacl_is_expected(protected: bool, aces: Option<&[AceSumma
 /// `INHERITED_ACE`（winnt.h）：从上级继承来的 ACE。
 const ACE_FLAG_INHERITED: u8 = 0x10;
 
-/// 子树继承校验用的 ACE 摘要：类型、标志与受托人 SID 的原始字节（允许 / 拒绝以外的类型 SID 为空）。
+/// 子树继承校验用的 ACE 摘要：类型、标志、访问掩码与受托人 SID 的原始字节（允许 / 拒绝以外的类型掩码为 0、SID 为空）。
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AceEntry {
     pub ace_type: u8,
     pub flags: u8,
+    pub mask: u32,
     pub sid: Vec<u8>,
+}
+
+/// `OBJECT_INHERIT_ACE`：继承到子文件（子目录上只留仅继承副本）
+const ACE_FLAG_OBJECT_INHERIT: u8 = 0x01;
+/// `CONTAINER_INHERIT_ACE`：继承到子目录
+const ACE_FLAG_CONTAINER_INHERIT: u8 = 0x02;
+/// `NO_PROPAGATE_INHERIT_ACE`：只继承一层
+const ACE_FLAG_NO_PROPAGATE: u8 = 0x04;
+/// `INHERIT_ONLY_ACE`：仅继承，不作用于本对象
+const ACE_FLAG_INHERIT_ONLY: u8 = 0x08;
+
+/// 按文件对象的通用映射（`GENERIC_READ` → `FILE_GENERIC_READ` 等）把通用权限位换成具体权限；
+/// 继承到子项的有效 ACE 由系统做同样的映射，仅继承副本保留通用位，两边都映射后才能比较。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn map_generic_file(mask: u32) -> u32 {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_EXECUTE: u32 = 0x2000_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const FILE_GENERIC_READ: u32 = 0x0012_0089;
+    const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+    const FILE_GENERIC_EXECUTE: u32 = 0x0012_00A0;
+    let mut out = mask & !(GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | GENERIC_ALL);
+    if mask & GENERIC_READ != 0 {
+        out |= FILE_GENERIC_READ;
+    }
+    if mask & GENERIC_WRITE != 0 {
+        out |= FILE_GENERIC_WRITE;
+    }
+    if mask & GENERIC_EXECUTE != 0 {
+        out |= FILE_GENERIC_EXECUTE;
+    }
+    if mask & GENERIC_ALL != 0 {
+        out |= MASK_FILE_ALL_ACCESS;
+    }
+    out
+}
+
+/// 上级的可继承 ACE `p` 按继承规则能否落到这一类子项上，成为子项的继承 ACE `c`（不看 SID 与掩码）：
+/// - 子文件：只有带 OI 的上级 ACE 会继承到文件（只带 CI 的不会）；
+/// - 子目录：带 CI 的上级 ACE 继承为子目录的 ACE；只带 OI（且没有 NO_PROPAGATE）的只在子目录上留下仅继承副本，
+///   不作用于子目录本身，所以子目录上的有效 ACE 不能由它解释。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn inherits_to(p: &AceEntry, c: &AceEntry, child_is_dir: bool) -> bool {
+    if child_is_dir {
+        p.flags & ACE_FLAG_CONTAINER_INHERIT != 0
+            || (p.flags & ACE_FLAG_OBJECT_INHERIT != 0
+                && p.flags & ACE_FLAG_NO_PROPAGATE == 0
+                && c.flags & ACE_FLAG_INHERIT_ONLY != 0)
+    } else {
+        p.flags & ACE_FLAG_OBJECT_INHERIT != 0
+    }
 }
 
 /// CREATOR OWNER / CREATOR GROUP / CREATOR OWNER SERVER / CREATOR GROUP SERVER（S-1-3-0 ~ S-1-3-3）
@@ -127,8 +180,9 @@ const ACE_TYPE_DENIED: u8 = 1;
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const ADMINISTRATORS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
 
-/// `users/<SID>` 子树里一个未受保护（继承上级）的子项，继承来的 ACE 是否都能由其上级目录的可继承 ACE 解释
-/// （类型与受托人 SID 相同；掩码会因通用权限映射与仅继承拆分而不同，不比）。不能解释的就是同卷移入时保留下来的
+/// `users/<SID>` 子树里一个未受保护（继承上级）的子项，继承来的 ACE 是否都能由其上级目录的可继承 ACE 解释：
+/// 类型与受托人 SID 相同、按子项类型（文件 / 目录，见 [`inherits_to`]）确实会继承下来、且按通用映射后
+/// 子项的访问掩码不超出上级（同 SID 的只读 ACE 解释不了完全控制）。不能解释的就是同卷移入时保留下来的
 /// 过期继承 ACE（Windows 同卷移动保留原权限，例如原位置给 Users / Everyone 的权限）：根 DACL 仍然匹配，
 /// 需要在根上重设受保护 DACL、向子树重新传播来清除。显式 ACE（用户或其他程序自行添加的）不在此列，
 /// 与重设时的传播行为一致（传播不覆盖显式 ACE，其下级照常继承它们）。
@@ -140,6 +194,7 @@ const ADMINISTRATORS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20,
 pub(crate) fn inherited_aces_explained(
     parent: &[AceEntry],
     child: Option<&[AceEntry]>,
+    child_is_dir: bool,
     owner: &[u8],
     group: &[u8],
 ) -> bool {
@@ -155,8 +210,11 @@ pub(crate) fn inherited_aces_explained(
         .filter(|c| c.flags & ACE_FLAG_INHERITED != 0)
         .filter(|c| c.ace_type != ACE_TYPE_DENIED && c.sid != ADMINISTRATORS_SID)
         .all(|c| {
+            let granted = map_generic_file(c.mask);
             inheritable.iter().any(|p| {
                 p.ace_type == c.ace_type
+                    && inherits_to(p, c, child_is_dir)
+                    && granted & !map_generic_file(p.mask) == 0
                     && (p.sid == c.sid
                         || creator_target(&p.sid, owner, group)
                             .is_some_and(|t| !t.is_empty() && t == c.sid.as_slice()))
@@ -1139,6 +1197,7 @@ mod windows_impl {
             if !super::inherited_aces_explained(
                 parent,
                 child.aces.as_deref(),
+                meta.is_dir(),
                 &child.owner,
                 &child.group,
             ) {
@@ -1213,7 +1272,7 @@ mod windows_impl {
         unsafe { std::slice::from_raw_parts(sid as *const u8, len) }.to_vec()
     }
 
-    /// DACL 中各 ACE 的类型、标志与 SID；NULL DACL（任何人完全访问，不同于空 DACL）返回 `None`
+    /// DACL 中各 ACE 的类型、标志、掩码与 SID；NULL DACL（任何人完全访问，不同于空 DACL）返回 `None`
     fn ace_entries(dacl: *mut ACL) -> io::Result<Option<Vec<super::AceEntry>>> {
         if dacl.is_null() {
             return Ok(None);
@@ -1229,20 +1288,24 @@ mod windows_impl {
             }
             // SAFETY: GetAce 返回指向 ACE 的有效指针，开头为 ACE_HEADER
             let header = unsafe { *(ace as *const ACE_HEADER) };
-            let sid = if matches!(
+            let (mask, sid) = if matches!(
                 header.AceType,
                 ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE
             ) {
                 // 允许与拒绝 ACE 布局相同：Header、Mask，SID 从 SidStart 开始
                 let allowed = ace as *const ACCESS_ALLOWED_ACE;
                 // SAFETY: 见上
-                sid_bytes(unsafe { std::ptr::addr_of!((*allowed).SidStart) as PSID })
+                let mask = unsafe { (*allowed).Mask };
+                // SAFETY: 见上
+                let sid = sid_bytes(unsafe { std::ptr::addr_of!((*allowed).SidStart) as PSID });
+                (mask, sid)
             } else {
-                Vec::new()
+                (0, Vec::new())
             };
             aces.push(super::AceEntry {
                 ace_type: header.AceType,
                 flags: header.AceFlags,
+                mask,
                 sid,
             });
         }
@@ -2024,9 +2087,14 @@ mod tests {
     }
 
     fn entry(ace_type: u8, flags: u8, sid: &[u8]) -> AceEntry {
+        entry_mask(ace_type, flags, MASK_FILE_ALL_ACCESS, sid)
+    }
+
+    fn entry_mask(ace_type: u8, flags: u8, mask: u32, sid: &[u8]) -> AceEntry {
         AceEntry {
             ace_type,
             flags,
+            mask,
             sid: sid.to_vec(),
         }
     }
@@ -2039,8 +2107,10 @@ mod tests {
         let users = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 2, 0, 0];
         // 子项所有者为当前用户；主要组示意
         let group = [1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 2, 0, 0];
+        // 子项 ACE 带继承标志的是目录，否则是文件
         let ok = |parent: &[AceEntry], child: &[AceEntry]| {
-            inherited_aces_explained(parent, Some(child), &user, &group)
+            let is_dir = child.iter().any(|c| c.flags & ACE_FLAGS_INHERITABLE != 0);
+            inherited_aces_explained(parent, Some(child), is_dir, &user, &group)
         };
         let root = [
             entry(0, ACE_FLAGS_INHERITABLE, &user),
@@ -2090,7 +2160,7 @@ mod tests {
         let no_inherit = [entry(0, 0, &users)];
         assert!(!ok(&no_inherit, &[entry(0, ACE_FLAG_INHERITED, &users)]));
         // NULL DACL（任何人完全访问）一定要重设
-        assert!(!inherited_aces_explained(&root, None, &user, &group));
+        assert!(!inherited_aces_explained(&root, None, false, &user, &group));
         // 上级有 CREATOR OWNER（S-1-3-0）：只解释子项实际所有者与仅继承副本，不放行其他主体
         let creator_owner = [1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0];
         let creator = [
@@ -2126,6 +2196,117 @@ mod tests {
             creator_target(&[1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0], &user, &group),
             None
         );
+    }
+
+    /// Users（S-1-5-32-545）、当前用户与主要组（示意）
+    const T_USERS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 2, 0, 0];
+    const T_USER: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 7, 0, 0, 0];
+    const T_GROUP: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 2, 0, 0];
+
+    fn dir_ok(parent: &[AceEntry], child: &[AceEntry]) -> bool {
+        inherited_aces_explained(parent, Some(child), true, &T_USER, &T_GROUP)
+    }
+
+    fn file_ok(parent: &[AceEntry], child: &[AceEntry]) -> bool {
+        inherited_aces_explained(parent, Some(child), false, &T_USER, &T_GROUP)
+    }
+
+    #[test]
+    fn subtree_inheritance_respects_target_type() {
+        let users = T_USERS;
+        // 上级只有 CI（只继承到子目录）的 Users ACE：解释不了文件上的继承 ACE，直接子目录照常
+        let ci_only = [entry(0, ACE_FLAG_CONTAINER_INHERIT, &users)];
+        assert!(!file_ok(&ci_only, &[entry(0, ACE_FLAG_INHERITED, &users)]));
+        assert!(dir_ok(
+            &ci_only,
+            &[entry(
+                0,
+                ACE_FLAG_CONTAINER_INHERIT | ACE_FLAG_INHERITED,
+                &users
+            )]
+        ));
+        // 上级只有 OI：继承到文件；子目录上只能是仅继承副本，不能是有效 ACE
+        let oi_only = [entry(0, ACE_FLAG_OBJECT_INHERIT, &users)];
+        assert!(file_ok(&oi_only, &[entry(0, ACE_FLAG_INHERITED, &users)]));
+        assert!(dir_ok(
+            &oi_only,
+            &[entry(
+                0,
+                ACE_FLAG_OBJECT_INHERIT | ACE_FLAG_INHERIT_ONLY | ACE_FLAG_INHERITED,
+                &users
+            )]
+        ));
+        assert!(!dir_ok(&oi_only, &[entry(0, ACE_FLAG_INHERITED, &users)]));
+        // OI + NO_PROPAGATE 不到子目录
+        let oi_np = [entry(
+            0,
+            ACE_FLAG_OBJECT_INHERIT | ACE_FLAG_NO_PROPAGATE,
+            &users,
+        )];
+        assert!(!dir_ok(
+            &oi_np,
+            &[entry(
+                0,
+                ACE_FLAG_OBJECT_INHERIT | ACE_FLAG_INHERIT_ONLY | ACE_FLAG_INHERITED,
+                &users
+            )]
+        ));
+    }
+
+    #[test]
+    fn subtree_inheritance_compares_masks() {
+        const READ_EXECUTE: u32 = 0x0012_0089 | 0x0012_00A0;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        let users = T_USERS;
+        let parent_ro = [entry_mask(0, ACE_FLAGS_INHERITABLE, READ_EXECUTE, &users)];
+        // 父只读、子完全控制：同 SID 也解释不了
+        assert!(!file_ok(
+            &parent_ro,
+            &[entry_mask(
+                0,
+                ACE_FLAG_INHERITED,
+                MASK_FILE_ALL_ACCESS,
+                &users
+            )]
+        ));
+        // 父子都只读、子更窄：正常
+        assert!(file_ok(
+            &parent_ro,
+            &[entry_mask(0, ACE_FLAG_INHERITED, READ_EXECUTE, &users)]
+        ));
+        assert!(file_ok(
+            &parent_ro,
+            &[entry_mask(0, ACE_FLAG_INHERITED, 0x0012_0089, &users)]
+        ));
+        // 通用权限：父 GENERIC_READ 继承成 FILE_GENERIC_READ（有效 ACE），仅继承副本保留通用位
+        let parent_gr = [entry_mask(0, ACE_FLAGS_INHERITABLE, GENERIC_READ, &users)];
+        assert!(file_ok(
+            &parent_gr,
+            &[entry_mask(0, ACE_FLAG_INHERITED, 0x0012_0089, &users)]
+        ));
+        assert!(dir_ok(
+            &parent_gr,
+            &[
+                entry_mask(0, ACE_FLAG_INHERITED, 0x0012_0089, &users),
+                entry_mask(
+                    0,
+                    ACE_FLAGS_INHERITABLE | ACE_FLAG_INHERIT_ONLY | ACE_FLAG_INHERITED,
+                    GENERIC_READ,
+                    &users
+                ),
+            ]
+        ));
+        // 仅继承副本带 GENERIC_ALL 而上级只读：放宽了下级的继承，要重设
+        assert!(!dir_ok(
+            &parent_ro,
+            &[entry_mask(
+                0,
+                ACE_FLAGS_INHERITABLE | ACE_FLAG_INHERIT_ONLY | ACE_FLAG_INHERITED,
+                GENERIC_ALL,
+                &users
+            )]
+        ));
     }
 
     #[test]

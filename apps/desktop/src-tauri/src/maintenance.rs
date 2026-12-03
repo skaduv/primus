@@ -280,6 +280,7 @@ fn prune_repo(git: &dyn GitRunner, repo: &Path) -> bool {
 /// 挂到临时引用 `refs/primus-maintenance/<n>`；维护结束（含出错）时删掉。之后才进入会话索引的条目要么是新哈希的
 /// （刚写入或刷新了时间，受宽限期保护），要么来自引用可达的 head（`read-tree`），都不会被这次维护删掉。
 /// 已经缺对象的会话索引写不出树：不挂（挂上缺对象的树会让 gc 打包时读不到对象而每次失败），扩展下次快照时自行重建。
+/// 复制会话索引失败（不是会话刚被删除）时整次维护跳过：不能确认它缺对象，不能把它当作缺对象放弃保护。
 struct IndexRoots<'a> {
     git: &'a dyn GitRunner,
     repo: &'a Path,
@@ -313,15 +314,24 @@ impl<'a> IndexRoots<'a> {
             if !is_index {
                 continue;
             }
-            let tree = copy_file(&path, &copy)
-                .and_then(|()| git.output(repo, &["write-tree"], Some(&copy)));
-            let _ = fs::remove_file(&copy);
-            let tree = match tree {
-                Ok(tree) => tree,
-                Err(e) if e.kind() == io::ErrorKind::NotFound && !path.exists() => {
+            // 复制失败（磁盘满、无权写副本等）与“写不出树”分开：前者不能说明索引缺对象，
+            // 跳过它会让健康索引独有的旧对象失去保护，本次不维护
+            if let Err(e) = copy_file(&path, &copy) {
+                let _ = fs::remove_file(&copy);
+                if e.kind() == io::ErrorKind::NotFound && !path.exists() {
                     // 会话刚被删除，索引已不在
                     continue;
                 }
+                eprintln!(
+                    "[maintenance] 无法复制会话索引 {}，本次跳过：{e}",
+                    path.display()
+                );
+                return None;
+            }
+            let tree = git.output(repo, &["write-tree"], Some(&copy));
+            let _ = fs::remove_file(&copy);
+            let tree = match tree {
+                Ok(tree) => tree,
                 Err(e) => {
                     eprintln!(
                         "[maintenance] {} 写不出树（可能已缺对象），不保留它引用的对象：{e}",
@@ -703,6 +713,28 @@ mod tests {
             .filter(|c| c.contains(" gc "))
             .count();
         assert_eq!(gcs, 2);
+    }
+
+    #[test]
+    fn index_copy_failure_skips_maintenance() {
+        let tmp = TempDir::new("copyfail");
+        let repo = bare_repo(&tmp.0, "r");
+        fs::create_dir_all(repo.join("primus-index")).unwrap();
+        fs::write(repo.join("primus-index/s1"), b"idx").unwrap();
+        // 副本路径被目录占住：写副本失败（示意磁盘满等），不是索引缺对象
+        fs::create_dir_all(repo.join(INDEX_COPY)).unwrap();
+        let git = FakeGit::default();
+        assert!(!prune_repo(&git, &repo));
+        assert!(
+            !git.calls.borrow().iter().any(|c| c.starts_with("prune")),
+            "复制失败时不 prune"
+        );
+        assert!(!gc_repo(
+            &git,
+            &repo,
+            later(REPO_IDLE + Duration::from_secs(1))
+        ));
+        assert!(!git.calls.borrow().iter().any(|c| c.contains(" gc ")));
     }
 
     #[test]
