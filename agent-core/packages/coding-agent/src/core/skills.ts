@@ -375,10 +375,13 @@ export function formatSkillsForPrompt(skills: Skill[], fileReadTool: "read" | "b
 		"<available_skills>",
 	];
 
+	const neutralizeTags = (s: string) => s.replace(/</g, "＜").replace(/>/g, "＞");
+
 	for (const skill of visibleSkills) {
-		const description = skill.description.replace(/\r?\n/g, " ").trim();
-		const location = skill.filePath.replace(/\\/g, "/");
-		lines.push(`- \`${skill.name}\`: ${description} (\`${location}\`)`);
+		const name = neutralizeTags(skill.name);
+		const description = neutralizeTags(skill.description.replace(/\r?\n/g, " ").trim());
+		const location = neutralizeTags(skill.filePath.replace(/\\/g, "/"));
+		lines.push(`- \`${name}\`: ${description} (\`${location}\`)`);
 	}
 
 	lines.push("</available_skills>");

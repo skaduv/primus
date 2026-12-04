@@ -124,7 +124,7 @@
 ### 4.2 系统提示词 `<rules>` 精简与 `<skills>` 强制加载规则（2026-12-03）
 - `packages/coding-agent/src/core/system-prompt.ts`：`buildRules` 按已启用工具子集合并输出一条精简的文件操作规则（`Use read to examine files instead of shell commands; use edit for targeted changes and write only for new files or full rewrites.`），并统一规则句末标点。
 - `packages/coding-agent/src/core/tools/{read,bash,powershell,edit,write}.ts`：清空各自冗余的 `guidelines`（由 `buildRules` 统一输出精简合并版，避免全局 `<rules>` 膨胀）。
-- `packages/coding-agent/src/core/skills.ts`：`formatSkillsForPrompt` 将 `<available_skills>` 压缩为单行列表（`- \`name\`: description (\`path\`)`，路径统一 `/`），并补充四条强制加载规则（行动前先读 `SKILL.md`、全部加载适用技能、禁止凭摘要臆测、已展开则不重复读取）；移除不再使用的 `escapeXml`。
+- `packages/coding-agent/src/core/skills.ts`：`formatSkillsForPrompt` 将 `<available_skills>` 压缩为单行列表（`- \`name\`: description (\`path\`)`，路径统一 `/`），对名称、描述与路径中的 `<`/`>` 做全角中和以防提前闭合 `<available_skills>`，并补充四条强制加载规则（行动前先读 `SKILL.md`、全部加载适用技能、禁止凭摘要臆测、已展开则不重复读取）；移除不再使用的 `escapeXml`。
 - 测试在仓库根 `scripts/core-system-prompt.test.ts`。
 
 ---
