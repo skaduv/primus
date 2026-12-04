@@ -481,7 +481,7 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
         return candidate;
       }
     }
-    return MOCK_THINKING_LEVELS[MOCK_THINKING_LEVELS.length - 1];
+    return MOCK_THINKING_LEVELS[MOCK_THINKING_LEVELS.length - 1] ?? "max";
   };
   let subagentSettings: SubagentSettings = {
     thinking: "low",
