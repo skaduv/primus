@@ -40,26 +40,31 @@ import { rowClass, separatorClass } from "./composer-menus";
 const t = strings.chat.model;
 
 /** 会话打开前（还不知道模型支持哪些档位）对推理模型显示的思考强度 */
-export const DEFAULT_THINKING_LEVELS: ThinkingLevel[] = ["off", "low", "medium", "high", "xhigh"];
+export const DEFAULT_THINKING_LEVELS: ThinkingLevel[] = ["low", "high", "xhigh", "max"];
 
 /** 全部思考档位，由低到高 */
 const LEVEL_ORDER: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/** 把想要的强度夹到模型支持的档位里（与 Core 一致：取不超过它的最高档；都更高时取最低档） */
+/** 把想要的强度夹到模型支持的档位里（与 Core 一致：优先取不低于它的最低档；都更低时取最高档） */
 export function clampLevel(level: string, levels: readonly string[]): string {
   if (levels.includes(level)) return level;
   const rank = LEVEL_ORDER.indexOf(level as ThinkingLevel);
-  let best: string | undefined;
+  if (rank < 0) return levels[0] ?? level;
+  let higher: string | undefined;
+  let lower: string | undefined;
   for (const l of levels) {
     const r = LEVEL_ORDER.indexOf(l as ThinkingLevel);
-    if (
-      r >= 0 &&
-      r <= rank &&
-      (best === undefined || r > LEVEL_ORDER.indexOf(best as ThinkingLevel))
-    )
-      best = l;
+    if (r < 0) continue;
+    if (r >= rank && (higher === undefined || r < LEVEL_ORDER.indexOf(higher as ThinkingLevel))) {
+      higher = l;
+    } else if (
+      r < rank &&
+      (lower === undefined || r > LEVEL_ORDER.indexOf(lower as ThinkingLevel))
+    ) {
+      lower = l;
+    }
   }
-  return best ?? levels[0] ?? level;
+  return higher ?? lower ?? levels[0] ?? level;
 }
 
 /** 思考滑杆拇指宽度（px）；刻度与填充都按“拇指中心可达范围”排布 */

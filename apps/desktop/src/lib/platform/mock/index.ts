@@ -468,6 +468,21 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
   /** 联网设置（浏览器预览只存在内存里） */
   const webSettings = { enabled: true };
   const memorySettings = { enabled: true };
+  const MOCK_THINKING_LEVELS = ["low", "high", "xhigh", "max"] as const;
+  const THINKING_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+  const clampMockThinking = (level: string, reasoning: boolean): string => {
+    if (!reasoning) return "off";
+    if ((MOCK_THINKING_LEVELS as readonly string[]).includes(level)) return level;
+    const rank = THINKING_ORDER.indexOf(level as (typeof THINKING_ORDER)[number]);
+    if (rank < 0) return MOCK_THINKING_LEVELS[0];
+    for (let i = rank; i < THINKING_ORDER.length; i++) {
+      const candidate = THINKING_ORDER[i];
+      if (candidate && (MOCK_THINKING_LEVELS as readonly string[]).includes(candidate)) {
+        return candidate;
+      }
+    }
+    return MOCK_THINKING_LEVELS[MOCK_THINKING_LEVELS.length - 1];
+  };
   let subagentSettings: SubagentSettings = {
     thinking: "low",
     maxConcurrency: 3,
@@ -1059,12 +1074,12 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
           return;
         }
         s.model = key;
-        if (!found.reasoning) s.thinkingLevel = "off";
+        s.thinkingLevel = clampMockThinking(s.thinkingLevel, found.reasoning);
         emit(s, respond(cmd, mockModel(key, found)));
         return;
       }
       case "set_thinking_level":
-        s.thinkingLevel = findModel(s.model)?.reasoning ? cmd.level : "off";
+        s.thinkingLevel = clampMockThinking(cmd.level, Boolean(findModel(s.model)?.reasoning));
         emit(s, respond(cmd));
         return;
       case "get_available_models":
@@ -1074,9 +1089,7 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
         emit(
           s,
           respond(cmd, {
-            levels: findModel(s.model)?.reasoning
-              ? ["off", "low", "medium", "high", "xhigh"]
-              : ["off"],
+            levels: findModel(s.model)?.reasoning ? [...MOCK_THINKING_LEVELS] : ["off"],
           }),
         );
         return;
@@ -1285,7 +1298,9 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
         Math.min(hi, Math.max(lo, Math.round(v)));
       subagentSettings = {
         ...(next.model?.includes("/") ? { model: next.model.trim() } : {}),
-        thinking: next.thinking,
+        thinking: (MOCK_THINKING_LEVELS as readonly string[]).includes(next.thinking)
+          ? next.thinking
+          : "low",
         maxConcurrency: clamp(next.maxConcurrency, 1, 3),
         timeoutMinutes: clamp(next.timeoutMinutes, 1, 120),
         maxTurns: clamp(next.maxTurns, 5, 200),
@@ -1385,7 +1400,7 @@ export function createMockPlatform(options: MockOptions = {}): Platform {
         delivered: [],
         aborting: false,
         model: modelsInfo().defaultModel ?? "",
-        thinkingLevel: "medium",
+        thinkingLevel: "high",
         autoCompaction: true,
         compacted: false,
         steering: [],

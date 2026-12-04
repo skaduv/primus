@@ -14,7 +14,7 @@ const FILE_NAME: &str = "subagent.json";
 
 /// 每个会话同时运行的子 Agent 上限（与扩展的 SUBAGENT_MAX_CONCURRENCY 一致）。
 pub(crate) const MAX_CONCURRENCY: u32 = 3;
-const THINKING: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const THINKING: [&str; 4] = ["low", "high", "xhigh", "max"];
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -131,7 +131,7 @@ mod tests {
             })
         );
 
-        // 缺字段用默认，无效值夹取，坏文件退回默认
+        // 缺字段用默认，无效值（含已移除的 off / minimal / medium）夹取，坏文件退回默认
         fs::write(
             &file,
             br#"{"thinking":"bogus","model":"nomodel","maxTurns":3}"#,
@@ -141,6 +141,10 @@ mod tests {
         assert_eq!(s.thinking, "low");
         assert_eq!(s.model, None);
         assert_eq!(s.max_turns, 5);
+        for legacy in ["off", "minimal", "medium"] {
+            fs::write(&file, format!(r#"{{"thinking":"{legacy}"}}"#)).unwrap();
+            assert_eq!(SubagentSettings::load(&file).unwrap().thinking, "low");
+        }
         fs::write(&file, b"{not json").unwrap();
         assert_eq!(
             SubagentSettings::load(&file).unwrap(),

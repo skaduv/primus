@@ -62,6 +62,19 @@ pub(crate) fn models_json(
     })
 }
 
+/// 推理模型统一的思考档位映射：全局固定为 low / high / xhigh / max（禁用 off / minimal / medium）。
+fn reasoning_thinking_level_map() -> Value {
+    json!({
+        "off": Value::Null,
+        "minimal": Value::Null,
+        "low": "low",
+        "medium": Value::Null,
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max",
+    })
+}
+
 /// 由渠道生成 Core 的 `models.json` 内容与模型摘要：`endpoint` 返回 `Some((baseUrl, apiKey))` 时收录该渠道。
 fn models_json_with_endpoint(
     store: &ProviderStore,
@@ -96,6 +109,9 @@ fn models_json_with_endpoint(
                 entry.insert("id".into(), Value::String(m.id.clone()));
                 entry.insert("name".into(), Value::String(m.name.clone()));
                 entry.insert("reasoning".into(), Value::Bool(m.reasoning));
+                if m.reasoning {
+                    entry.insert("thinkingLevelMap".into(), reasoning_thinking_level_map());
+                }
                 entry.insert("input".into(), json!(m.input));
                 entry.insert("contextWindow".into(), json!(m.context_window));
                 entry.insert("maxTokens".into(), json!(m.max_tokens));
@@ -1108,11 +1124,25 @@ mod tests {
         assert_eq!(v["providers"]["gw-a"]["api"], "anthropic-messages");
         assert_eq!(v["providers"]["gw-a"]["baseUrl"], "https://gw-a.example/v1");
         let m0 = &v["providers"]["gw-a"]["models"][0];
+        let m1 = &v["providers"]["gw-a"]["models"][1];
         assert_eq!(m0["input"], json!(["text", "image"]));
         assert_eq!(
             (m0["reasoning"].as_bool(), m0["maxTokens"].as_u64()),
             (Some(true), Some(32_000))
         );
+        assert_eq!(
+            m0["thinkingLevelMap"],
+            json!({
+                "off": null,
+                "minimal": null,
+                "low": "low",
+                "medium": null,
+                "high": "high",
+                "xhigh": "xhigh",
+                "max": "max",
+            })
+        );
+        assert!(m1.get("thinkingLevelMap").is_none());
         let keys: Vec<_> = models.iter().map(|m| m.key.as_str()).collect();
         assert_eq!(keys, ["gw-a/big", "gw-a/small", "gw-b/fast"]);
         assert!(models[0].image && models[0].reasoning && !models[1].image);

@@ -1137,28 +1137,28 @@ describe("对话区（mock 事件流）", () => {
     const button = await screen.findByRole("button", { name: /模型：Mock 大模型/ });
     // 会话打开前选择：记下，打开后发送第一条消息前应用
     fireEvent.keyDown(button, { key: "Enter" });
-    // 思考程度是滑杆：默认停在中间档（中），方向键右移一档到“高”，抬键才切换
+    // 思考程度是滑杆：默认停在“高”，方向键右移一档到“超高”，抬键才切换
     const slider = await screen.findByRole("slider", { name: t.model.thinkingDegree });
-    expect(slider.getAttribute("aria-valuetext")).toBe("中");
-    fireEvent.keyDown(slider, { key: "ArrowRight" });
     expect(slider.getAttribute("aria-valuetext")).toBe("高");
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    expect(slider.getAttribute("aria-valuetext")).toBe("超高");
     fireEvent.keyUp(slider, { key: "ArrowRight" });
     // 滑杆松手后菜单保持打开，关掉再看按钮
     fireEvent.keyDown(slider, { key: "Escape" });
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: /模型：Mock 大模型，思考程度高/ })).toBeTruthy(),
+      expect(screen.getByRole("button", { name: /模型：Mock 大模型，思考程度超高/ })).toBeTruthy(),
     );
     const input = screen.getByRole("textbox", { name: t.inputLabel });
     fireEvent.change(input, { target: { value: "你好" } });
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
       expect(records.find((r) => r.type === "set_thinking_level")).toMatchObject({
-        level: "high",
+        level: "xhigh",
       }),
     );
     // 会话已有消息：模型锁定（不发 set_model），思考强度仍可切换
     await waitFor(() => expect(screen.getByText(/你刚才说：「你好」/)).toBeTruthy());
-    const second = await screen.findByRole("button", { name: /模型：Mock 大模型，思考程度高/ });
+    const second = await screen.findByRole("button", { name: /模型：Mock 大模型，思考程度超高/ });
     expect(second.hasAttribute("disabled")).toBe(false);
     fireEvent.keyDown(second, { key: "Enter" });
     const fast = await screen.findByRole("menuitemradio", { name: "Mock 快速模型" });
@@ -1169,13 +1169,13 @@ describe("对话区（mock 事件流）", () => {
     fireEvent.keyUp(slider2, { key: "ArrowLeft" });
     await waitFor(() =>
       expect(records.filter((r) => r.type === "set_thinking_level").at(-1)).toMatchObject({
-        level: "medium",
+        level: "high",
       }),
     );
     expect(records.some((r) => r.type === "set_model")).toBe(false);
   });
 
-  it("思考强度默认为“中”：新会话打开与切换模型后都按它设置，不支持思考的模型才为关闭", async () => {
+  it("思考强度默认为“高”：新会话打开与切换模型后都按它设置，不支持思考的模型才为关闭", async () => {
     const platform = createMockPlatform({ intervalMs: 1, batchSize: 50 });
     setPlatformForTesting(platform);
     const records: { type: string; [k: string]: unknown }[] = [];
@@ -1196,10 +1196,10 @@ describe("对话区（mock 事件流）", () => {
     await waitFor(() => expect(fast.result.current.state.thinkingLevel).toBe("off"));
     const types = records.map((r) => r.type);
     expect(types.indexOf("set_thinking_level")).toBeGreaterThan(types.indexOf("set_model"));
-    expect(records.find((r) => r.type === "set_thinking_level")).toMatchObject({ level: "medium" });
+    expect(records.find((r) => r.type === "set_thinking_level")).toMatchObject({ level: "high" });
     fast.unmount();
 
-    // 支持思考的模型：先选不支持的再换回来，仍为“中”（Core 换回后不会自己恢复）
+    // 支持思考的模型：先选不支持的再换回来，仍为“高”（Core 换回后不会自己恢复）
     records.length = 0;
     const large = renderHook(() => useChatSession());
     await act(async () => {
@@ -1209,9 +1209,9 @@ describe("对话区（mock 事件流）", () => {
     await act(async () => {
       await large.result.current.send("你好");
     });
-    await waitFor(() => expect(large.result.current.state.thinkingLevel).toBe("medium"));
+    await waitFor(() => expect(large.result.current.state.thinkingLevel).toBe("high"));
     expect(records.filter((r) => r.type === "set_thinking_level").at(-1)).toMatchObject({
-      level: "medium",
+      level: "high",
     });
   });
 
