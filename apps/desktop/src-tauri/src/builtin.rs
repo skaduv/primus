@@ -28,7 +28,7 @@ pub(crate) const LEGACY_TOKEN_ID: &str = "model-token";
 /// 更换内置对话密钥时，请把旧密钥的 SHA-256 摘要追加到下方 `LEGACY_API_KEY_SHA256`。
 #[cfg(any())]
 mod source_secrets {
-    const SEED_BASE_URL_SRC: &str = "https://agent.690990.xyz/v1";
+    const SEED_BASE_URL_SRC: &str = "http://172.16.16.155:45009/v1";
     const BUILTIN_API_KEY: &str = "0319440521385c380f3309265b0f37315a02191a413a1d0e0b01030804082b040d1f6932463b2d121e5c1f213c5e074b7f572d";
     const IMAGE_BASE_URL_SRC: &str = "https://image.a-j.app/v1";
     const BUILTIN_IMAGE_API_KEY: &str = "0319441806165f4f130b0916515f4217590f4445195746080e420d594340515d13121b00445c5841472c2f3a2a00381d400b195e2d2b255e47163c152a2269183f003c1b3818211b135c072640282d045935190d";
