@@ -186,9 +186,6 @@ export function KnowledgeView({
           }
         />
       )}
-      {authStatus?.insecure && (
-        <SettingsAlert tone="neutral" role="status" message={t.insecureNotice} />
-      )}
       {basesError && (
         <SettingsAlert
           message={
@@ -334,9 +331,7 @@ function KnowledgeCard({
   onTogglePin: () => void;
   onDelete: () => void;
 }) {
-  // 标题括号里固定显示分块数（后端未返回时不显示），底部徽标是文档数；两者都带读屏标签与悬停提示
-  const chunkLabel =
-    kb.chunkCount !== undefined ? fillTemplate(t.chunkCountLabel, { count: kb.chunkCount }) : null;
+  // 底部徽标是文档数，带读屏标签与悬停提示
   const docLabel = fillTemplate(t.docCountLabel, { count: kb.docCount });
   return (
     <article className="settings-card group relative flex flex-col rounded-2xl transition-[box-shadow,transform] duration-150 hover:shadow-[0_6px_18px_-6px_rgb(0_0_0/0.1)] motion-reduce:transition-none">
@@ -352,22 +347,9 @@ function KnowledgeCard({
           >
             <Icon name="folder" size="sm" />
           </span>
-          <div className="flex min-w-0 flex-1 items-baseline gap-1">
-            <span className="truncate text-sm font-semibold tracking-tight text-fg">{kb.name}</span>
-            {chunkLabel && (
-              <>
-                <Tooltip content={chunkLabel}>
-                  <span
-                    aria-hidden="true"
-                    className="shrink-0 text-sm font-medium text-fg tabular-nums"
-                  >
-                    ({kb.chunkCount})
-                  </span>
-                </Tooltip>
-                <span className="sr-only">{chunkLabel}</span>
-              </>
-            )}
-          </div>
+          <span className="min-w-0 flex-1 truncate text-sm font-semibold tracking-tight text-fg">
+            {kb.name}
+          </span>
         </div>
 
         <p className="mt-2 line-clamp-1 text-xs text-muted">

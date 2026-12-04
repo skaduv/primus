@@ -21,7 +21,7 @@ import {
 import type { KnowledgeAuthStatus, KnowledgeLoginInput } from "@/lib/platform";
 import { strings } from "@/lib/strings";
 import { cn } from "@/lib/utils";
-import { errorMessage, fillTemplate } from "./knowledge-utils";
+import { errorMessage } from "./knowledge-utils";
 
 const t = strings.knowledge;
 const td = t.authDialog;
@@ -189,9 +189,6 @@ export function AuthDialog({
         {authStatus?.loggedIn && authStatus.needsRelogin && (
           <SettingsAlert message={t.needsRelogin} className="mt-4" />
         )}
-        {authStatus?.insecure && (
-          <SettingsAlert tone="neutral" role="status" message={t.insecureNotice} className="mt-4" />
-        )}
 
         {authError && <SettingsAlert message={authError} className="mt-4" />}
 
@@ -292,11 +289,6 @@ export function AuthDialog({
                   placeholder={defaultBaseUrl || td.baseUrlPlaceholder}
                   className={cn(settingsInputClass, "font-mono text-xs")}
                 />
-                <p className="mt-1 text-2xs text-muted">
-                  {defaultBaseUrl
-                    ? fillTemplate(td.baseUrlHintWithDefault, { url: defaultBaseUrl })
-                    : td.baseUrlHint}
-                </p>
               </div>
             )}
           </div>

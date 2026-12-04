@@ -188,7 +188,7 @@ describe("知识库视图：账号与服务地址", () => {
     expect(within(dialog).queryByText(t.connected)).toBeNull();
   });
 
-  it("http 明文服务：页面顶部与账号弹窗都提示连接未加密；https 时不提示", async () => {
+  it("http 明文服务与知识库设置弹窗不再展示冗余提示语，账号弹窗使用精简登录说明", async () => {
     installPlatform({
       authStatus: async () =>
         status({ email: "alice@example.com", baseUrl: "http://10.0.0.2:8080", insecure: true }),
@@ -196,16 +196,14 @@ describe("知识库视图：账号与服务地址", () => {
     });
     const view = renderWithSettings();
     await screen.findByRole("button", { name: /A/ });
-    expect(screen.getAllByText(t.insecureNotice)).toHaveLength(1);
+    expect(screen.queryByText(/当前服务为 http 明文连接/)).toBeNull();
+
     act(() => view.open());
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText(t.insecureNotice)).toBeTruthy();
-    view.unmount();
-
-    installPlatform({ request: async () => basesPayload("B") });
-    renderWithSettings();
-    await screen.findByRole("button", { name: /B/ });
-    expect(screen.queryByText(t.insecureNotice)).toBeNull();
+    expect(within(dialog).getByText("使用 Primind 账号密码登录")).toBeTruthy();
+    expect(within(dialog).getByLabelText(td.baseUrlLabel)).toBeTruthy();
+    expect(within(dialog).queryByText(/当前服务为 http 明文连接/)).toBeNull();
+    expect(within(dialog).queryByText(/留空将使用默认服务地址/)).toBeNull();
   });
 
   it("退出登录后清空知识库列表，迟到的旧列表响应不会再写回", async () => {

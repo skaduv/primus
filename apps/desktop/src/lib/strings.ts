@@ -1146,7 +1146,6 @@ export const strings = {
       clearSearch: "清空搜索",
       searchPromptTitle: "检索已归档聊天",
       emptyList: "当前没有已归档的聊天",
-      emptyListHint: "在主界面会话菜单中选择“归档”后，聊天会整理到这里。",
       count: "共 {n} 条已归档聊天",
       revealFolder: "在文件夹中显示",
       empty: "没有找到匹配的已归档聊天",
@@ -1646,9 +1645,6 @@ export const strings = {
   },
   // 定时任务（设置 → 定时任务，ADR 0030）
   schedules: {
-    listTitle: "定时任务",
-    listHint: "应用须在运行（可在托盘中）才会执行；错过的只补跑 12 小时内的一次",
-    empty: "还没有定时任务。也可以在对话里让 AI 帮你建，比如“每天早上 9 点总结昨天的提交”。",
     create: "新建",
     edit: "编辑",
     delete: "删除",
@@ -1696,8 +1692,6 @@ export const strings = {
       permission: "权限",
       permissions: { full: "完全访问", edit: "自动编辑", ask: "每次询问" },
       permissionHint: "无人值守：需要确认的操作会直接被拒绝",
-      fullWarning:
-        "完全访问：到点后无人值守，可直接修改文件、执行命令、联网，不会再询问（受保护路径、强制推送、下载后执行仍会被拒绝）。",
       fullAck: "我了解，允许这个任务以完全访问运行",
       save: "保存",
       cancel: "取消",
@@ -1737,12 +1731,9 @@ export const strings = {
     copyChunk: "复制分块内容",
     copiedChunk: "已复制",
     copiedChunkAnnounce: "分块内容已复制到剪贴板",
-    chunkCountLabel: "共 {count} 个分块",
     docCountLabel: "{count} 篇文档",
     errorWithDetail: "{message}：{detail}",
     connected: "已连接",
-    insecureNotice:
-      "当前服务为 http 明文连接，账号令牌与知识库内容传输未加密，仅建议在本机或可信内网使用。",
     needsRelogin: "登录已过期，请重新登录",
     reloginAction: "重新登录",
     cardMenu: {
@@ -1767,7 +1758,6 @@ export const strings = {
       descriptionPlaceholder: "可选，简要说明该知识库的用途",
       embeddingModelLabel: "向量模型",
       summaryModelLabel: "对话 / 摘要模型",
-      modelAutoHint: "已自动选用 Primind 可用模型，可按需调整",
       modelsLoadFailed: "无法获取 Primind 可用模型列表，将使用服务端默认模型创建",
       advancedToggle: "模型配置",
       submit: "创建知识库",
@@ -1778,8 +1768,7 @@ export const strings = {
     },
     authDialog: {
       title: "知识库账号设置",
-      description:
-        "使用 Primind（WeKnora）账号密码登录，访问令牌将加密保存在本机保险库中，密码不会落盘。",
+      description: "使用 Primind 账号密码登录",
       currentAccount: "当前已连接账号",
       emailLabel: "账号邮箱",
       emailPlaceholder: "请输入 Primind 账号邮箱",
@@ -1789,8 +1778,6 @@ export const strings = {
       advancedToggle: "自定义服务地址",
       baseUrlLabel: "服务地址",
       baseUrlPlaceholder: "例如 https://primind.example.com",
-      baseUrlHint: "留空将使用默认服务地址",
-      baseUrlHintWithDefault: "留空将使用默认服务地址（{url}）",
       resetDefaultUrl: "恢复默认",
       submitLogin: "登录并连接",
       submitRelogin: "切换账号并登录",
