@@ -14,7 +14,7 @@ const t = strings.settings.capabilities.subagent;
 
 /** “与当前会话相同”（非空哨兵值，Radix Select.Item 不允许空字符串，且不会与 <provider>/<model> 冲突） */
 const SAME = "__same_as_session__";
-const THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const THINKING = ["low", "high", "xhigh", "max"] as const;
 const TIMEOUTS = [5, 10, 30, 60, 120];
 const TURNS = [10, 20, 50, 100, 200];
 

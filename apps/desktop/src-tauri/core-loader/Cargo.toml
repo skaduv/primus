@@ -1,6 +1,6 @@
 [package]
 name = "primus-core-loader"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.99"
 description = "乾元（Primus）密封 Agent Core Context-Aware N-API 加载器"

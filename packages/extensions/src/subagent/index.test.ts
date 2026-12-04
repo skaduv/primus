@@ -255,6 +255,9 @@ describe("工具函数", () => {
       maxTurns: 50,
     });
     expect(parseSettings(null)).toEqual(DEFAULT_SETTINGS);
+    for (const legacy of ["off", "minimal", "medium"]) {
+      expect(parseSettings({ thinking: legacy }).thinking).toBe("low");
+    }
   });
   it("truncateHead 按行数与字节截断，不切坏多字节字符", () => {
     expect(truncateHead("a\nb\nc", 100, 2)).toEqual({ text: "a\nb", truncated: true });

@@ -24,7 +24,7 @@ export const DEFAULT_SETTINGS: SubagentSettings = {
   maxTurns: 50,
 };
 
-const THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const THINKING = new Set(["low", "high", "xhigh", "max"]);
 
 const clampInt = (v: unknown, min: number, max: number, fallback: number) =>
   typeof v === "number" && Number.isFinite(v)

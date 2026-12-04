@@ -60,7 +60,7 @@ function describeError(e: unknown): string {
 }
 
 /** 新会话与切换模型后默认使用的思考强度（Core 会夹到模型支持的范围，不支持思考的模型为 off） */
-export const DEFAULT_THINKING_LEVEL: ThinkingLevel = "medium";
+export const DEFAULT_THINKING_LEVEL: ThinkingLevel = "high";
 
 const nextFrame: (cb: () => void) => void =
   typeof requestAnimationFrame === "function"
@@ -239,7 +239,7 @@ export function useChatSession(options: ChatSessionOptions = {}): ChatSession {
   const [pendingPlan, setPendingPlan] = useState<boolean | undefined>(undefined);
   const pendingModelRef = useRef(pendingModel);
   pendingModelRef.current = pendingModel;
-  // 用户想要的思考强度：默认“中”，用户选过即以所选为准。新会话打开与切换模型后都按它设置，
+  // 用户想要的思考强度：默认“高”，用户选过即以所选为准。新会话打开与切换模型后都按它设置，
   // 否则 Core 沿用自己的默认值或上一个模型夹出来的 off（换回支持思考的模型后也还是 off）
   const preferredThinking = useRef<ThinkingLevel>(DEFAULT_THINKING_LEVEL);
 

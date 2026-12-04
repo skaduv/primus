@@ -27,15 +27,15 @@ function open(props: Partial<Parameters<typeof ModelPicker>[0]> = {}) {
     <ModelPicker
       models={MODELS}
       current="p/a"
-      thinkingLevel="medium"
-      thinkingLevels={["off", "low", "medium", "high", "xhigh"]}
+      thinkingLevel="high"
+      thinkingLevels={["low", "high", "xhigh", "max"]}
       onSelectModel={onSelectModel}
       onSelectThinking={onSelectThinking}
       {...props}
     />,
   );
-  const trigger = screen.getByRole("button", { name: /模型：Fable 5，思考程度中/ });
-  expect(trigger.textContent).toBe("Fable 5· 中");
+  const trigger = screen.getByRole("button", { name: /模型：Fable 5，思考程度高/ });
+  expect(trigger.textContent).toBe("Fable 5· 高");
   fireEvent.keyDown(trigger, { key: "Enter" });
   return { onSelectModel, onSelectThinking };
 }
@@ -59,7 +59,7 @@ describe("模型选择", () => {
     expect(container.querySelectorAll("svg")).toHaveLength(1);
   });
 
-  it("想要的强度超出模型支持的档位时，按 Core 的规则夹到能用的最高档", () => {
+  it("想要的强度不在模型支持的档位里时，按 Core 的规则优先向上夹取，否则取最高可用档", () => {
     render(
       <ModelPicker
         models={MODELS}
@@ -71,7 +71,9 @@ describe("模型选择", () => {
       />,
     );
     expect(screen.getByRole("button", { name: "模型：Sonnet 5，思考程度高" })).toBeTruthy();
-    expect(clampLevel("medium", ["off", "high"])).toBe("off");
+    expect(clampLevel("medium", ["off", "high"])).toBe("high");
+    expect(clampLevel("medium", ["low", "high", "xhigh", "max"])).toBe("high");
+    expect(clampLevel("off", ["low", "high", "xhigh", "max"])).toBe("low");
     expect(clampLevel("minimal", ["low", "high"])).toBe("low");
   });
 
@@ -119,7 +121,7 @@ describe("模型选择", () => {
     const slider = screen.getByRole("slider");
     fireEvent.keyDown(slider, { key: "ArrowRight" });
     fireEvent.keyUp(slider, { key: "ArrowRight" });
-    expect(onSelectThinking).toHaveBeenCalledWith("high");
+    expect(onSelectThinking).toHaveBeenCalledWith("xhigh");
   });
 
   it("思考程度滑杆：两端“更快 / 更聪明”，方向键与 Home/End 逐档移动，抬键才提交", async () => {
@@ -127,22 +129,21 @@ describe("模型选择", () => {
     const slider = await screen.findByRole("slider", { name: t.thinkingDegree });
     expect(screen.getByText(t.faster)).toBeTruthy();
     expect(screen.getByText(t.smarter)).toBeTruthy();
-    expect(slider.getAttribute("aria-valuenow")).toBe("2");
-    expect(slider.getAttribute("aria-valuetext")).toBe("中");
+    expect(slider.getAttribute("aria-valuenow")).toBe("1");
+    expect(slider.getAttribute("aria-valuetext")).toBe("高");
     // 修饰键松开不提交（没选档位）
     fireEvent.keyUp(slider, { key: "Shift" });
     expect(onSelectThinking).not.toHaveBeenCalled();
     fireEvent.keyDown(slider, { key: "ArrowLeft" });
-    fireEvent.keyDown(slider, { key: "ArrowLeft" });
-    expect(slider.getAttribute("aria-valuetext")).toBe("关闭");
+    expect(slider.getAttribute("aria-valuetext")).toBe("低");
     expect(onSelectThinking).not.toHaveBeenCalled();
     fireEvent.keyUp(slider, { key: "ArrowLeft" });
-    expect(onSelectThinking).toHaveBeenLastCalledWith("off");
+    expect(onSelectThinking).toHaveBeenLastCalledWith("low");
     fireEvent.keyDown(slider, { key: "End" });
     fireEvent.keyUp(slider, { key: "End" });
-    expect(onSelectThinking).toHaveBeenLastCalledWith("xhigh");
+    expect(onSelectThinking).toHaveBeenLastCalledWith("max");
     fireEvent.keyDown(slider, { key: "ArrowRight" });
-    expect(slider.getAttribute("aria-valuenow")).toBe("4");
+    expect(slider.getAttribute("aria-valuenow")).toBe("3");
   });
 
   it("点轨道跳到最近的档位，松手提交", async () => {
@@ -150,20 +151,33 @@ describe("模型选择", () => {
     const slider = await screen.findByRole("slider", { name: t.thinkingDegree });
     slider.getBoundingClientRect = () =>
       ({ left: 0, width: 232, top: 0, height: 34, right: 232, bottom: 34 }) as DOMRect;
-    // 拇指中心可达范围 16–216：x=166 → 0.75 → 第 3 档（高）
-    fireEvent.pointerDown(slider, { button: 0, clientX: 166, pointerId: 1 });
-    expect(slider.getAttribute("aria-valuetext")).toBe("高");
+    // 拇指中心可达范围 16–216：x=150 → 0.67 → 第 2 档（超高）
+    fireEvent.pointerDown(slider, { button: 0, clientX: 150, pointerId: 1 });
+    expect(slider.getAttribute("aria-valuetext")).toBe("超高");
     fireEvent.pointerUp(slider, { pointerId: 1 });
-    expect(onSelectThinking).toHaveBeenLastCalledWith("high");
+    expect(onSelectThinking).toHaveBeenLastCalledWith("xhigh");
   });
 
-  it("支持思考的模型关闭思考：按钮只显示模型名，无障碍名称仍带“思考程度关闭”", () => {
-    render(
+  it("默认档位不含关闭：会话打开前收到 off 会夹到低；显式支持 off 时按钮隐藏“关闭”", () => {
+    const { rerender } = render(
       <ModelPicker
         models={MODELS}
         current="p/a"
         thinkingLevel="off"
         thinkingLevels={undefined}
+        onSelectModel={vi.fn()}
+        onSelectThinking={vi.fn()}
+      />,
+    );
+    const clamped = screen.getByRole("button", { name: "模型：Fable 5，思考程度低" });
+    expect(clamped.textContent).toBe("Fable 5· 低");
+
+    rerender(
+      <ModelPicker
+        models={MODELS}
+        current="p/a"
+        thinkingLevel="off"
+        thinkingLevels={["off", "low", "high"]}
         onSelectModel={vi.fn()}
         onSelectThinking={vi.fn()}
       />,

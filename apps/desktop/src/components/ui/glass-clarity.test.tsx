@@ -63,15 +63,15 @@ describe("高分屏 / 4K 清晰度防退化检查", () => {
           },
         ]}
         current="openai/deepseek-v4.1-flash"
-        thinkingLevel="medium"
-        thinkingLevels={["low", "medium", "high"]}
+        thinkingLevel="high"
+        thinkingLevels={["low", "high", "xhigh", "max"]}
         onOpenSettings={() => {}}
         onSelectModel={() => {}}
         onSelectThinking={() => {}}
       />,
     );
     const modelName = screen.getByText("deepseek-v4.1-flash");
-    const level = screen.getByText("· 中");
+    const level = screen.getByText("· 高");
     expect(modelName.className).toContain("text-fg");
     expect(level.className).toContain("text-muted");
     expect(level.className).toContain("font-normal");
