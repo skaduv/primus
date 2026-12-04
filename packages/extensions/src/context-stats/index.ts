@@ -137,10 +137,10 @@ export function collectContextStats(
   const outsideFiles = files.reduce((text, f) => text.split(f.block).join(""), prompt);
   const blocks = [...outsideFiles.matchAll(/<available_skills>([\s\S]*?)<\/available_skills>/g)];
   const listed = blocks.at(-1)?.[1] ?? "";
+  const hasSkill = (name: string) =>
+    listed.includes(`- \`${name}\`:`) || listed.includes(`<name>${escapeXml(name)}</name>`);
   const skills = (options.skills ?? [])
-    .filter(
-      (s) => !s.disableModelInvocation && listed.includes(`<name>${escapeXml(s.name)}</name>`),
-    )
+    .filter((s) => !s.disableModelInvocation && hasSkill(s.name))
     .map((s) => s.name);
 
   const all = tools.getAllTools?.() ?? [];

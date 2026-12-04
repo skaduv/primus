@@ -13,7 +13,7 @@ const AGENTS = "# 项目约定\n".repeat(40);
 /** 与 Core 写入项目文件的格式一致（agent-core system-prompt.ts renderProjectContext） */
 const block = (path: string, content: string) =>
   `<project_instructions path="${path}">\n${content}\n</project_instructions>`;
-const PROMPT = `你是乾元。\n${"基础规则。".repeat(100)}\n${block("AGENTS.md", AGENTS)}\n<available_skills><skill><name>pdf</name></skill></available_skills>`;
+const PROMPT = `你是乾元。\n${"基础规则。".repeat(100)}\n${block("AGENTS.md", AGENTS)}\n<available_skills>\n- \`pdf\`: 处理 PDF (\`/s/pdf/SKILL.md\`)\n</available_skills>`;
 
 const toolCall = (name: string) => ({ type: "toolCall", id: name, name, arguments: {} });
 const ENTRIES: StatsEntry[] = [

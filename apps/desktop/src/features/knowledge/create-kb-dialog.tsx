@@ -295,7 +295,6 @@ export function CreateKbDialog({
                           />
                         </div>
                       )}
-                      <p className="text-2xs text-muted">{tCreate.modelAutoHint}</p>
                     </div>
                   )}
                 </div>

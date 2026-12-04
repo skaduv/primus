@@ -20,6 +20,7 @@ describe("知识库视图", () => {
 
     const ragCard = await screen.findByRole("button", { name: /RAG/ });
     expect(ragCard).toBeTruthy();
+    expect(ragCard.textContent).not.toContain("(12)");
     expect(screen.getByText(t.emptyDescription)).toBeTruthy();
     expect(screen.getByRole("button", { name: /研发工程手册/ })).toBeTruthy();
     // 默认不展开文件列表
@@ -72,6 +73,9 @@ describe("知识库视图", () => {
     fireEvent.change(screen.getByLabelText(tCreate.descriptionLabel), {
       target: { value: "组件与规范文档" },
     });
+    const modelToggle = await screen.findByRole("button", { name: tCreate.advancedToggle });
+    fireEvent.click(modelToggle);
+    expect(screen.queryByText(/已自动选用 Primind 可用模型/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: tCreate.submit }));
 
     await waitFor(() => {

@@ -106,20 +106,37 @@ function buildRules(
 
 	if ((hasBash || hasPowerShell) && !hasGrep && !hasFind && !hasLs) {
 		if (hasBash && hasPowerShell) {
-			addRule("Use bash or PowerShell for file operations like listing, searching, and finding files");
+			addRule("Use bash or PowerShell for file operations like listing, searching, and finding files.");
 		} else if (hasPowerShell) {
-			addRule("Use PowerShell for file operations like listing, searching, and finding files");
+			addRule("Use PowerShell for file operations like listing, searching, and finding files.");
 		} else {
-			addRule("Use bash for file operations like ls, rg, find");
+			addRule("Use bash for file operations like ls, rg, find.");
 		}
+	}
+
+	const hasRead = selectedTools.includes("read");
+	const hasEdit = selectedTools.includes("edit");
+	const hasWrite = selectedTools.includes("write");
+	const fileOps: string[] = [];
+	if (hasRead) fileOps.push("use read to examine files instead of shell commands");
+	if (hasEdit && hasWrite) {
+		fileOps.push("use edit for targeted changes and write only for new files or full rewrites");
+	} else if (hasEdit) {
+		fileOps.push("use edit for targeted changes");
+	} else if (hasWrite) {
+		fileOps.push("use write only for new files or full rewrites");
+	}
+	if (fileOps.length > 0) {
+		const joined = fileOps.join("; ");
+		addRule(`${joined[0]!.toUpperCase()}${joined.slice(1)}.`);
 	}
 
 	for (const name of selectedTools) {
 		for (const rule of toolGuidelines[name] ?? []) addRule(rule);
 	}
 	for (const rule of promptGuidelines) addRule(rule);
-	addRule("Be concise in your responses");
-	addRule("Show file paths clearly when working with files");
+	addRule("Be concise in your responses.");
+	addRule("Show file paths clearly when working with files.");
 	return rules.map((rule) => `- ${rule}`).join("\n");
 }
 

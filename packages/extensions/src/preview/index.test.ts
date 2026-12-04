@@ -239,7 +239,7 @@ describe("runPreview", () => {
 });
 
 describe("注册", () => {
-  it("注册只读、不联网的 preview 工具，带提示词要点", () => {
+  it("注册只读、不联网的 preview 工具，要点写入 description", () => {
     const registerTool = vi.fn();
     preview({ registerTool });
     expect(registerTool).toHaveBeenCalledOnce();
@@ -247,7 +247,8 @@ describe("注册", () => {
     expect(tool.name).toBe(PREVIEW_TOOL);
     expect(tool.parameters).toBe(PREVIEW_PARAMETERS);
     expect(tool.annotations).toEqual({ readOnlyHint: true, openWorldHint: false });
-    expect(tool.promptGuidelines.join("\n")).toContain("不要每次写文件后都调用 preview");
+    expect(tool.description).toContain("不要每次写文件后都调用 preview");
+    expect(tool.promptGuidelines).toBeUndefined();
   });
 
   it("没有 registerTool 时什么也不做", () => {

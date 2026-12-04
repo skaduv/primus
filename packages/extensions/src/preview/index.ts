@@ -36,13 +36,9 @@ const SNIFF_BYTES = 8192;
 /** 给模型看的文案（集中管理） */
 const TEXT = {
   description:
-    "在用户桌面应用的右栏打开文件或文件夹的预览（只给用户看，不把内容返回给你）。返回结构化状态：shown / unsupported / not_found / denied / too_large / no_ui。",
+    "在用户桌面应用的右栏打开文件或文件夹的预览（只给用户看，不把内容返回给你；需要读内容请用 read）。用户要求查看 / 打开文件或文件夹，或完成最终交付物需要给用户看时调用；不要每次写文件后都调用 preview，一轮里只预览最终交付物。返回结构化状态：shown / unsupported / not_found / denied / too_large / no_ui。",
   pathParam: "要预览的文件或文件夹：相对当前工作目录，或绝对路径",
   snippet: "在用户的右栏预览中打开文件或文件夹",
-  guidelines: [
-    "用户要求查看 / 打开某个文件或文件夹，或你完成了一个交付物（报告、文档、网页、表格、图片等）需要给用户看时，调用 preview 在右栏打开它。",
-    "不要每次写文件后都调用 preview；一轮里只预览最终要给用户看的那一个。preview 不返回文件内容，需要读内容请用 read。",
-  ],
   status: {
     shown: "已在右栏打开预览",
     unsupported: "文件存在，但右栏没有这类文件的内置预览，用户只看到“用默认程序打开”",
@@ -272,7 +268,6 @@ export default function preview(pi: unknown): void {
     label: "预览",
     description: TEXT.description,
     promptSnippet: TEXT.snippet,
-    promptGuidelines: [...TEXT.guidelines],
     parameters: PREVIEW_PARAMETERS,
     // 只读、不联网：primus-guard 按注解直接放行（受保护路径同样预览给用户，内容不进工具结果）
     annotations: { readOnlyHint: true, openWorldHint: false },

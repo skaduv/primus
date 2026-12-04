@@ -496,6 +496,56 @@ describe("设置页", () => {
     expect(general.getAttribute("aria-current")).toBe("page");
   });
 
+  it("定时任务为空时新建按钮在正文居中，有任务时移至页头右上角并可触发新建", async () => {
+    render(<SettingsView />);
+    fireEvent.click(screen.getByRole("button", { name: t.groups.schedules }));
+    const main = screen.getByRole("main", { name: t.groups.schedules });
+    const header = within(main).getByRole("banner");
+
+    const centerCreate = await within(main).findByRole("button", {
+      name: strings.schedules.create,
+    });
+    expect(within(header).queryByRole("button", { name: strings.schedules.create })).toBeNull();
+
+    fireEvent.click(centerCreate);
+    fireEvent.change(screen.getByLabelText(strings.schedules.form.name), {
+      target: { value: "晨报" },
+    });
+    fireEvent.change(screen.getByLabelText(strings.schedules.form.prompt), {
+      target: { value: "总结昨日进展" },
+    });
+    fireEvent.click(screen.getByLabelText(strings.schedules.form.fullAck));
+    fireEvent.click(screen.getByRole("button", { name: strings.schedules.form.save }));
+
+    expect(await screen.findByText("晨报")).toBeTruthy();
+    const headerCreate = await within(header).findByRole("button", {
+      name: strings.schedules.create,
+    });
+    expect(within(main).getAllByRole("button", { name: strings.schedules.create })).toHaveLength(1);
+
+    // 点右上角新建打开表单，编辑态隐藏页头新建按钮
+    fireEvent.click(headerCreate);
+    expect(screen.getByText(strings.schedules.form.newTitle)).toBeTruthy();
+    expect(within(header).queryByRole("button", { name: strings.schedules.create })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: strings.schedules.form.cancel }));
+    expect(
+      await within(header).findByRole("button", { name: strings.schedules.create }),
+    ).toBeTruthy();
+  });
+
+  it("归档列表为空时仅提示没有已归档的聊天，不显示归档引导说明", async () => {
+    setPlatformForTesting({
+      sessionListArchived: async () => [],
+      workspaceList: async () => [],
+      sessionDefaultWorkspace: async () => "/chat",
+    } as unknown as Platform);
+    render(<SettingsView />);
+    fireEvent.click(screen.getByRole("button", { name: t.groups.archived }));
+    expect(await screen.findByText(t.archived.emptyList)).toBeTruthy();
+    expect(screen.queryByText(/在主界面会话菜单中选择/)).toBeNull();
+  });
+
   it("返回按钮回到主界面", () => {
     render(<SettingsView />);
     fireEvent.click(screen.getByRole("button", { name: t.back }));

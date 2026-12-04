@@ -288,7 +288,7 @@ describe("primus-ssh 扩展工具注册、开关联动与 guard 审批", () => {
     expect(optsOff.selectedTools).toEqual(["read", "bash"]);
     expect(optsOff.sections[SSH_PROMPT_SECTION]).toBeUndefined();
 
-    // 开启并配置一台服务器后补回工具并写入 <ssh> 小节
+    // 开启并配置一台服务器后补回工具，且不写入 <ssh> 系统提示词小节
     settingsText = JSON.stringify({
       advancedEnabled: true,
       sshServers: [
@@ -297,7 +297,7 @@ describe("primus-ssh 扩展工具注册、开关联动与 guard 审批", () => {
     });
     const optsOn: { selectedTools: string[]; sections: Record<string, string> } = {
       selectedTools: [...activeTools],
-      sections: {},
+      sections: { [SSH_PROMPT_SECTION]: "旧" },
     };
     beforeStart?.({ systemPromptOptions: optsOn });
     expect(activeTools).toEqual([
@@ -308,7 +308,7 @@ describe("primus-ssh 扩展工具注册、开关联动与 guard 审批", () => {
       SSH_WRITE_TOOL,
       SSH_LS_TOOL,
     ]);
-    expect(optsOn.sections[SSH_PROMPT_SECTION]).toContain("测试机");
+    expect(optsOn.sections[SSH_PROMPT_SECTION]).toBeUndefined();
 
     // 调用 4 个工具
     const execRes = (await tools.get(SSH_EXEC_TOOL)?.execute("1", { command: "uname" })) as {

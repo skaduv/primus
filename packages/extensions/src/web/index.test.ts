@@ -668,7 +668,7 @@ describe("审查补充", () => {
     expect(f.content[0]?.text).not.toContain("<external");
   });
 
-  it("只有 web_fetch 时提示词不要求搜索", () => {
+  it("<web> 小节只包含当前日期", () => {
     let handler: ((e: { systemPromptOptions?: PromptOptions }) => unknown) | undefined;
     const { deps } = makeDeps(async () => searchOk());
     web(
@@ -682,8 +682,7 @@ describe("审查补充", () => {
     );
     const opts: PromptOptions = { sections: {} };
     handler?.({ systemPromptOptions: opts });
-    expect(opts.sections?.[PROMPT_SECTION]).not.toContain("web_search");
-    expect(opts.sections?.[PROMPT_SECTION]).toContain("external");
+    expect(opts.sections?.[PROMPT_SECTION]).toBe(`当前日期：${localDate(1_000_000)}`);
   });
 
   it("没有主机名的链接不进来源", () => {

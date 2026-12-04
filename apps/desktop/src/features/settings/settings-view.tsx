@@ -143,6 +143,8 @@ export function SettingsView() {
   const [knowledgeSettingsOpen, setKnowledgeSettingsOpen] = useState(false);
   const [knowledgeCreateOpen, setKnowledgeCreateOpen] = useState(false);
   const [knowledgeRefreshSeq, setKnowledgeRefreshSeq] = useState(0);
+  const [scheduleHeaderCreateVisible, setScheduleHeaderCreateVisible] = useState(false);
+  const [scheduleCreateSeq, setScheduleCreateSeq] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   // 静态导出没有服务端：在客户端读查询参数选中分组（不用 useSearchParams，免去 Suspense 边界）
   useEffect(() => {
@@ -157,11 +159,12 @@ export function SettingsView() {
   const selectGroup = useCallback((next: SettingsGroup) => {
     setGroup(next);
     setScrolled(false);
+    if (next !== "schedules") setScheduleHeaderCreateVisible(false);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, []);
 
   const contentWidthClass =
-    group === "knowledge"
+    group === "knowledge" || group === "schedules"
       ? "max-w-[960px]"
       : group === "usage" || group === "capabilities"
         ? "max-w-[840px]"
@@ -300,6 +303,18 @@ export function SettingsView() {
                     </button>
                   </div>
                 )}
+                {group === "schedules" && scheduleHeaderCreateVisible && (
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setScheduleCreateSeq((n) => n + 1)}
+                      className={settingsPrimaryButtonClass}
+                    >
+                      <Icon name="plus" size="sm" />
+                      <span>{strings.schedules.create}</span>
+                    </button>
+                  </div>
+                )}
               </div>
             </header>
             <div
@@ -330,7 +345,10 @@ export function SettingsView() {
               ) : group === "capabilities" ? (
                 <CapabilitySettings />
               ) : group === "schedules" ? (
-                <ScheduleSettings />
+                <ScheduleSettings
+                  createTrigger={scheduleCreateSeq}
+                  onHeaderCreateVisibleChange={setScheduleHeaderCreateVisible}
+                />
               ) : group === "advanced" ? (
                 <AdvancedSettings enabled={advancedEnabled} />
               ) : (

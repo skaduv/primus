@@ -151,7 +151,17 @@ export function needsFullAck(d: Draft): boolean {
   );
 }
 
-export function ScheduleSettings() {
+export interface ScheduleSettingsProps {
+  /** 页头右上角「新建」按钮触发序号（由 SettingsView 递增传入） */
+  createTrigger?: number;
+  /** 通知宿主（SettingsView）是否在页头右上角显示「新建」按钮 */
+  onHeaderCreateVisibleChange?: (visible: boolean) => void;
+}
+
+export function ScheduleSettings({
+  createTrigger = 0,
+  onHeaderCreateVisibleChange,
+}: ScheduleSettingsProps = {}) {
   const router = useRouter();
   const [items, setItems] = useState<ScheduleItem[] | null>(null);
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
@@ -159,10 +169,27 @@ export function ScheduleSettings() {
   const [draft, setDraft] = useState<Draft | null>(null);
   /** 每打开一次编辑器加一：保存成功只关闭发起保存的那个编辑器 */
   const editorKey = useRef(0);
-  const openEditor = (d: Draft) => {
+  const openEditor = useCallback((d: Draft) => {
     editorKey.current += 1;
     setDraft(d);
-  };
+  }, []);
+  const workspacesRef = useRef(workspaces);
+  workspacesRef.current = workspaces;
+  const lastCreateTrigger = useRef(createTrigger);
+  useEffect(() => {
+    if (createTrigger === lastCreateTrigger.current) return;
+    lastCreateTrigger.current = createTrigger;
+    openEditor(emptyDraft(workspacesRef.current[0]?.path ?? ""));
+  }, [createTrigger, openEditor]);
+
+  const showHeaderCreate = Boolean(items && items.length > 0 && !draft);
+  const onHeaderCreateVisibleChangeRef = useRef(onHeaderCreateVisibleChange);
+  onHeaderCreateVisibleChangeRef.current = onHeaderCreateVisibleChange;
+  useEffect(() => {
+    onHeaderCreateVisibleChangeRef.current?.(showHeaderCreate);
+  }, [showHeaderCreate]);
+  useEffect(() => () => onHeaderCreateVisibleChangeRef.current?.(false), []);
+
   const [expanded, setExpanded] = useState<string | null>(null);
   /** 运行记录连同所属任务：只显示当前展开任务的记录 */
   const [runs, setRuns] = useState<{
@@ -266,149 +293,165 @@ export function ScheduleSettings() {
   }
 
   return (
-    <div className="flex flex-col gap-7">
+    <div className="flex flex-col gap-5">
       {error && <SettingsAlert tone="danger" message={error} />}
-      <Section
-        title={t.listTitle}
-        description={t.listHint}
-        action={
+      {items === null ? null : items.length === 0 ? (
+        <div className="settings-card flex min-h-[260px] flex-col items-center justify-center gap-4 rounded-2xl px-6 py-12 text-center">
+          <span
+            aria-hidden="true"
+            className="grid size-11 place-items-center rounded-xl bg-black/[0.04] text-muted ring-1 ring-inset ring-black/[0.05] dark:bg-white/[0.06] dark:ring-white/[0.08]"
+          >
+            <Icon name="calendar" size="md" />
+          </span>
           <button
             type="button"
-            className={settingsButtonClass}
+            className={settingsPrimaryButtonClass}
             onClick={() => openEditor(emptyDraft(workspaces[0]?.path ?? ""))}
           >
             <Icon name="plus" size="sm" />
-            {t.create}
+            <span>{t.create}</span>
           </button>
-        }
-      >
-        {items === null ? null : items.length === 0 ? (
-          <p className="px-4 py-5 text-sm text-muted">{t.empty}</p>
-        ) : (
-          items.map((item) => {
-            const { task } = item;
-            const busy = item.running || item.queued;
-            const last = item.lastRun;
-            const hint = [
-              describeSpec(task.schedule),
-              task.enabled && item.nextDue ? `${t.next} ${formatTime(item.nextDue)}` : null,
-              last ? `${t.states[last.state]} ${formatTime(last.at)}` : null,
-            ]
-              .filter(Boolean)
-              .join(" · ");
-            return (
-              <div key={task.id}>
-                <Row
-                  label={task.name}
-                  hint={hint}
-                  icon="calendar"
-                  badge={
-                    <>
-                      {item.running && <StatusPill tone="success">{t.running}</StatusPill>}
-                      {item.queued && <StatusPill tone="neutral">{t.queued}</StatusPill>}
-                      {task.createdBy === "agent" && (
-                        <StatusPill tone="neutral">{t.byAgent}</StatusPill>
-                      )}
-                    </>
-                  }
-                >
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      className={settingsButtonClass}
-                      onClick={() =>
-                        void act(async () => {
-                          const p = await getPlatform();
-                          await (busy ? p.scheduleStop(task.id) : p.scheduleRunNow(task.id));
-                        })
-                      }
-                    >
-                      {busy ? t.stop : t.runNow}
-                    </button>
-                    <button
-                      type="button"
-                      className={settingsButtonClass}
-                      onClick={() => setExpanded(expanded === task.id ? null : task.id)}
-                      aria-expanded={expanded === task.id}
-                    >
-                      {t.history}
-                    </button>
-                    <button
-                      type="button"
-                      className={settingsButtonClass}
-                      onClick={() => openEditor(draftOf(item))}
-                    >
-                      {t.edit}
-                    </button>
-                    <button
-                      type="button"
-                      className={settingsDangerButtonClass}
-                      onClick={() => {
-                        if (deleting !== task.id) {
-                          setDeleting(task.id);
-                          return;
+        </div>
+      ) : (
+        <>
+          {!onHeaderCreateVisibleChange && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                className={settingsPrimaryButtonClass}
+                onClick={() => openEditor(emptyDraft(workspaces[0]?.path ?? ""))}
+              >
+                <Icon name="plus" size="sm" />
+                <span>{t.create}</span>
+              </button>
+            </div>
+          )}
+          <div className="settings-card divide-y divide-black/[0.055] overflow-hidden rounded-2xl dark:divide-white/[0.06]">
+            {items.map((item) => {
+              const { task } = item;
+              const busy = item.running || item.queued;
+              const last = item.lastRun;
+              const hint = [
+                describeSpec(task.schedule),
+                task.enabled && item.nextDue ? `${t.next} ${formatTime(item.nextDue)}` : null,
+                last ? `${t.states[last.state]} ${formatTime(last.at)}` : null,
+              ]
+                .filter(Boolean)
+                .join(" · ");
+              return (
+                <div key={task.id}>
+                  <Row
+                    label={task.name}
+                    hint={hint}
+                    icon="calendar"
+                    badge={
+                      <>
+                        {item.running && <StatusPill tone="success">{t.running}</StatusPill>}
+                        {item.queued && <StatusPill tone="neutral">{t.queued}</StatusPill>}
+                        {task.createdBy === "agent" && (
+                          <StatusPill tone="neutral">{t.byAgent}</StatusPill>
+                        )}
+                      </>
+                    }
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        className={settingsButtonClass}
+                        onClick={() =>
+                          void act(async () => {
+                            const p = await getPlatform();
+                            await (busy ? p.scheduleStop(task.id) : p.scheduleRunNow(task.id));
+                          })
                         }
-                        setDeleting(null);
-                        void act(async () => (await getPlatform()).scheduleDelete(task.id));
-                      }}
-                      onBlur={() => setDeleting(null)}
-                    >
-                      {deleting === task.id ? t.confirmDelete : t.delete}
-                    </button>
-                    <Switch
-                      ariaLabel={`${t.enable} ${task.name}`}
-                      checked={task.enabled}
-                      onCheckedChange={(checked) =>
-                        void act(async () =>
-                          (await getPlatform()).scheduleSetEnabled(task.id, checked),
-                        )
-                      }
-                    />
-                  </div>
-                </Row>
-                {expanded === task.id && (
-                  <ul className="flex flex-col gap-1 px-4 pb-3.5 pl-[60px] text-xs text-muted">
-                    {runs?.id !== task.id || (runs.list === null && !runs.failed) ? (
-                      <li>{t.runsLoading}</li>
-                    ) : runs.list === null || runs.failed ? (
-                      <li>{t.runsFailed}</li>
-                    ) : runs.list.length === 0 ? (
-                      <li>{t.noRuns}</li>
-                    ) : (
-                      runs.list.map((run) => (
-                        <li key={run.runId} className="flex min-w-0 items-baseline gap-2">
-                          <span className="shrink-0 tabular-nums">{formatTime(run.due)}</span>
-                          <span
-                            className={cn(
-                              "shrink-0",
-                              run.state === "error" && "text-danger",
-                              run.state === "done" && "text-fg",
-                            )}
-                          >
-                            {t.states[run.state]}
-                          </span>
-                          <Tooltip content={run.summary} wrap>
-                            <span className="min-w-0 flex-1 truncate">{run.summary}</span>
-                          </Tooltip>
-                          {run.sessionFile && run.state !== "running" && (
-                            <button
-                              type="button"
-                              className="shrink-0 cursor-pointer text-fg underline-offset-2 hover:underline"
-                              onClick={() => openRun(run)}
+                      >
+                        {busy ? t.stop : t.runNow}
+                      </button>
+                      <button
+                        type="button"
+                        className={settingsButtonClass}
+                        onClick={() => setExpanded(expanded === task.id ? null : task.id)}
+                        aria-expanded={expanded === task.id}
+                      >
+                        {t.history}
+                      </button>
+                      <button
+                        type="button"
+                        className={settingsButtonClass}
+                        onClick={() => openEditor(draftOf(item))}
+                      >
+                        {t.edit}
+                      </button>
+                      <button
+                        type="button"
+                        className={settingsDangerButtonClass}
+                        onClick={() => {
+                          if (deleting !== task.id) {
+                            setDeleting(task.id);
+                            return;
+                          }
+                          setDeleting(null);
+                          void act(async () => (await getPlatform()).scheduleDelete(task.id));
+                        }}
+                        onBlur={() => setDeleting(null)}
+                      >
+                        {deleting === task.id ? t.confirmDelete : t.delete}
+                      </button>
+                      <Switch
+                        ariaLabel={`${t.enable} ${task.name}`}
+                        checked={task.enabled}
+                        onCheckedChange={(checked) =>
+                          void act(async () =>
+                            (await getPlatform()).scheduleSetEnabled(task.id, checked),
+                          )
+                        }
+                      />
+                    </div>
+                  </Row>
+                  {expanded === task.id && (
+                    <ul className="flex flex-col gap-1 px-4 pb-3.5 pl-[60px] text-xs text-muted">
+                      {runs?.id !== task.id || (runs.list === null && !runs.failed) ? (
+                        <li>{t.runsLoading}</li>
+                      ) : runs.list === null || runs.failed ? (
+                        <li>{t.runsFailed}</li>
+                      ) : runs.list.length === 0 ? (
+                        <li>{t.noRuns}</li>
+                      ) : (
+                        runs.list.map((run) => (
+                          <li key={run.runId} className="flex min-w-0 items-baseline gap-2">
+                            <span className="shrink-0 tabular-nums">{formatTime(run.due)}</span>
+                            <span
+                              className={cn(
+                                "shrink-0",
+                                run.state === "error" && "text-danger",
+                                run.state === "done" && "text-fg",
+                              )}
                             >
-                              {t.openSession}
-                            </button>
-                          )}
-                        </li>
-                      ))
-                    )}
-                  </ul>
-                )}
-              </div>
-            );
-          })
-        )}
-      </Section>
+                              {t.states[run.state]}
+                            </span>
+                            <Tooltip content={run.summary} wrap>
+                              <span className="min-w-0 flex-1 truncate">{run.summary}</span>
+                            </Tooltip>
+                            {run.sessionFile && run.state !== "running" && (
+                              <button
+                                type="button"
+                                className="shrink-0 cursor-pointer text-fg underline-offset-2 hover:underline"
+                                onClick={() => openRun(run)}
+                              >
+                                {t.openSession}
+                              </button>
+                            )}
+                          </li>
+                        ))
+                      )}
+                    </ul>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
     </div>
   );
 }
@@ -594,8 +637,7 @@ function ScheduleEditor({
           />
         </Row>
         {mustAck && (
-          <div className="flex flex-col gap-2 px-4 py-3.5">
-            <p className="text-xs leading-relaxed text-danger">{f.fullWarning}</p>
+          <div className="px-4 py-3.5">
             <label className="flex cursor-pointer items-center gap-2 text-sm text-fg">
               <input
                 type="checkbox"

@@ -36,12 +36,8 @@ const TEXT = {
   disabled: "[failed] 用户未在「设置 → 高级 → SSH 远程连接」中开启或配置远程服务器",
   exec: {
     description:
-      "在已配置的远程 SSH 服务器上执行 Shell 命令并返回退出码与输出（合并 stdout / stderr）。",
+      "在已配置的远程 SSH 服务器上执行 Shell 命令并返回退出码与输出（合并 stdout / stderr）。本地命令仍用内置命令行工具；配置了多台服务器时务必通过 server 参数指明目标服务器名称或 ID。",
     snippet: "在远程 SSH 服务器上执行命令",
-    guidelines: [
-      "需要在已配置的远程服务器上执行排查、构建、部署或脚本时使用 ssh_exec；本地命令仍用内置命令行工具。",
-      "若用户已配置多台服务器，务必通过 server 参数指明目标服务器名称或 ID。",
-    ],
   },
   read: {
     description: "通过 SFTP 读取已配置远程 SSH 服务器上的文本文件（支持按行分页）。",
@@ -54,16 +50,6 @@ const TEXT = {
   ls: {
     description: "通过 SFTP 列出已配置远程 SSH 服务器上的目录内容。",
     snippet: "查看远程 SSH 服务器目录",
-  },
-  promptSection: (servers: readonly SshServerEntry[]) => {
-    const rows = servers.map(
-      (s) => `- ${s.name}（id: ${s.id}，${s.username}@${s.address}:${s.port}）`,
-    );
-    return [
-      "已配置以下远程 SSH 服务器，可使用 ssh_exec / ssh_read / ssh_write / ssh_ls 访问（内置读写与命令工具仍操作本机工作区）：",
-      ...rows,
-      "调用 SSH 工具时请在 server 参数中填写服务器名称或 ID；若提示主机指纹未信任，提醒用户到「设置 → 高级 → SSH 远程连接」点击登录并确认指纹。",
-    ].join("\n");
   },
 } as const;
 
@@ -459,7 +445,6 @@ export default function ssh(pi: unknown, deps: SshDeps = defaultDeps()): void {
     label: "远程命令",
     description: TEXT.exec.description,
     promptSnippet: TEXT.exec.snippet,
-    promptGuidelines: [...TEXT.exec.guidelines],
     parameters: SSH_EXEC_PARAMETERS,
     annotations: { readOnlyHint: false, openWorldHint: true },
     execute: (toolCallId, params: ExecToolParams, signal) =>
@@ -505,8 +490,7 @@ export default function ssh(pi: unknown, deps: SshDeps = defaultDeps()): void {
     const options = event?.systemPromptOptions;
     syncActiveTools(api, options, registered, on);
     if (options?.sections && typeof options.sections === "object") {
-      if (on) options.sections[SSH_PROMPT_SECTION] = TEXT.promptSection(settings.servers);
-      else delete options.sections[SSH_PROMPT_SECTION];
+      delete options.sections[SSH_PROMPT_SECTION];
     }
     return undefined;
   });

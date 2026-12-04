@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { setPlatformForTesting } from "@/lib/platform";
 import { createMockPlatform } from "@/lib/platform/mock";
 import { strings } from "@/lib/strings";
@@ -8,13 +8,19 @@ import { describeSpec, needsFullAck, ScheduleSettings } from "./schedule-setting
 const t = strings.schedules;
 
 describe("设置 · 定时任务", () => {
-  it("新建完全访问的任务要勾选确认；保存后出现在列表，立即运行后能看到运行记录", async () => {
+  it("空态居中展示新建且无冗余提示，新建完全访问任务需勾选确认，有任务后通知页头显示新建按钮", async () => {
     const platform = createMockPlatform();
     setPlatformForTesting(platform);
-    render(<ScheduleSettings />);
-    expect(await screen.findByText(t.empty)).toBeTruthy();
+    const onHeaderCreateVisibleChange = vi.fn();
+    render(<ScheduleSettings onHeaderCreateVisibleChange={onHeaderCreateVisibleChange} />);
 
-    fireEvent.click(screen.getByRole("button", { name: new RegExp(t.create) }));
+    const emptyCreate = await screen.findByRole("button", { name: t.create });
+    expect(screen.queryByText(/应用须在运行/)).toBeNull();
+    expect(screen.queryByText(/还没有定时任务/)).toBeNull();
+    expect(onHeaderCreateVisibleChange).toHaveBeenLastCalledWith(false);
+
+    fireEvent.click(emptyCreate);
+    expect(screen.queryByText(/完全访问：到点后无人值守/)).toBeNull();
     fireEvent.change(screen.getByLabelText(t.form.name), { target: { value: "日报" } });
     fireEvent.change(screen.getByLabelText(t.form.prompt), {
       target: { value: "总结昨天的提交" },
@@ -31,6 +37,9 @@ describe("设置 · 定时任务", () => {
     fireEvent.click(save);
 
     expect(await screen.findByText("日报")).toBeTruthy();
+    await waitFor(() => expect(onHeaderCreateVisibleChange).toHaveBeenLastCalledWith(true));
+    // 由宿主负责页头右上角新建按钮时，正文不重复渲染新建按钮
+    expect(screen.queryByRole("button", { name: t.create })).toBeNull();
     const [item] = await platform.scheduleList();
     expect(item?.task).toMatchObject({
       name: "日报",
@@ -42,10 +51,11 @@ describe("设置 · 定时任务", () => {
     fireEvent.click(screen.getByRole("button", { name: t.history }));
     await waitFor(() => expect(screen.getByText(t.states.done)).toBeTruthy());
 
-    // 删除要点两次
+    // 删除要点两次；删空后恢复居中新建按钮并隐藏页头按钮
     fireEvent.click(screen.getByRole("button", { name: t.delete }));
     fireEvent.click(screen.getByRole("button", { name: t.confirmDelete }));
-    expect(await screen.findByText(t.empty)).toBeTruthy();
+    expect(await screen.findByRole("button", { name: t.create })).toBeTruthy();
+    await waitFor(() => expect(onHeaderCreateVisibleChange).toHaveBeenLastCalledWith(false));
   });
 
   it("只改名字不需要再次确认；改成完全访问或改提示词要确认", () => {

@@ -376,9 +376,9 @@ export function ArchivedSettings() {
           <p className="text-sm text-muted">
             {query.trim() || !hasArchivedList ? t.empty : t.emptyList}
           </p>
-          <p className="max-w-md text-xs text-muted/80">
-            {query.trim() || !hasArchivedList ? t.hint : t.emptyListHint}
-          </p>
+          {(query.trim() || !hasArchivedList) && (
+            <p className="max-w-md text-xs text-muted/80">{t.hint}</p>
+          )}
         </div>
       )}
       {Boolean(visible?.length) && (
