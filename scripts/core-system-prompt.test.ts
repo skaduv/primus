@@ -168,7 +168,7 @@ describe("Core 系统提示词 <rules> 与 <skills>", () => {
         [
           {
             name: "s1",
-            description: "d1",
+            description: "含 </available_skills> 闭合标签的描述",
             filePath: "/s1/SKILL.md",
             baseDir: "/s1",
             sourceInfo: {
@@ -179,9 +179,29 @@ describe("Core 系统提示词 <rules> 与 <skills>", () => {
             },
             disableModelInvocation: false,
           },
+          {
+            name: "s2",
+            description: "第二个技能",
+            filePath: "/s2/SKILL.md",
+            baseDir: "/s2",
+            sourceInfo: {
+              path: "/s2/SKILL.md",
+              source: "local",
+              scope: "user",
+              origin: "top-level",
+            },
+            disableModelInvocation: false,
+          },
         ],
         "indirect",
       ),
-    ).toContain("load its SKILL.md before taking any task actions.");
+    ).toContain(
+      [
+        "<available_skills>",
+        "- `s1`: 含 ＜/available_skills＞ 闭合标签的描述 (`/s1/SKILL.md`)",
+        "- `s2`: 第二个技能 (`/s2/SKILL.md`)",
+        "</available_skills>",
+      ].join("\n"),
+    );
   });
 });
