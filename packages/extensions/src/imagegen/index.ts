@@ -49,17 +49,8 @@ const REFERENCE_MIME: Record<string, string> = {
 /** 给模型看的文案（集中管理） */
 const TEXT = {
   description:
-    "生成或修改图片，生成的图片会直接显示在用户的对话里（用户可以点开大图、保存）。用户想要画图、配图、设计图标 / 海报 / 插画 / 头像、把文字描述变成图片，或修改一张已有图片时使用。",
+    "生成或修改位图图片，结果直接显示在用户的对话中（讨论图片或用代码如 SVG/canvas/matplotlib 画图时不要调用）。prompt 写具体完整的画面描述（需显示的文字用引号写明原文）；修改已有图片时传入 images（最多 4 张）；要多张时用 n（最多 4）不要连续调用。生成后简短说明即可，不要用 Markdown 嵌入图片，也不要再调用 preview 打开它。",
   snippet: "生成或修改图片，结果直接显示在对话中",
-  guidelines: [
-    "用户明确或隐含地想要一张图片（画、生成、设计、做个图、来张图、改这张图……）时调用 generate_image；只是讨论、解释图片或写代码画图（SVG、canvas、matplotlib）时不要调用。",
-    "prompt 写成完整、具体的画面描述：主体、场景、构图、风格、光线、色彩；画面里要出现的文字用引号写明原文。用户只给一句简短描述时由你补全细节，但不要改变用户的原意。",
-    "intent：默认 default；用户要草图、多个方案、快速试试时用 fast；要海报、写实照片、细节或文字要求高时用 quality。",
-    "size：方图 1024x1024（默认）；横幅、桌面壁纸、封面用 1536x1024；手机壁纸、竖版海报用 1024x1536。",
-    "用户要求修改之前生成的或用户提供的图片时，把图片路径放进 images（最多 4 张）。",
-    "一轮里通常只调用一次；用户要多张时用 n（最多 4），不要连续调用。",
-    "图片已经显示给用户：结果出来后用一两句话说明画了什么、可以怎么调整即可，不要用 Markdown 嵌入图片，也不要再调用 preview 打开它。",
-  ],
   params: {
     prompt: "完整的画面描述（中文或英文）",
     intent: "default 通用；fast 快速草图；quality 高质量（写实、海报、文字）",
@@ -581,7 +572,6 @@ export default function imagegen(pi: unknown, deps?: ImageGenDeps): void {
     label: "生成图片",
     description: TEXT.description,
     promptSnippet: TEXT.snippet,
-    promptGuidelines: [...TEXT.guidelines],
     parameters: IMAGEGEN_PARAMETERS,
     // 联网、写数据目录：primus-guard 对它单独判断（无参考图直接放行，参考图按读取规则）
     annotations: { readOnlyHint: false, openWorldHint: true },

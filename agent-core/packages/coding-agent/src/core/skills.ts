@@ -362,38 +362,42 @@ export function formatSkillsForPrompt(skills: Skill[], fileReadTool: "read" | "b
 		return "";
 	}
 
-	const lines = [
-		"\n\nThe following skills provide specialized instructions for specific tasks.",
+	const loadAction =
 		fileReadTool === "read"
-			? "Use the read tool to load a skill's file when the task matches its description."
+			? "load its SKILL.md with the `read` tool"
 			: fileReadTool === "bash"
-				? "Use bash to load a skill's file when the task matches its description."
-				: "Load a skill's file when the task matches its description.",
-		"Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.",
+				? "load its SKILL.md with `bash`"
+				: "load its SKILL.md";
+
+	const lines = [
+		"A skill is a reusable set of task-specific instructions. The following skills are available in this session:",
 		"",
 		"<available_skills>",
 	];
 
 	for (const skill of visibleSkills) {
-		lines.push("  <skill>");
-		lines.push(`    <name>${escapeXml(skill.name)}</name>`);
-		lines.push(`    <description>${escapeXml(skill.description)}</description>`);
-		lines.push(`    <location>${escapeXml(skill.filePath)}</location>`);
-		lines.push("  </skill>");
+		const description = skill.description.replace(/\r?\n/g, " ").trim();
+		const location = skill.filePath.replace(/\\/g, "/");
+		lines.push(`- \`${skill.name}\`: ${description} (\`${location}\`)`);
 	}
 
 	lines.push("</available_skills>");
+	lines.push("");
+	lines.push("Rules for using skills:");
+	lines.push(
+		`- If the user names a skill, or the task clearly matches a skill's description, ${loadAction} before taking any task actions.`,
+	);
+	lines.push(
+		"- Load all applicable skills, then follow their full instructions. Resolve relative paths against the skill's directory (parent of SKILL.md) and use absolute paths in tool calls.",
+	);
+	lines.push(
+		"- This catalog contains summaries only: do not infer, guess, or act on a skill's instructions until you have read its full SKILL.md.",
+	);
+	lines.push(
+		"- If a skill's full content has already been expanded in this conversation (e.g. via a user slash command), follow it directly without reading SKILL.md again.",
+	);
 
 	return lines.join("\n");
-}
-
-function escapeXml(str: string): string {
-	return str
-		.replace(/&/g, "&amp;")
-		.replace(/</g, "&lt;")
-		.replace(/>/g, "&gt;")
-		.replace(/"/g, "&quot;")
-		.replace(/'/g, "&apos;");
 }
 
 export interface LoadSkillsOptions {

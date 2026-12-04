@@ -815,7 +815,6 @@ export default function subagent(pi: unknown, deps?: SubagentDeps): void {
     label: TEXT.label,
     description: TEXT.description,
     promptSnippet: TEXT.snippet,
-    promptGuidelines: [...TEXT.guidelines],
     parameters: SUBAGENT_PARAMETERS,
     // 拉起进程、可能联网：primus-guard 对它单独判断（decideSubagent）
     annotations: { readOnlyHint: false, openWorldHint: true },

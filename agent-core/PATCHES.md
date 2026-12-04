@@ -121,6 +121,12 @@
 - `packages/coding-agent/src/core/radius-mcp.ts`：任一全局服务器已用同一登录指向 Radius 时不再提议；只复用 `<agentDir>/mcp.json` 里的 Radius 服务器（不改写 `~/.agents` 的），新条目避开所有全局服务器的名字。
 - 测试在仓库根 `scripts/core-mcp-config.test.ts`（本副本不随附测试，见附录）；根 `vitest.config.mts` 的 node 项目沿用本目录 `vitest.base.ts` 的包映射，把 Core 的工作区包指到源码。
 
+### 4.2 系统提示词 `<rules>` 精简与 `<skills>` 强制加载规则（2026-12-03）
+- `packages/coding-agent/src/core/system-prompt.ts`：`buildRules` 按已启用工具子集合并输出一条精简的文件操作规则（`Use read to examine files instead of shell commands; use edit for targeted changes and write only for new files or full rewrites.`），并统一规则句末标点。
+- `packages/coding-agent/src/core/tools/{read,bash,powershell,edit,write}.ts`：清空各自冗余的 `guidelines`（由 `buildRules` 统一输出精简合并版，避免全局 `<rules>` 膨胀）。
+- `packages/coding-agent/src/core/skills.ts`：`formatSkillsForPrompt` 将 `<available_skills>` 压缩为单行列表（`- \`name\`: description (\`path\`)`，路径统一 `/`），并补充四条强制加载规则（行动前先读 `SKILL.md`、全部加载适用技能、禁止凭摘要臆测、已展开则不重复读取）；移除不再使用的 `escapeXml`。
+- 测试在仓库根 `scripts/core-system-prompt.test.ts`。
+
 ---
 
 ## 附：不随附的非运行时文件

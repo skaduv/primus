@@ -26,7 +26,7 @@ const WINDOWS_POWERSHELL_EXIT_SUFFIX =
 
 export const powershellToolSystemPromptContribution = {
 	snippet: "Execute PowerShell commands",
-	guidelines: ["You can inspect PRIMUS_* environment variables for current model and session details."],
+	guidelines: [],
 } as const;
 
 export type PowerShellOperations = BashOperations;
