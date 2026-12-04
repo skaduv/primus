@@ -3,7 +3,7 @@
   "productName": "Primus",
   "mainBinaryName": "Primus",
   "identifier": "com.primus.desktop",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "build": {
     "frontendDist": "../out",
     "devUrl": "http://localhost:3000",
